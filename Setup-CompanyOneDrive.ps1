@@ -61,12 +61,39 @@ function Initialize-CompanyDependency {
                 throw 'Unexpected path in bundled Graph dependency.'
             }
         }
-        foreach ($entry in $archive.Entries) {
-            if ($entry.FullName.EndsWith('/')) { continue }
-            $destination = Join-Path $runtime $entry.FullName.Replace('/', '\')
-            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
-            # Re-extract the verified archive on repair; never load another globally installed SDK.
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
+        $reuse = Test-Path -LiteralPath $moduleManifest -PathType Leaf
+        if ($reuse) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                foreach ($entry in $archive.Entries) {
+                    if ($entry.FullName.EndsWith('/')) { continue }
+                    $destination = Join-Path $runtime $entry.FullName.Replace('/', '\')
+                    if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { $reuse = $false; break }
+                    $local = [IO.File]::Open($destination, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+                    try {
+                        if ($local.Length -ne $entry.Length) { $reuse = $false; break }
+                        $zipStream = $entry.Open()
+                        try { $expected = [Convert]::ToBase64String($sha.ComputeHash($zipStream)) }
+                        finally { $zipStream.Dispose() }
+                        if ([Convert]::ToBase64String($sha.ComputeHash($local)) -cne $expected) { $reuse = $false; break }
+                    } finally { $local.Dispose() }
+                }
+            } catch { $reuse = $false }
+            finally { $sha.Dispose() }
+        }
+        if (-not $reuse) {
+            # The previous runtime may be loaded by the running monitor. Never
+            # overwrite its DLLs during an upgrade; prepare a fresh verified copy.
+            if (Test-Path -LiteralPath $runtime) {
+                $runtime = Join-Path $InstallPath ('GraphRuntime-' + $manifest.Sha256.Substring(0, 16).ToLowerInvariant() + '-' + [guid]::NewGuid().ToString('N'))
+            }
+            $moduleManifest = Join-Path $runtime $relativeManifest
+            foreach ($entry in $archive.Entries) {
+                if ($entry.FullName.EndsWith('/')) { continue }
+                $destination = Join-Path $runtime $entry.FullName.Replace('/', '\')
+                New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+            }
         }
     } finally { $archive.Dispose() }
     Import-Module $moduleManifest -Force -ErrorAction Stop

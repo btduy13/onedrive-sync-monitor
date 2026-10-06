@@ -66,6 +66,11 @@ if (-not (Test-Path -LiteralPath $sourceVersion)) {
     throw "Cannot find $sourceVersion"
 }
 
+# Re-running an installed copy would stop everything and then fail copying files onto themselves.
+if ([IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('') -ieq [IO.Path]::GetFullPath($InstallPath).TrimEnd('')) {
+    throw 'Run the installer from the extracted package, not from the installed folder.'
+}
+
 . $sourceInstanceManager
 $previousInstances = Stop-OneDriveMonitorInstances -InstallPath $InstallPath
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
@@ -158,18 +163,34 @@ if ([string]::IsNullOrWhiteSpace($ComputerName)) {
     $ComputerName = if ($existing -and -not [string]::IsNullOrWhiteSpace([string]$existing.ComputerName)) { [string]$existing.ComputerName } else { $env:COMPUTERNAME }
 }
 
-[ordered]@{
-    WebhookUrlProtected     = $protectedWebhook
-    ComputerName            = $ComputerName
-    DiagnosticsStaleMinutes = 30
-    StallMinutes            = $StallMinutes
-    ReminderMinutes         = $ReminderMinutes
-    AutoUpdateEnabled       = $autoUpdateEnabled
-    NotifyItEmailEnabled    = $notifyItEmailEnabled
-    SafeRecoveryEnabled     = if ($existing -and $null -ne $existing.SafeRecoveryEnabled) { [bool]$existing.SafeRecoveryEnabled } else { $true }
-    UpdateCheckHours        = [math]::Max(1, $UpdateCheckHours)
-    Repository              = $Repository
-} | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
+# Keep every setting the user chose in the dashboard (sync threads, end-of-day hour, file
+# lists, stall restart, ...) and only refresh the values this installer manages.
+$newConfig = [ordered]@{}
+if ($existing) { foreach ($property in $existing.PSObject.Properties) { $newConfig[$property.Name] = $property.Value } }
+$newConfig.Remove('WebhookUrl')
+$newConfig['WebhookUrlProtected'] = $protectedWebhook
+$newConfig['ComputerName'] = $ComputerName
+$newConfig['DiagnosticsStaleMinutes'] = 30
+$newConfig['StallMinutes'] = $StallMinutes
+$newConfig['ReminderMinutes'] = $ReminderMinutes
+$newConfig['AutoUpdateEnabled'] = $autoUpdateEnabled
+$newConfig['NotifyItEmailEnabled'] = $notifyItEmailEnabled
+$newConfig['SafeRecoveryEnabled'] = if ($existing -and $null -ne $existing.SafeRecoveryEnabled) { [bool]$existing.SafeRecoveryEnabled } else { $true }
+$newConfig['UpdateCheckHours'] = [math]::Max(1, $UpdateCheckHours)
+$newConfig['Repository'] = $Repository
+$configTemporary = $configPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+try {
+    $newConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configTemporary -Encoding UTF8
+    Move-Item -LiteralPath $configTemporary -Destination $configPath -Force
+} finally { Remove-Item -LiteralPath $configTemporary -Force -ErrorAction SilentlyContinue }
+
+# Restore an existing sync supervisor before starting the monitor. Otherwise
+# its first health check can mistake the upgrade window for a crashed worker.
+if ($EnableMultiLibrary -or (-not $SkipCloudRestart -and $previousInstances.MultiWasEnabled)) { & (Join-Path $InstallPath 'MultiLibrarySync.ps1') -Enable }
+elseif (-not $SkipCloudRestart -and $previousInstances.BackupWasEnabled -and (Test-Path -LiteralPath (Join-Path $InstallPath 'cloud-backup.json'))) {
+    try { & (Join-Path $InstallPath 'OneDriveCloudBackup.ps1') -Enable }
+    catch { Write-Warning "Previous cloud backup could not be restarted and remains OFF: $($_.Exception.Message)" }
+}
 
 $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Test-Path -LiteralPath $powershell)) { throw "Windows PowerShell is missing: $powershell" }
@@ -208,11 +229,25 @@ try {
 }
 catch { Write-Warning "Tray icon could not be started now ($($_.Exception.Message)); it will start at next logon." }
 
-if ($EnableMultiLibrary -or (-not $SkipCloudRestart -and $previousInstances.MultiWasEnabled)) { & (Join-Path $InstallPath 'MultiLibrarySync.ps1') -Enable }
-elseif (-not $SkipCloudRestart -and $previousInstances.BackupWasEnabled -and (Test-Path -LiteralPath (Join-Path $InstallPath 'cloud-backup.json'))) {
-    try { & (Join-Path $InstallPath 'OneDriveCloudBackup.ps1') -Enable }
-    catch { Write-Warning "Previous cloud backup could not be restarted and remains OFF: $($_.Exception.Message)" }
+# Shortcuts to reopen the dashboard; if the tray is already running, it opens its window.
+$shortcutPaths = @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'OneDrive Sync Monitor.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'OneDrive Sync Monitor.lnk')
+)
+try {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($shortcutPath in $shortcutPaths) {
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $trayPath
+        $shortcut.Arguments = '--dashboard'
+        $shortcut.WorkingDirectory = $InstallPath
+        $shortcut.IconLocation = $trayPath + ',0'
+        $shortcut.Description = 'Open the OneDrive Sync Monitor dashboard'
+        $shortcut.Save()
+    }
+    Write-Host "Shortcuts: Desktop and Start menu (OneDrive Sync Monitor)"
 }
+catch { Write-Warning "Shortcuts could not be created ($($_.Exception.Message)). Start $trayPath --dashboard instead." }
 
 Write-Host "Installed: $taskName"
 Write-Host "Startup method: $startMethod"

@@ -13,6 +13,16 @@ if (-not (Test-Path -LiteralPath $manager -PathType Leaf)) { throw "Missing inst
 $cleanup = Stop-OneDriveMonitorInstances -InstallPath $InstallPath
 Write-Host "Stopped owned processes: $($cleanup.StoppedProcesses)"
 Write-Host 'Removed owned scheduled task and Startup entries (if present).'
+# Remove only the shortcuts this installer created, and only if they point at this install.
+foreach ($shortcutPath in @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'OneDrive Sync Monitor.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'OneDrive Sync Monitor.lnk'))) {
+    if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { continue }
+    try {
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath).TargetPath
+        if ($target -ieq (Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe')) { Remove-Item -LiteralPath $shortcutPath -Force; Write-Host "Removed shortcut: $shortcutPath" }
+    } catch { Write-Warning "Shortcut was not removed: $shortcutPath" }
+}
 
 if ($RemoveFiles) {
     if (-not (Test-SafeMonitorInstallPath -InstallPath $InstallPath)) { throw 'Refusing to remove an unsafe or broad path.' }
@@ -26,7 +36,7 @@ if ($RemoveFiles) {
 }
 elseif ($RemoveProgramFiles) {
     $programFiles = @(
-        'MultiLibrarySync.ps1', 'Find-CompanyBackupSource.ps1',
+        'MultiLibrarySync.ps1', 'Find-CompanyBackupSource.ps1', 'Manage-OneDriveSyncMonitorUi.ps1',
         'OneDriveSyncMonitor.ps1', 'OneDriveCloudBackup.ps1', 'OneDriveSyncMonitorTray.exe',
         'Install-OneDriveSyncMonitor.ps1', 'Update-OneDriveSyncMonitor.ps1',
         'Uninstall-OneDriveSyncMonitor.ps1', 'Manage-OneDriveSyncMonitorInstances.ps1',
@@ -40,7 +50,7 @@ elseif ($RemoveProgramFiles) {
     }
     # Only this installer's content-addressed SDK directories are app code.
     $resolvedInstall = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
-    foreach ($runtime in @(Get-ChildItem -LiteralPath $InstallPath -Directory -ErrorAction Stop | Where-Object Name -Match '^GraphRuntime-[a-f0-9]{16}$')) {
+    foreach ($runtime in @(Get-ChildItem -LiteralPath $InstallPath -Directory -ErrorAction Stop | Where-Object Name -Match '^GraphRuntime-[a-f0-9]{16}(?:-[a-f0-9]{32})?$')) {
         if ([IO.Path]::GetDirectoryName($runtime.FullName) -ine $resolvedInstall -or
             ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Refusing to remove an unexpected Graph runtime location.'

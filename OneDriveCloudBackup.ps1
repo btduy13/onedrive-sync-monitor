@@ -24,12 +24,32 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-CloudFileHash {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath,
+        [ValidateSet('SHA256')][string]$Algorithm = 'SHA256')
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $sha = $null
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        return [pscustomobject]@{ Hash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '') }
+    }
+    finally {
+        if ($null -ne $sha) { $sha.Dispose() }
+        $stream.Dispose()
+    }
+}
+
 function Write-CloudLog {
     param([string]$Message)
     $path = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\cloud-backup.log'
     try {
         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
-        Add-Content -LiteralPath $path -Value ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8
+        $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+        # Parallel transfer workers share this log; retry briefly on a sharing violation.
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            try { Add-Content -LiteralPath $path -Value $line -Encoding UTF8 -ErrorAction Stop; break }
+            catch { Start-Sleep -Milliseconds (40 * ($attempt + 1)) }
+        }
     }
     catch { }
 }
@@ -47,8 +67,9 @@ function Get-CloudConfig {
         if (-not $config.Account) { throw 'Delegated backup config is incomplete.' }
     }
     else { throw 'Unknown cloud backup authentication mode.' }
-    $config.SourceRoot = [IO.Path]::GetFullPath([string]$config.SourceRoot).TrimEnd('\')
-    if (-not (Test-Path -LiteralPath $config.SourceRoot -PathType Container)) { throw "Source folder is unavailable: $($config.SourceRoot)" }
+    $config.SourceRoot = Get-CloudLocalRoot -Config $config
+    $configRootIo = if ($config.SourceRoot.Length -ge 248) { ConvertTo-CloudExtendedPath $config.SourceRoot } else { $config.SourceRoot }
+    if (-not (Test-Path -LiteralPath $configRootIo -PathType Container)) { throw "Source folder is unavailable: $($config.SourceRoot)" }
     if ($config.TargetType -eq 'SharePoint' -and (-not $config.LibraryWebUrl -or -not $config.SiteId)) {
         throw 'SharePoint target config is incomplete.'
     }
@@ -127,7 +148,10 @@ function Connect-CloudGraph {
                 } catch { throw 'AuthenticationRequired: cached Graph sign-in is unavailable; run foreground authentication.' }
                 finally { Stop-Job -Job $probeJob -ErrorAction SilentlyContinue; Remove-Job -Job $probeJob -Force -ErrorAction SilentlyContinue }
                 $parameters.UseDeviceAuthentication = $true
-                $parameters.ClientTimeout = 15
+                # The cache probe above remains deliberately short. Once it
+                # succeeds, a guarded content verification may need longer
+                # than 15 seconds for a large company file.
+                $parameters.ClientTimeout = 120
             }
             Connect-MgGraph @parameters
             $context = Get-MgContext
@@ -245,7 +269,19 @@ function Invoke-CloudGraph {
     if ($null -ne $Body) { $args.Body = $Body; $args.ContentType = 'application/json' }
     if ($Headers.Count -gt 0) { $args.Headers = $Headers }
     if ($InputFilePath) { $args.InputFilePath = $InputFilePath; $args.ContentType = 'application/octet-stream' }
-    return Invoke-MgGraphRequest @args
+    # Retry throttling (429), temporary service errors (503/504) and the token-cache
+    # contention that parallel workers can hit, with a growing pause between attempts.
+    for ($attempt = 1; ; $attempt++) {
+        try { return Invoke-MgGraphRequest @args }
+        catch {
+            $status = Get-CloudResponseStatus $_.Exception
+            $transient = $status -in @(429, 503, 504) -or [string]$_.Exception.Message -match 'Persistence check failed|temporarily unavailable|A task was canceled|timed out'
+            if (-not $transient -or $attempt -ge 5) { throw }
+            $delay = [Math]::Min(30, 2 * $attempt * $attempt)
+            try { $retryAfter = [int]$_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds; if ($retryAfter -gt 0) { $delay = [Math]::Min(120, $retryAfter) } } catch { }
+            Start-Sleep -Seconds $delay
+        }
+    }
 }
 
 function Get-EncodedPath {
@@ -253,30 +289,196 @@ function Get-EncodedPath {
     return (@($RelativePath -split '\\' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
 }
 
-function Get-RemoteItem {
-    param([string]$DriveId, [string]$RelativePath)
-    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/root:/{1}' -f
-        [Uri]::EscapeDataString($DriveId), (Get-EncodedPath -RelativePath $RelativePath)
+function Get-CloudServerPathLength {
+    param($Config, [string]$RelativePath)
+    if ([string]::IsNullOrWhiteSpace([string]$Config.LibraryWebUrl)) { return -1 }
+    try {
+        $basePath = ([Uri][string]$Config.LibraryWebUrl).AbsolutePath.TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($basePath)) { return -1 }
+        return ($basePath + '/' + (Get-EncodedPath -RelativePath $RelativePath)).Length
+    }
+    catch { return -1 }
+}
+
+function Test-CloudServerPathSupported {
+    param($Config, [string]$RelativePath)
+    $length = Get-CloudServerPathLength -Config $Config -RelativePath $RelativePath
+    return $length -lt 0 -or $length -le 400
+}
+
+function Get-CloudServerPathLimitMessage {
+    param($Config, [string]$RelativePath)
+    $length = Get-CloudServerPathLength -Config $Config -RelativePath $RelativePath
+    if ($length -lt 0) { return 'Cloud path could not be measured safely.' }
+    return "Cloud path is $length characters and exceeds Microsoft's 400-character SharePoint/OneDrive URL-path limit; shorten or move the cloud path before retrying."
+}
+
+function Get-CloudResponseStatus {
+    param($Exception)
+    $status = $Exception.ResponseStatusCode
+    if ($null -eq $status -and $Exception.Response) { $status = $Exception.Response.StatusCode }
+    return [int]$status
+}
+
+function Find-RemoteChildByListing {
+    param([string]$DriveId, [string]$ParentId, [string]$Name)
+    # SharePoint sometimes answers 404 to a path lookup for an item that its parent's
+    # children listing does show. Confirm a 404 by listing the parent and matching the name.
+    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/children?$select=id,name&$top=999' -f
+        [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($ParentId)
+    for ($page = 0; $uri -and $page -lt 20; $page++) {
+        $result = Invoke-CloudGraph -Method GET -Uri $uri
+        $match = @($result.value | Where-Object { [string]::Equals([string]$_.name, $Name, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
+        if ($match) {
+            return Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$match.id))
+        }
+        $uri = [string]$result.'@odata.nextLink'
+    }
+    return $null
+}
+
+function Get-RemoteChildItem {
+    param([string]$DriveId, [string]$ParentId, [string]$Name)
+    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}:/{2}' -f
+        [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($ParentId), [Uri]::EscapeDataString($Name)
     try { return Invoke-CloudGraph -Method GET -Uri $uri }
     catch {
-        $status = $_.Exception.ResponseStatusCode
-        if ($null -eq $status -and $_.Exception.Response) { $status = $_.Exception.Response.StatusCode }
-        if ([int]$status -eq 404) { return $null }
+        if ((Get-CloudResponseStatus $_.Exception) -eq 404) { return Find-RemoteChildByListing -DriveId $DriveId -ParentId $ParentId -Name $Name }
         throw
     }
 }
 
+function Get-RemoteItem {
+    param([string]$DriveId, [string]$RelativePath)
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) {
+        return Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/root' -f [Uri]::EscapeDataString($DriveId))
+    }
+    $encodedPath = Get-EncodedPath -RelativePath $RelativePath
+    # Graph path-addressing can reject a missing deep file with BadRequest
+    # before it reaches its normal 404 path. Walk by immutable parent IDs for
+    # long paths so every request contains only one filename segment.
+    if ($encodedPath.Length -ge 200) {
+        $current = Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/root' -f [Uri]::EscapeDataString($DriveId))
+        foreach ($segment in ($RelativePath -split '\\')) {
+            $current = Get-RemoteChildItem -DriveId $DriveId -ParentId ([string]$current.id) -Name $segment
+            if ($null -eq $current) { return $null }
+        }
+        return $current
+    }
+    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/root:/{1}' -f
+        [Uri]::EscapeDataString($DriveId), $encodedPath
+    try { return Invoke-CloudGraph -Method GET -Uri $uri }
+    catch {
+        if ((Get-CloudResponseStatus $_.Exception) -ne 404) { throw }
+    }
+    # Path lookups can miss an existing item (see Find-RemoteChildByListing): confirm the 404
+    # through the parent folder before treating the item as absent.
+    $separator = $RelativePath.LastIndexOf('\')
+    $parent = if ($separator -gt 0) { Get-RemoteItem -DriveId $DriveId -RelativePath $RelativePath.Substring(0, $separator) }
+        else { Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/root' -f [Uri]::EscapeDataString($DriveId)) }
+    if ($null -eq $parent -or $null -eq $parent.folder) { return $null }
+    return Find-RemoteChildByListing -DriveId $DriveId -ParentId ([string]$parent.id) -Name $RelativePath.Substring($separator + 1)
+}
+
+function Get-CloudQuickXorHash {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    # Microsoft's quickXorHash, the content hash OneDrive/SharePoint report for every file.
+    # Comparing it avoids downloading the cloud copy just to check whether two files match.
+    if (-not ('OdsmQuickXorHash' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public sealed class OdsmQuickXorHash : System.Security.Cryptography.HashAlgorithm {
+    private const int BitsInLastCell = 32;
+    private const byte Shift = 11;
+    private const int WidthInBits = 160;
+    private ulong[] data;
+    private long lengthSoFar;
+    private int shiftSoFar;
+    public OdsmQuickXorHash() { Initialize(); }
+    public override void Initialize() { data = new ulong[(WidthInBits - 1) / 64 + 1]; shiftSoFar = 0; lengthSoFar = 0; }
+    public override int HashSize { get { return WidthInBits; } }
+    protected override void HashCore(byte[] array, int ibStart, int cbSize) {
+        unchecked {
+            int currentShift = shiftSoFar;
+            int vectorArrayIndex = currentShift / 64;
+            int vectorOffset = currentShift % 64;
+            int iterations = Math.Min(cbSize, WidthInBits);
+            for (int i = 0; i < iterations; i++) {
+                bool isLastCell = vectorArrayIndex == data.Length - 1;
+                int bitsInVectorCell = isLastCell ? BitsInLastCell : 64;
+                if (vectorOffset <= bitsInVectorCell - 8) {
+                    for (int j = ibStart + i; j < cbSize + ibStart; j += WidthInBits) data[vectorArrayIndex] ^= (ulong)array[j] << vectorOffset;
+                } else {
+                    int index1 = vectorArrayIndex;
+                    int index2 = isLastCell ? 0 : (vectorArrayIndex + 1);
+                    byte low = (byte)(bitsInVectorCell - vectorOffset);
+                    byte xoredByte = 0;
+                    for (int j = ibStart + i; j < cbSize + ibStart; j += WidthInBits) xoredByte ^= array[j];
+                    data[index1] ^= (ulong)xoredByte << vectorOffset;
+                    data[index2] ^= (ulong)xoredByte >> low;
+                }
+                vectorOffset += Shift;
+                while (vectorOffset >= bitsInVectorCell) {
+                    vectorArrayIndex = isLastCell ? 0 : vectorArrayIndex + 1;
+                    vectorOffset -= bitsInVectorCell;
+                }
+            }
+            shiftSoFar = (shiftSoFar + Shift * (cbSize % WidthInBits)) % WidthInBits;
+        }
+        lengthSoFar += cbSize;
+    }
+    protected override byte[] HashFinal() {
+        byte[] rgb = new byte[(WidthInBits - 1) / 8 + 1];
+        for (int i = 0; i < data.Length - 1; i++) Buffer.BlockCopy(BitConverter.GetBytes(data[i]), 0, rgb, i * 8, 8);
+        Buffer.BlockCopy(BitConverter.GetBytes(data[data.Length - 1]), 0, rgb, (data.Length - 1) * 8, rgb.Length - (data.Length - 1) * 8);
+        byte[] lengthBytes = BitConverter.GetBytes(lengthSoFar);
+        for (int i = 0; i < lengthBytes.Length; i++) rgb[(WidthInBits / 8) - lengthBytes.Length + i] ^= lengthBytes[i];
+        return rgb;
+    }
+    public static string OfFile(string path) {
+        using (var hash = new OdsmQuickXorHash())
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20)) {
+            return Convert.ToBase64String(hash.ComputeHash(stream));
+        }
+    }
+}
+'@
+    }
+    return [OdsmQuickXorHash]::OfFile($LiteralPath)
+}
+
 function Test-RemoteMatchesLocal {
     param([string]$DriveId, $RemoteItem, [string]$LocalPath)
-    $localLength = (Get-Item -LiteralPath $LocalPath).Length
-    if ([long]$RemoteItem.size -ne [long]$localLength -or $localLength -gt 250MB) { return $false }
+    $localItem = Get-CloudLocalFileItemIfPresent -LiteralPath $LocalPath
+    if ($null -eq $localItem) { throw 'Local file disappeared while cloud content was checked; retry required.' }
+    if ($localItem.PSIsContainer) { throw 'Local path is a folder.' }
+    $localLength = [long]$localItem.Length
+    if ([long]$RemoteItem.size -ne [long]$localLength) { return $false }
+    # Equal-length empty files have identical content. Avoid a Graph content
+    # request for transient Windows/OneDrive-created zero-byte placeholders.
+    if ($localLength -eq 0) { return $true }
+    # Fast path: compare the content hash OneDrive/SharePoint already reports. No download,
+    # so multi-GB files no longer overflow buffers or time out.
+    $remoteQuickXor = $null
+    try { $remoteQuickXor = [string]$RemoteItem.file.hashes.quickXorHash } catch { }
+    if (-not [string]::IsNullOrWhiteSpace($remoteQuickXor)) {
+        return (Get-CloudQuickXorHash -LiteralPath $LocalPath) -ceq $remoteQuickXor
+    }
     $temporary = Join-Path $env:TEMP ('OneDriveCloudCompare-' + [guid]::NewGuid().ToString('N'))
     try {
+        # Graph writes a temporary readback file. Reject only when the local
+        # staging volume cannot safely hold it, not because the file exceeds
+        # the 250 MB single-request upload limit (large uploads use sessions).
+        $tempDrive = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($temporary)))
+        if ($tempDrive.AvailableFreeSpace -lt ($localLength + 512MB)) {
+            throw 'Insufficient temporary disk space to verify the cloud file; retry when space is available.'
+        }
         $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f
             [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
         Invoke-MgGraphRequest -Method GET -Uri $uri -OutputFilePath $temporary -ErrorAction Stop | Out-Null
-        $localHash = (Get-FileHash -LiteralPath $LocalPath -Algorithm SHA256).Hash
-        $remoteHash = (Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash
+        $localHash = (Get-CloudFileHash -LiteralPath $LocalPath -Algorithm SHA256).Hash
+        $remoteHash = (Get-CloudFileHash -LiteralPath $temporary -Algorithm SHA256).Hash
         return $localHash -eq $remoteHash
     }
     finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
@@ -290,7 +492,7 @@ function Ensure-RemoteFolder {
     $current = ''
     foreach ($segment in ($RelativeFolder -split '\\')) {
         $current = if ($current) { "$current\$segment" } else { $segment }
-        $existing = Get-RemoteItem -DriveId $DriveId -RelativePath $current
+        $existing = Get-RemoteChildItem -DriveId $DriveId -ParentId $parentId -Name $segment
         if ($null -ne $existing) {
             if ($null -eq $existing.folder) { throw "Cloud path is not a folder: $current" }
             $parentId = [string]$existing.id
@@ -299,7 +501,14 @@ function Ensure-RemoteFolder {
         $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/children' -f
             [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId)
         $body = @{ name = $segment; folder = @{}; '@microsoft.graph.conflictBehavior' = 'fail' } | ConvertTo-Json -Depth 4
-        $created = Invoke-CloudGraph -Method POST -Uri $uri -Body $body
+        try { $created = Invoke-CloudGraph -Method POST -Uri $uri -Body $body }
+        catch {
+            # The OneDrive app may create the same folder between the lookup and the POST.
+            if ((Get-CloudResponseStatus $_.Exception) -ne 409) { throw }
+            $created = Get-RemoteChildItem -DriveId $DriveId -ParentId $parentId -Name $segment
+            if ($null -eq $created) { throw 'Cloud folder is being created by another client; retry later.' }
+            if ($null -eq $created.folder) { throw "Cloud path is not a folder: $current" }
+        }
         $parentId = [string]$created.id
     }
     return $parentId
@@ -330,13 +539,35 @@ function Send-CloudFile {
     if($CreateOnly -and $null -ne $RemoteItem){throw 'Create-only upload cannot replace a cloud item.'}
     $parent = Split-Path -Parent $RelativePath
     $parentId = Ensure-RemoteFolder -DriveId $DriveId -RelativeFolder $parent
-    $encoded = Get-EncodedPath -RelativePath $RelativePath
-    $base = 'https://graph.microsoft.com/v1.0/drives/{0}/root:/{1}' -f [Uri]::EscapeDataString($DriveId), $encoded
-    $length = (Get-Item -LiteralPath $LocalPath).Length
+    $leaf = Split-Path -Leaf $RelativePath
+    $contentUri = if ($null -ne $RemoteItem) {
+        'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
+    }
+    else {
+        'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}:/{2}:/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId), [Uri]::EscapeDataString($leaf)
+        # A file created in the cloud since the remote lookup must not be silently replaced.
+        $contentUri += '?@microsoft.graph.conflictBehavior=fail'
+    }
+    $localItem = Get-CloudLocalFileItemIfPresent -LiteralPath $LocalPath
+    if ($null -eq $localItem) { throw 'Local file disappeared before upload; retry required.' }
+    if ($localItem.PSIsContainer) { throw 'Local path is a folder.' }
+    $length = [long]$localItem.Length
+    if ($CreateOnly -and $length -eq 0) {
+        # An upload session has no byte range to commit for an empty file.
+        # Create the empty driveItem atomically with fail-on-conflict instead.
+        $createUri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/children' -f
+            [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId)
+        $createBody = @{name=$leaf;file=@{};'@microsoft.graph.conflictBehavior'='fail'} | ConvertTo-Json -Depth 4
+        $created = Invoke-CloudGraph -Method POST -Uri $createUri -Body $createBody
+        if (-not $created.id -or $null -eq $created.file -or [long]$created.size -ne 0) {
+            throw 'Empty cloud file creation could not be verified.'
+        }
+        return $created
+    }
     if ($length -le 250MB -and -not $ForceUploadSession -and -not $CreateOnly) {
         $headers = @{}
         if ($null -ne $RemoteItem) { $headers['If-Match'] = [string]$RemoteItem.eTag }
-        return Invoke-CloudGraph -Method PUT -Uri ($base + ':/content') -InputFilePath $LocalPath -Headers $headers
+        return Invoke-CloudGraph -Method PUT -Uri $contentUri -InputFilePath $LocalPath -Headers $headers
     }
 
     # Graph defaults new upload sessions to conflictBehavior=fail. An empty body also
@@ -369,34 +600,242 @@ function Send-CloudFile {
     finally { $file.Dispose() }
 }
 
+function Get-CloudJsonSerializer {
+    if (-not $script:CloudJsonSerializer) {
+        Add-Type -AssemblyName System.Web.Extensions
+        $serializer = New-Object Web.Script.Serialization.JavaScriptSerializer
+        $serializer.MaxJsonLength = [int]::MaxValue
+        $serializer.RecursionLimit = 64
+        $script:CloudJsonSerializer = $serializer
+    }
+    return $script:CloudJsonSerializer
+}
+
 function Read-CloudState {
     param([string]$Path = $StatePath)
-    $state = @{ Files = @{}; PendingPaths = @(); WatcherOverflow = $false; Initialized = $false; LastCycleUtc = ''; LastSuccessfulCycleUtc = ''; LastFailure = ''; LastDeliveredFailure = ''; RemoteDeltaLink = ''; RemoteDeltaNextLink = '' }
+    # Keep Hashtable's JSON object shape, but make path comparisons ordinal.
+    # Generic Dictionary serializes incorrectly in Windows PowerShell 5.1 for a
+    # large state file, producing an unusable multi-hundred-MB JSON document.
+    $files = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $reviewReasons = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $handoffSince = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $unsyncedSince = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $state = @{ Files = $files; HandoffSince = $handoffSince; UnsyncedSince = $unsyncedSince; PendingPaths = @(); ReviewPaths = @(); ReviewReasons = $reviewReasons; WatcherOverflow = $false; Initialized = $false; LastCycleUtc = ''; LastSuccessfulCycleUtc = ''; LastFailure = ''; LastDeliveredFailure = ''; LastTransferUtc = ''; LastTransferAction = ''; LastTransferPath = ''; LastEveningSweepUtc = ''; TransferDay = ''; PushedToday = 0; PulledToday = 0; RemoteDeltaLink = ''; RemoteDeltaNextLink = ''; SkippedStateEntries = 0 }
     if (-not (Test-Path -LiteralPath $Path)) { return $state }
-    $raw = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    # File.Replace makes state publication atomic, but Windows can briefly hold
+    # the destination exclusively during replacement. A short retry prevents a
+    # reader (dashboard, watcher, or repair loop) from treating that as failure.
+    $raw = $null
+    $lastReadError = $null
+    for($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            # JavaScriptSerializer gives plain dictionaries: for a 30,000-file state about half
+            # the memory of ConvertFrom-Json objects and three times faster to load. Entries
+            # keep dot access ($entry.ETag) because PowerShell reads dictionary keys as members.
+            $raw = (Get-CloudJsonSerializer).DeserializeObject([IO.File]::ReadAllText($Path))
+            break
+        }
+        catch [IO.IOException] {
+            $lastReadError = $_.Exception
+            Start-Sleep -Milliseconds (40 * ($attempt + 1))
+        }
+    }
+    if ($null -eq $raw) { throw $lastReadError }
     if ($raw.Files) {
-        foreach ($property in $raw.Files.PSObject.Properties) { $state.Files[$property.Name] = $property.Value }
+        foreach ($property in $raw.Files.GetEnumerator()) {
+            # A state key longer than the Windows extended-path ceiling cannot
+            # be addressed reliably by the local or Graph path APIs. Ignore only that stale
+            # baseline entry; native OneDrive remains responsible for the file.
+            $name = [string]$property.Key
+            if ($name -and $name.Length -le 32000) { $null = $state.Files[$name] = $property.Value }
+            else { $state.SkippedStateEntries++ }
+        }
     }
     if ($raw.PendingPaths) { $state.PendingPaths = @($raw.PendingPaths) }
+    if ($raw.ReviewPaths) { $state.ReviewPaths = @($raw.ReviewPaths) }
+    if ($raw.ReviewReasons) {
+        foreach ($property in $raw.ReviewReasons.GetEnumerator()) {
+            $name = [string]$property.Key
+            if ($name -and $name.Length -le 32000) { $null = $state.ReviewReasons[$name] = [string]$property.Value }
+            else { $state.SkippedStateEntries++ }
+        }
+    }
+    if ($raw.HandoffSince) {
+        foreach ($property in $raw.HandoffSince.GetEnumerator()) { if ($property.Key) { $null = $state.HandoffSince[[string]$property.Key] = [string]$property.Value } }
+    }
+    if ($raw.UnsyncedSince) {
+        foreach ($property in $raw.UnsyncedSince.GetEnumerator()) { if ($property.Key) { $null = $state.UnsyncedSince[[string]$property.Key] = [string]$property.Value } }
+    }
     if ($null -ne $raw.WatcherOverflow) { $state.WatcherOverflow = [bool]$raw.WatcherOverflow }
     if ($raw.LastCycleUtc) { $state.LastCycleUtc = [string]$raw.LastCycleUtc }
     if ($raw.LastSuccessfulCycleUtc) { $state.LastSuccessfulCycleUtc = [string]$raw.LastSuccessfulCycleUtc }
     if ($null -ne $raw.Initialized) { $state.Initialized = [bool]$raw.Initialized }
     if ($raw.LastFailure) { $state.LastFailure = [string]$raw.LastFailure }
     if ($raw.LastDeliveredFailure) { $state.LastDeliveredFailure = [string]$raw.LastDeliveredFailure }
+    if ($raw.LastTransferUtc) { $state.LastTransferUtc = [string]$raw.LastTransferUtc }
+    if ($raw.LastTransferAction) { $state.LastTransferAction = [string]$raw.LastTransferAction }
+    if ($raw.LastTransferPath) { $state.LastTransferPath = [string]$raw.LastTransferPath }
+    if ($raw.TransferDay) { $state.TransferDay = [string]$raw.TransferDay }
+    if ($raw.LastEveningSweepUtc) { $state.LastEveningSweepUtc = [string]$raw.LastEveningSweepUtc }
+    if ($null -ne $raw.PushedToday) { $state.PushedToday = [int]$raw.PushedToday }
+    if ($null -ne $raw.PulledToday) { $state.PulledToday = [int]$raw.PulledToday }
     if ($raw.LastAlertAttemptUtc) { $state.LastAlertAttemptUtc = [string]$raw.LastAlertAttemptUtc }
     if ($raw.RemoteDeltaLink) { $state.RemoteDeltaLink = [string]$raw.RemoteDeltaLink }
     if ($raw.RemoteDeltaNextLink) { $state.RemoteDeltaNextLink = [string]$raw.RemoteDeltaNextLink }
     return $state
 }
 
-function Save-CloudState {
-    param($State, [string]$Path = $StatePath)
+function Initialize-CloudJsonWriter {
+    if ('OdsmJsonWriter' -as [type]) { return }
+    # Streams JSON straight to the file. ConvertTo-Json built the whole document in memory
+    # first, which cost about 170 MB of temporary memory per save of a 30,000-file state.
+    Add-Type -ReferencedAssemblies ([psobject].Assembly.Location) -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Globalization;
+using System.IO;
+using System.Management.Automation;
+public static class OdsmJsonWriter {
+    public static void WriteFile(string path, object value, int depth) {
+        using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+        using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), 65536)) {
+            Write(writer, value, depth);
+        }
+    }
+    static void Write(TextWriter w, object value, int depth) {
+        var ps = value as PSObject;
+        if (ps != null) {
+            if (ps.BaseObject is PSCustomObject) {
+                if (depth < 0) { WriteString(w, ps.ToString()); return; }
+                w.Write('{'); bool first = true;
+                foreach (var property in ps.Properties) {
+                    if (!first) w.Write(','); first = false;
+                    WriteString(w, property.Name); w.Write(':');
+                    object item; try { item = property.Value; } catch { item = null; }
+                    Write(w, item, depth - 1);
+                }
+                w.Write('}'); return;
+            }
+            value = ps.BaseObject;
+        }
+        if (value == null || value is DBNull) { w.Write("null"); return; }
+        if (value is string) { WriteString(w, (string)value); return; }
+        if (value is char) { WriteString(w, value.ToString()); return; }
+        if (value is bool) { w.Write((bool)value ? "true" : "false"); return; }
+        if (value is Enum) { w.Write(Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture)); return; }
+        if (value is double || value is float) {
+            double d = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            if (double.IsNaN(d) || double.IsInfinity(d)) { w.Write("null"); return; }
+            w.Write(d.ToString("R", CultureInfo.InvariantCulture)); return;
+        }
+        if (value is int || value is long || value is short || value is byte || value is sbyte || value is uint || value is ulong || value is ushort || value is decimal) {
+            w.Write(Convert.ToString(value, CultureInfo.InvariantCulture)); return;
+        }
+        if (value is DateTime) { WriteString(w, ((DateTime)value).ToString("o", CultureInfo.InvariantCulture)); return; }
+        if (value is DateTimeOffset) { WriteString(w, ((DateTimeOffset)value).ToString("o", CultureInfo.InvariantCulture)); return; }
+        if (depth < 0) { WriteString(w, value.ToString()); return; }
+        var dictionary = value as IDictionary;
+        if (dictionary != null) {
+            w.Write('{'); bool first = true;
+            foreach (DictionaryEntry entry in dictionary) {
+                if (!first) w.Write(','); first = false;
+                WriteString(w, Convert.ToString(entry.Key, CultureInfo.InvariantCulture)); w.Write(':');
+                Write(w, entry.Value, depth - 1);
+            }
+            w.Write('}'); return;
+        }
+        var list = value as IEnumerable;
+        if (list != null) {
+            w.Write('['); bool first = true;
+            foreach (var item in list) { if (!first) w.Write(','); first = false; Write(w, item, depth - 1); }
+            w.Write(']'); return;
+        }
+        // Anything else: its public properties, as ConvertTo-Json does.
+        Write(w, ToCustom(value), depth);
+    }
+    static PSObject ToCustom(object value) {
+        var result = new PSObject();
+        foreach (var property in new PSObject(value).Properties) {
+            object item; try { item = property.Value; } catch { item = null; }
+            result.Properties.Add(new PSNoteProperty(property.Name, item));
+        }
+        return result;
+    }
+    static void WriteString(TextWriter w, string text) {
+        w.Write('"');
+        foreach (char c in text) {
+            switch (c) {
+                case '"': w.Write("\\\""); break;
+                case '\\': w.Write("\\\\"); break;
+                case '\n': w.Write("\\n"); break;
+                case '\r': w.Write("\\r"); break;
+                case '\t': w.Write("\\t"); break;
+                case '\b': w.Write("\\b"); break;
+                case '\f': w.Write("\\f"); break;
+                default:
+                    // Control characters and the JavaScript line separators U+2028/U+2029 are escaped.
+                    if (c < ' ' || c == (char)0x2028 || c == (char)0x2029) w.Write("\\u" + ((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                    else w.Write(c);
+                    break;
+            }
+        }
+        w.Write('"');
+    }
+}
+'@
+}
+
+function Write-CloudJsonFile {
+    param($Value, [Parameter(Mandatory = $true)][string]$Path, [int]$Depth = 8, [switch]$Stream)
+    # Multiple UI, watcher, and repair actions can save the same state file.
+    # A shared *.tmp name lets one writer move another writer's partial data.
+    # Use a unique sibling file and File.Replace so readers only see a complete
+    # JSON document and writers never fail merely because the destination exists.
     $parent = Split-Path -Parent $Path
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    $temporary = "$Path.tmp"
-    $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
-    Move-Item -LiteralPath $temporary -Destination $Path -Force
+    $temporary = Join-Path $parent ('.' + [IO.Path]::GetFileName($Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    # Windows PowerShell/.NET Framework requires a non-empty backup path for
+    # File.Replace, unlike newer runtimes which accept $null.
+    $backup = $temporary + '.bak'
+    # Compact JSON: PowerShell 5.1 indentation made a 29,000-file state 35 MB (71% spaces);
+    # compact output is about 10 MB and serializes twice as fast.
+    # -Stream writes straight to the file (large state files); other files keep ConvertTo-Json.
+    if ($Stream) { Initialize-CloudJsonWriter; $payload = $null } else { $payload = $Value | ConvertTo-Json -Depth $Depth -Compress }
+    try {
+        if ($Stream) { [OdsmJsonWriter]::WriteFile($temporary, $Value, $Depth) }
+        else { [IO.File]::WriteAllText($temporary, $payload, (New-Object Text.UTF8Encoding($false))) }
+        for($attempt = 0; $attempt -lt 5; $attempt++) {
+            if([IO.File]::Exists($Path)) {
+                try {
+                    [IO.File]::Replace($temporary, $Path, $backup, $true)
+                    return
+                } catch [IO.FileNotFoundException] {
+                    # The destination disappeared between the existence check and Replace.
+                } catch [IO.IOException] {
+                    Start-Sleep -Milliseconds (80 * ($attempt + 1))
+                    continue
+                }
+            }
+            try {
+                [IO.File]::Move($temporary, $Path)
+                return
+            } catch [IO.IOException] {
+                # A concurrent writer created the destination first; retry via Replace.
+                Start-Sleep -Milliseconds (80 * ($attempt + 1))
+            }
+        }
+        # A last overwrite is preferable to leaving an old state forever, but it
+        # still copies a fully written temporary file rather than partial JSON.
+        [IO.File]::Copy($temporary, $Path, $true)
+    } finally {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Save-CloudState {
+    param($State, [string]$Path = $StatePath)
+    Write-CloudJsonFile -Value $State -Path $Path -Depth 8 -Stream
 }
 
 function Test-LocalContentPresent {
@@ -404,6 +843,31 @@ function Test-LocalContentPresent {
     # Reading these placeholders can hydrate a 400 GB SharePoint library unexpectedly.
     $cloudOnlyFlags = 0x00001000 -bor 0x00040000 -bor 0x00400000
     return (([int]$Item.Attributes -band $cloudOnlyFlags) -eq 0 -and [string]::IsNullOrWhiteSpace([string]$Item.LinkType))
+}
+
+function Get-CloudLocalFileItemIfPresent {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    # A watcher event can arrive just before an application or OneDrive removes
+    # the item.  Treat only a disappearing file as absent so the repair logic
+    # can safely reconcile it, while preserving access-denied and other real
+    # filesystem errors for diagnosis.
+    $lastTransient = $null
+    for($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            return Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+        }
+        catch [System.Management.Automation.ItemNotFoundException] { return $null }
+        catch [System.IO.FileNotFoundException] { return $null }
+        catch [System.IO.DirectoryNotFoundException] { return $null }
+        catch [System.IO.IOException] {
+            $lastTransient = $_.Exception
+            # Do not mistake a file that genuinely vanished for an access
+            # failure; otherwise retain real IO errors for diagnosis.
+            if(-not (Test-Path -LiteralPath $LiteralPath)) { return $null }
+            if($attempt -lt 2) { Start-Sleep -Milliseconds (75 * ($attempt + 1)); continue }
+        }
+    }
+    throw $lastTransient
 }
 
 function Get-CloudLocalSignature {
@@ -417,10 +881,46 @@ function Get-CloudLocalChange {
     $hash = ''
     $changed = $true
     if ($null -ne $Previous -and -not [string]::IsNullOrWhiteSpace([string]$Previous.ContentHash)) {
-        $hash = (Get-FileHash -LiteralPath $Item.FullName -Algorithm SHA256).Hash
+        $hash = (Get-CloudFileHash -LiteralPath $Item.FullName -Algorithm SHA256).Hash
         $changed = $hash -ne [string]$Previous.ContentHash
     }
     return [pscustomobject]@{ Signature = $signature; ContentHash = $hash; Changed = $changed }
+}
+
+function ConvertTo-CloudExtendedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ($Path.StartsWith('\\?\')) { return $Path }
+    if ($Path.StartsWith('\\')) { return '\\?\UNC\' + $Path.TrimStart('\') }
+    return '\\?\' + $Path
+}
+
+function ConvertFrom-CloudExtendedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+    return $Path
+}
+
+function Normalize-CloudLocalRoot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $normal = ConvertFrom-CloudExtendedPath $Path
+    if (-not [IO.Path]::IsPathRooted($normal)) { $normal = [IO.Path]::GetFullPath($normal) }
+    $driveRoot = [IO.Path]::GetPathRoot($normal)
+    if ($driveRoot -and $normal.Length -gt $driveRoot.Length) { return $normal.TrimEnd('\') }
+    return $normal
+}
+
+function Get-CloudLocalRoot {
+    param($Config)
+    return Normalize-CloudLocalRoot ([string]$Config.SourceRoot)
+}
+
+function Get-CloudLocalRelativePath {
+    param($Config, [Parameter(Mandatory = $true)][string]$FullPath)
+    $root = Get-CloudLocalRoot -Config $Config
+    $normal = ConvertFrom-CloudExtendedPath $FullPath
+    if (-not $normal.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Local path escaped the configured source.' }
+    return $normal.Substring($root.Length).TrimStart('\')
 }
 
 function Resolve-CloudLocalFilePath {
@@ -435,33 +935,39 @@ function Resolve-CloudLocalFilePath {
             throw "Unsafe path segment: $RelativePath"
         }
     }
-    $root = [IO.Path]::GetFullPath([string]$Config.SourceRoot).TrimEnd('\')
-    $full = [IO.Path]::GetFullPath((Join-Path $root $relative))
-    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Path escapes source root: $RelativePath"
-    }
+    $root = Get-CloudLocalRoot -Config $Config
+    # Relative segments were validated above, so string composition avoids the
+    # legacy 260-character GetFullPath limit in Windows PowerShell 5.1.
+    $full = $root + '\' + $relative
+    if ($full.Length -ge 248) { return ConvertTo-CloudExtendedPath $full }
     return $full
 }
 
 function Confirm-CloudLocalParentPath {
     param($Config, [Parameter(Mandatory = $true)][string]$FullPath, [switch]$Create)
-    $root = [IO.Path]::GetFullPath([string]$Config.SourceRoot).TrimEnd('\')
-    $parent = Split-Path -Parent $FullPath
-    if (-not $parent.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'Local destination escaped the configured source.' }
+    $root = Get-CloudLocalRoot -Config $Config
+    $normalFull = ConvertFrom-CloudExtendedPath $FullPath
+    $separator = $normalFull.LastIndexOf('\')
+    if ($separator -lt $root.Length) { throw 'Local destination parent is unavailable.' }
+    $parent = $normalFull.Substring(0, $separator)
+    # A file may legitimately be stored directly in the configured root. Only
+    # reject a parent outside that root; do not require a child directory.
+    if (-not $parent.Equals($root, [StringComparison]::OrdinalIgnoreCase) -and -not $parent.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Local destination escaped the configured source.' }
     $rootItem = Get-Item -LiteralPath $root -Force
     if (-not [string]::IsNullOrWhiteSpace([string]$rootItem.LinkType)) { throw 'Configured source root is a linked path.' }
     $current = $root
     $suffix = $parent.Substring($root.Length).TrimStart('\')
     foreach ($segment in @($suffix -split '\\' | Where-Object { $_ })) {
-        $current = Join-Path $current $segment
-        if (Test-Path -LiteralPath $current) {
-            $item = Get-Item -LiteralPath $current -Force
+        $current = $current + '\' + $segment
+        $currentIo = if ($current.Length -ge 248) { ConvertTo-CloudExtendedPath $current } else { $current }
+        if (Test-Path -LiteralPath $currentIo) {
+            $item = Get-Item -LiteralPath $currentIo -Force
             if (-not $item.PSIsContainer -or -not [string]::IsNullOrWhiteSpace([string]$item.LinkType)) {
                 throw "Unsafe local destination parent: $current"
             }
         }
         elseif ($Create) {
-            New-Item -ItemType Directory -Path $current -Force -ErrorAction Stop | Out-Null
+            New-Item -ItemType Directory -Path $currentIo -Force -ErrorAction Stop | Out-Null
         }
         else { throw "Local destination parent is missing: $current" }
     }
@@ -470,27 +976,54 @@ function Confirm-CloudLocalParentPath {
 function Save-CloudRemoteContent {
     param([string]$DriveId, $RemoteItem, [string]$LocalPath)
     if (-not $RemoteItem.id) { throw 'Cloud file has no item ID.' }
-    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f
-        [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
-    Invoke-MgGraphRequest -Method GET -Uri $uri -OutputFilePath $LocalPath -ErrorAction Stop | Out-Null
+    # Stream from the item's pre-authenticated download URL straight to disk. Graph SDK
+    # downloads are buffered in memory and fail above 2 GB.
+    $item = Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id))
+    $downloadUrl = [string]$item.'@microsoft.graph.downloadUrl'
+    if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
+        $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
+        Invoke-MgGraphRequest -Method GET -Uri $uri -OutputFilePath $LocalPath -ErrorAction Stop | Out-Null
+        return
+    }
+    $request = [Net.HttpWebRequest]::Create($downloadUrl)
+    $request.Method = 'GET'
+    $request.Timeout = 120000
+    $request.ReadWriteTimeout = 300000
+    $response = $request.GetResponse()
+    try {
+        $source = $response.GetResponseStream()
+        $target = New-Object IO.FileStream($LocalPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 1MB)
+        try { $source.CopyTo($target, 4MB) } finally { $target.Dispose(); $source.Dispose() }
+    } finally { $response.Dispose() }
+    $remoteQuickXor = $null
+    try { $remoteQuickXor = [string]$RemoteItem.file.hashes.quickXorHash } catch { }
+    if ($remoteQuickXor -and (Get-CloudQuickXorHash -LiteralPath $LocalPath) -cne $remoteQuickXor) {
+        throw 'Downloaded content does not match the cloud content hash; retry required.'
+    }
 }
 
 function Invoke-CloudPullFile {
-    param($Config, [string]$RelativePath, $RemoteItem, [string]$ExpectedSignature = '')
+    param($Config, [string]$RelativePath, $RemoteItem, [string]$ExpectedSignature = '', [switch]$ReplaceCloudOnly)
     if ($null -eq $RemoteItem -or $null -eq $RemoteItem.file) { throw 'Cloud item is not a downloadable file.' }
     $fullPath = Resolve-CloudLocalFilePath -Config $Config -RelativePath $RelativePath
     Confirm-CloudLocalParentPath -Config $Config -FullPath $fullPath -Create
-    $existing = $null
+    $existing = $null; $cloudOnlyExisting = $false
     if (Test-Path -LiteralPath $fullPath -PathType Container) { throw 'Local destination is a folder.' }
     if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
         $existing = Get-Item -LiteralPath $fullPath -Force
-        if (-not (Test-LocalContentPresent -Item $existing)) { throw 'Local destination is a cloud-only or linked item.' }
+        if (-not (Test-LocalContentPresent -Item $existing)) {
+            if (-not $ReplaceCloudOnly) { throw 'Local destination is a cloud-only or linked item.' }
+            $cloudOnlyExisting = $true
+        }
         if ($ExpectedSignature -and (Get-CloudLocalSignature -Item $existing) -ne $ExpectedSignature) {
             throw 'Local file changed while a cloud download was being prepared.'
         }
     }
-    $temporary = Join-Path (Split-Path -Parent $fullPath) ('.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial')
-    $backup = Join-Path (Split-Path -Parent $fullPath) ('.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.prepull-backup')
+    # Split-Path/Join-Path treat the extended-length \\?\ prefix as a PSDrive
+    # and fail with a null "drive" for company paths beyond MAX_PATH.
+    $parentPath = $fullPath.Substring(0, $fullPath.LastIndexOf('\'))
+    $temporary = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial'
+    $backup = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.prepull-backup'
     try {
         Save-CloudRemoteContent -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $temporary
         $remoteNow = Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath
@@ -503,12 +1036,19 @@ function Invoke-CloudPullFile {
         }
         if ($null -ne $existing) {
             $current = Get-Item -LiteralPath $fullPath -Force
-            if (-not (Test-LocalContentPresent -Item $current) -or
-                ($ExpectedSignature -and (Get-CloudLocalSignature -Item $current) -ne $ExpectedSignature)) {
-                throw 'Local file changed while the cloud download was in progress.'
+            if ($cloudOnlyExisting) {
+                if (-not $ReplaceCloudOnly -or (Test-LocalContentPresent -Item $current)) { throw 'Local item changed while the cloud download was in progress.' }
+                Remove-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+                [IO.File]::Move($temporary, $fullPath)
             }
-            [IO.File]::Replace($temporary, $fullPath, $backup)
-            if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
+            else {
+                if (-not (Test-LocalContentPresent -Item $current) -or
+                    ($ExpectedSignature -and (Get-CloudLocalSignature -Item $current) -ne $ExpectedSignature)) {
+                    throw 'Local file changed while the cloud download was in progress.'
+                }
+                [IO.File]::Replace($temporary, $fullPath, $backup)
+                if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
+            }
         }
         else {
             [IO.File]::Move($temporary, $fullPath)
@@ -537,19 +1077,37 @@ function Test-CloudVerifiedBaseline {
 
 function Invoke-CloudPathRepair {
     param($Config, [Parameter(Mandatory = $true)][string]$RelativePath, $RemoteItem = $null, [switch]$RemoteItemProvided,
-        [ValidateSet('Local', 'Cloud')][string]$ResolveWith, [switch]$AutoCreateIfRemoteMissing)
-    $state = Read-CloudState
+        [ValidateSet('Local', 'Cloud')][string]$ResolveWith, [switch]$AutoCreateIfRemoteMissing, [switch]$RestoreKnownCloudOnly,
+        # The OneDrive app reports this file in sync: a newer cloud version is OneDrive's to download.
+        # Writing it here as well would race OneDrive, so report it as deferred instead.
+        [switch]$DeferCloudDownload,
+        # Parallel workers: start from the caller's baseline entry and return the new entry
+        # instead of rewriting the whole state file; the caller saves once per batch.
+        [switch]$NoStateSave, $KnownEntry = $null)
+    $deferred = 0
+    if ($NoStateSave) {
+        $workerFiles = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if ($null -ne $KnownEntry) { $workerFiles[$RelativePath] = $KnownEntry }
+        $state = @{ Files = $workerFiles; ReviewPaths = @(); ReviewReasons = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase) }
+    }
+    else { $state = Read-CloudState }
     $errors = New-Object 'System.Collections.Generic.List[string]'
     $pushed = 0; $pulled = 0; $adopted = 0
     try {
+        if (-not (Test-CloudServerPathSupported -Config $Config -RelativePath $RelativePath)) {
+            throw (Get-CloudServerPathLimitMessage -Config $Config -RelativePath $RelativePath)
+        }
         $fullPath = Resolve-CloudLocalFilePath -Config $Config -RelativePath $RelativePath
         Confirm-CloudLocalParentPath -Config $Config -FullPath $fullPath
-        $local = $null
-        if (Test-Path -LiteralPath $fullPath -PathType Container) { throw 'Local path is a folder.' }
-        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            $candidate = Get-Item -LiteralPath $fullPath -Force
-            if (-not (Test-LocalContentPresent -Item $candidate)) { throw 'Local item is cloud-only or linked; native OneDrive must hydrate it.' }
-            $local = $candidate
+        $local = $null; $cloudOnly = $false
+        $candidate = Get-CloudLocalFileItemIfPresent -LiteralPath $fullPath
+        if ($null -ne $candidate -and $candidate.PSIsContainer) { throw 'Local path is a folder.' }
+        if ($null -ne $candidate) {
+            if (-not (Test-LocalContentPresent -Item $candidate)) {
+                if (-not $RestoreKnownCloudOnly) { throw 'Local item is cloud-only or linked; native OneDrive must hydrate it.' }
+                $cloudOnly = $true
+            }
+            else { $local = $candidate }
         }
         if (-not $RemoteItemProvided) { $RemoteItem = Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath }
         if ($null -ne $RemoteItem -and $null -eq $RemoteItem.file) { throw 'Cloud path is a folder.' }
@@ -557,12 +1115,20 @@ function Invoke-CloudPathRepair {
         # Entries from the previous one-way uploader did not prove local/cloud content equality.
         # Do not treat those historical ETag/signature pairs as authority to overwrite either side.
         $previous = if (Test-CloudVerifiedBaseline -Entry $previousRaw) { $previousRaw } else { $null }
-        if ($ResolveWith -eq 'Local') {
+        if ($cloudOnly) {
+            if ($null -eq $previous) { throw 'Cloud-only file has no verified baseline; it will not be restored automatically.' }
+            if ($null -eq $RemoteItem) { throw 'Cloud-only local file has no downloadable cloud version.' }
+            $downloaded = Invoke-CloudPullFile -Config $Config -RelativePath $RelativePath -RemoteItem $RemoteItem -ReplaceCloudOnly
+            $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-CloudFileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
+            $pulled++
+            Write-CloudLog "RESTORED-CLOUD-ONLY $RelativePath"
+        }
+        elseif ($ResolveWith -eq 'Local') {
             if ($null -eq $local) { throw 'Manual local resolution requires a locally available file.' }
-            $beforeHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+            $beforeHash = (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
             $uploaded = Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $RemoteItem
             $afterFile = Get-Item -LiteralPath $fullPath -Force
-            $afterHash = (Get-FileHash -LiteralPath $afterFile.FullName -Algorithm SHA256).Hash
+            $afterHash = (Get-CloudFileHash -LiteralPath $afterFile.FullName -Algorithm SHA256).Hash
             if ($beforeHash -ne $afterHash) { throw 'Local file changed during the manual cloud upload; the outcome needs review.' }
             $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $afterFile) -RemoteItem $uploaded -ContentHash $afterHash
             $pushed++
@@ -572,7 +1138,7 @@ function Invoke-CloudPathRepair {
             if ($null -eq $RemoteItem) { throw 'Manual cloud resolution requires a downloadable cloud file.' }
             $expectedSignature = if ($null -ne $local) { Get-CloudLocalSignature -Item $local } else { '' }
             $downloaded = Invoke-CloudPullFile -Config $Config -RelativePath $RelativePath -RemoteItem $RemoteItem -ExpectedSignature $expectedSignature
-            $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-FileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
+            $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-CloudFileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
             $pulled++
             Write-CloudLog "MANUAL-PULLED $RelativePath"
         }
@@ -581,24 +1147,42 @@ function Invoke-CloudPathRepair {
                 if (-not (Test-RemoteMatchesLocal -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $fullPath)) {
                     throw 'Local and cloud versions have no verified common baseline; manual conflict review required.'
                 }
-                $hash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+                $hash = (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
                 $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature $local) -RemoteItem $RemoteItem -ContentHash $hash
                 $adopted++
             }
             elseif ($null -ne $local -and $AutoCreateIfRemoteMissing) {
-                if($local.Length -eq 0 -or $local.Length -gt 250MB){throw 'New local-only file needs review because automatic readback is limited to non-empty files up to 250 MB.'}
-                $beforeHash=(Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
-                $uploaded=Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $null -CreateOnly
-                $afterHash=(Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+                $beforeHash=(Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+                $uploaded=$null; $uploadFailure=$null
+                try {$uploaded=Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $null -CreateOnly}
+                catch {$uploadFailure=$_}
+                if($uploaded -and $uploaded.id){
+                    # Graph stamps a new item with the upload time, and OneDrive then copies that
+                    # date back onto the local file. Keep the file's own modified date instead.
+                    try{
+                        $stamp=(Get-Item -LiteralPath $fullPath -Force).LastWriteTimeUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+                        $body=@{fileSystemInfo=@{lastModifiedDateTime=$stamp}} | ConvertTo-Json -Depth 3
+                        $null=Invoke-CloudGraph -Method PATCH -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f [Uri]::EscapeDataString([string]$Config.DriveId),[Uri]::EscapeDataString([string]$uploaded.id)) -Body $body
+                    }catch{Write-CloudLog "WARN could not keep modified date for $RelativePath`: $($_.Exception.Message)"}
+                }
+                $afterHash=(Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
                 if($beforeHash -ne $afterHash){throw 'Local file changed during create-only upload; review the cloud result.'}
                 $remoteNow=Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath
-                if(-not $remoteNow -or $remoteNow.id -ne $uploaded.id -or
-                    -not(Test-RemoteMatchesLocal -DriveId ([string]$Config.DriveId) -RemoteItem $remoteNow -LocalPath $fullPath)){
+                if(-not $remoteNow){
+                    # 409 with nothing readable yet: another client (usually the OneDrive app
+                    # itself) is creating the same name. Retry later rather than report a raw error.
+                    if($uploadFailure -and (Get-CloudResponseStatus $uploadFailure.Exception) -eq 409){throw 'Cloud name is being created by another client (OneDrive is uploading it); retry later.'}
+                    if($uploadFailure){throw $uploadFailure}
+                    throw 'New cloud file could not be read back.'
+                }
+                if($uploaded -and $remoteNow.id -ne $uploaded.id){throw 'Cloud item changed during create-only upload; review required.'}
+                if(-not(Test-RemoteMatchesLocal -DriveId ([string]$Config.DriveId) -RemoteItem $remoteNow -LocalPath $fullPath)){
+                    if($uploadFailure){throw 'Cloud file appeared during create-only upload with different content; manual conflict review required.'}
                     throw 'New cloud file could not be read back as the same content.'
                 }
                 $state.Files[$RelativePath]=New-CloudFileStateEntry -Signature (Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force)) -RemoteItem $remoteNow -ContentHash $afterHash
-                $pushed++
-                Write-CloudLog "CREATED $RelativePath"
+                if($uploaded){$pushed++; Write-CloudLog "CREATED $RelativePath"}
+                else{$adopted++; Write-CloudLog "ADOPTED-RACE $RelativePath"}
             }
             elseif ($null -ne $local) { throw 'Local-only file has no verified baseline; use an explicit migration review before upload.' }
             elseif ($null -ne $RemoteItem) { throw 'Cloud-only file has no verified baseline; use OneDrive or an explicit restore review before download.' }
@@ -624,31 +1208,39 @@ function Invoke-CloudPathRepair {
                 }
             }
             elseif ($localChange.Changed -and -not $remoteChanged) {
-                $beforeHash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
+                $beforeHash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
                 $uploaded = Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $RemoteItem
-                $afterHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
-                $signature = if ($beforeHash -eq $afterHash) { Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force) } else { 'retry' }
-                if ($beforeHash -ne $afterHash) { throw 'Local file changed during cloud upload; baseline preserved for review.' }
+                $afterHash = (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+                if ($beforeHash -ne $afterHash) {
+                    # The cloud already holds the uploaded version: record its eTag with a
+                    # 'retry' signature so the next pass re-uploads instead of reporting a false conflict.
+                    $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature 'retry' -RemoteItem $uploaded -ContentHash $beforeHash
+                    throw 'Local file changed during cloud upload; retry required.'
+                }
+                $signature = Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force)
                 $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature $signature -RemoteItem $uploaded -ContentHash $afterHash
                 $pushed++
                 Write-CloudLog "PUSHED $RelativePath"
-                if ($beforeHash -ne $afterHash) { throw 'Local file changed during cloud upload; retry required.' }
             }
             elseif (-not $localChange.Changed -and $remoteChanged) {
                 if (Test-RemoteMatchesLocal -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $fullPath) {
-                    $hash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
+                    $hash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
                     $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature $localChange.Signature -RemoteItem $RemoteItem -ContentHash $hash
                     $adopted++
                 }
+                elseif ($DeferCloudDownload) {
+                    $deferred++
+                    Write-CloudLog "DEFERRED-TO-ONEDRIVE $RelativePath"
+                }
                 else {
                     $downloaded = Invoke-CloudPullFile -Config $Config -RelativePath $RelativePath -RemoteItem $RemoteItem -ExpectedSignature $localChange.Signature
-                    $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-FileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
+                    $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-CloudFileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
                     $pulled++
                     Write-CloudLog "PULLED $RelativePath"
                 }
             }
             elseif (Test-RemoteMatchesLocal -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $fullPath) {
-                $hash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
+                $hash = if ($localChange.ContentHash) { $localChange.ContentHash } else { (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash }
                 $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature $localChange.Signature -RemoteItem $RemoteItem -ContentHash $hash
                 $adopted++
             }
@@ -660,8 +1252,15 @@ function Invoke-CloudPathRepair {
         $errors.Add($message)
         Write-CloudLog "ERROR $message"
     }
-    Save-CloudState -State $state
-    return [pscustomobject]@{ Pushed = $pushed; Pulled = $pulled; Adopted = $adopted; Failed = $errors.Count; Errors = @($errors) }
+    if (-not $NoStateSave) {
+        if($errors.Count -eq 0 -and $state.ReviewPaths -contains $RelativePath){
+            $state.ReviewPaths=@($state.ReviewPaths | Where-Object {$_ -ne $RelativePath})
+            $state.ReviewReasons.Remove($RelativePath) | Out-Null
+        }
+        Save-CloudState -State $state
+    }
+    return [pscustomobject]@{ Pushed = $pushed; Pulled = $pulled; Adopted = $adopted; Deferred = $deferred; Failed = $errors.Count; Errors = @($errors)
+        Path = $RelativePath; FileTracked = $state.Files.ContainsKey($RelativePath); FileEntry = $state.Files[$RelativePath] }
 }
 
 function Test-CloudBidirectionalRepairEnabled {
@@ -687,8 +1286,9 @@ function Get-CloudDeltaRelativePath {
 }
 
 function Get-CloudRemoteChangedPaths {
-    param($Config, [int]$MaxPages = 10)
-    $state = Read-CloudState
+    param($Config, [int]$MaxPages = 10, $State = $null)
+    # A caller that already holds the state passes it in, so a large state is not loaded twice.
+    $state = if ($null -ne $State) { $State } else { Read-CloudState }
     $next = if ($state.RemoteDeltaNextLink) { [string]$state.RemoteDeltaNextLink } elseif ($state.RemoteDeltaLink) { [string]$state.RemoteDeltaLink } else {
         ('https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,parentReference,lastModifiedDateTime' -f [Uri]::EscapeDataString([string]$Config.DriveId))
     }
@@ -700,7 +1300,12 @@ function Get-CloudRemoteChangedPaths {
             $isDeleted = $null -ne $item.PSObject.Properties['deleted']
             if ($null -eq $item.file -and -not $isDeleted) { continue }
             $relative = Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item
-            if ($relative -and $state.Files.ContainsKey($relative)) { $changed[$relative] = $true }
+            if (-not $relative -or -not $state.Files.ContainsKey($relative)) { continue }
+            # The first delta pass lists every file in the drive. Queue only real changes: a
+            # deletion, or a cloud version (eTag) different from the verified baseline.
+            $known = $state.Files[$relative]
+            if (-not $isDeleted -and $item.eTag -and $known -and [string]$known.ETag -eq [string]$item.eTag) { continue }
+            $changed[$relative] = $true
         }
         $next = [string]$page.'@odata.nextLink'
         if ($next) { $state.RemoteDeltaNextLink = $next }
@@ -710,7 +1315,11 @@ function Get-CloudRemoteChangedPaths {
         }
     }
     # Persist pending paths together with the cursor: a crash must not lose remote changes.
-    $state.PendingPaths = @(@($state.PendingPaths) + @($changed.Keys) | Select-Object -Unique)
+    # Append only new paths; Select-Object -Unique is quadratic on a long queue.
+    if ($changed.Count) {
+        $queued = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($state.PendingPaths), [StringComparer]::OrdinalIgnoreCase)
+        $state.PendingPaths = @(@($state.PendingPaths) + @($changed.Keys | Where-Object { $queued.Add([string]$_) }))
+    }
     Save-CloudState -State $state
     return @($changed.Keys)
 }
@@ -719,7 +1328,7 @@ function Get-CloudReconciliationPaths {
     param($Config, $State, [switch]$KnownOnly)
     $observed = @{}
     foreach ($file in (Get-LocalFiles -Root $Config.SourceRoot)) {
-        $relative = $file.FullName.Substring($Config.SourceRoot.Length).TrimStart('\')
+        $relative = Get-CloudLocalRelativePath -Config $Config -FullPath $file.FullName
         $observed[$relative] = $true
         $signature = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
         $previous = $State.Files[$relative]
@@ -745,7 +1354,9 @@ function Get-CloudReconciliationPaths {
 function Get-LocalFiles {
     param([string]$Root)
     $stack = New-Object 'System.Collections.Generic.Stack[string]'
-    $stack.Push($Root)
+    $rootNormal = ConvertFrom-CloudExtendedPath $Root
+    $rootIo = if($rootNormal.Length -ge 248){ConvertTo-CloudExtendedPath $rootNormal}else{$rootNormal}
+    $stack.Push($rootIo)
     while ($stack.Count -gt 0) {
         $directory = $stack.Pop()
         foreach ($item in (Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)) {
@@ -772,22 +1383,9 @@ function Invoke-CloudScan {
     $targeted = $null -ne $RelativePaths
     $files = if ($targeted) {
         foreach ($relativePath in $RelativePaths) {
-            if ([IO.Path]::IsPathRooted($relativePath) -or $relativePath -match '(^|[\\/])\.\.([\\/]|$)') {
-                throw "Unsafe relative path: $relativePath"
-            }
-            $fullPath = [IO.Path]::GetFullPath((Join-Path $Config.SourceRoot $relativePath))
-            if (-not $fullPath.StartsWith($Config.SourceRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                throw "Path escapes source root: $relativePath"
-            }
+            $fullPath = Resolve-CloudLocalFilePath -Config $Config -RelativePath $relativePath
             # Reject junction/symlink ancestors, including directory events.
-            $ancestor = $fullPath
-            while ($ancestor.Length -gt $Config.SourceRoot.Length) {
-                if (Test-Path -LiteralPath $ancestor) {
-                    $entry = Get-Item -LiteralPath $ancestor -Force
-                    if (-not [string]::IsNullOrWhiteSpace([string]$entry.LinkType)) { throw 'Linked paths are not allowed.' }
-                }
-                $ancestor = Split-Path -Parent $ancestor
-            }
+            Confirm-CloudLocalParentPath -Config $Config -FullPath $fullPath
             if (Test-Path -LiteralPath $fullPath -PathType Container) {
                 Get-LocalFiles -Root $fullPath
                 continue
@@ -801,7 +1399,11 @@ function Invoke-CloudScan {
     }
     else { Get-LocalFiles -Root $Config.SourceRoot }
     foreach ($file in $files) {
-        $relative = $file.FullName.Substring($Config.SourceRoot.Length).TrimStart('\')
+        $relative = Get-CloudLocalRelativePath -Config $Config -FullPath $file.FullName
+        if (-not (Test-CloudServerPathSupported -Config $Config -RelativePath $relative)) {
+            $failures.Add(('{0}: {1}' -f $relative,(Get-CloudServerPathLimitMessage -Config $Config -RelativePath $relative)))
+            continue
+        }
         $signature = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
         $previous = $state.Files[$relative]
         if ($null -ne $previous -and $previous.Signature -eq $signature -and
@@ -836,9 +1438,9 @@ function Invoke-CloudScan {
             if ($null -ne $previous -and $null -eq $remote -and $previous.ETag) {
                 throw 'Cloud file was deleted independently; manual conflict review required.'
             }
-            $beforeHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            $beforeHash = (Get-CloudFileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
             $uploaded = Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $relative -LocalPath $file.FullName -RemoteItem $remote
-            $afterHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            $afterHash = (Get-CloudFileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
             $savedSignature = if ($beforeHash -eq $afterHash) { $signature } else { 'retry' }
             $state.Files[$relative] = @{ Signature = $savedSignature; ETag = [string]$uploaded.eTag }
             $changed++
@@ -904,8 +1506,9 @@ if ($SetupSharePoint) {
     if (-not $SharePointLibraryUrl -or -not $SourceRoot) {
         throw 'Provide both -SharePointLibraryUrl and -SourceRoot.'
     }
-    $root = [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')
-    if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw "Source folder is unavailable: $root" }
+    $root = Normalize-CloudLocalRoot $SourceRoot
+    $rootIo = if ($root.Length -ge 248) { ConvertTo-CloudExtendedPath $root } else { $root }
+    if (-not (Test-Path -LiteralPath $rootIo -PathType Container)) { throw "Source folder is unavailable: $root" }
     if (Test-Path -LiteralPath $StatePath) {
         throw "Existing backup state belongs to another target or run: $StatePath. Keep it; use a fresh state path or ask IT to migrate it."
     }
@@ -994,7 +1597,7 @@ if ($Once) {
     $targetPaths = if ($RelativePath.Count -gt 0) { $RelativePath } else { $null }
     if ($Repair) {
         $repairPaths = if ($targetPaths) { @($targetPaths) } else {
-            @(Get-LocalFiles -Root $config.SourceRoot | ForEach-Object { $_.FullName.Substring($config.SourceRoot.Length).TrimStart('\') })
+            @(Get-LocalFiles -Root $config.SourceRoot | ForEach-Object { Get-CloudLocalRelativePath -Config $config -FullPath $_.FullName })
         }
         $errors = New-Object 'System.Collections.Generic.List[string]'
         $pushed = 0; $pulled = 0; $adopted = 0

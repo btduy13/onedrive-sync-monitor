@@ -45,13 +45,28 @@ function Confirm-Payload {
 function Resolve-CloudTestFile {
     param([string]$SourceRoot, [string]$RelativePath)
     if ([string]::IsNullOrWhiteSpace($RelativePath)) { throw 'Enter a file path or press Enter to skip.' }
-    if ([IO.Path]::IsPathRooted($RelativePath) -or $RelativePath -match '^[A-Za-z]:' -or $RelativePath.Contains(':')) {
+    $relative = $RelativePath.Replace('/','\')
+    if ([IO.Path]::IsPathRooted($relative) -or $relative -match '^[A-Za-z]:' -or $relative.Contains(':')) {
         throw 'Enter a file path relative to the selected source folder, for example Documents\test.txt; do not enter a drive such as Z:\.'
     }
-    $root = [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')
-    $candidate = [IO.Path]::GetFullPath((Join-Path $root $RelativePath))
-    if (-not $candidate.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
-        -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    foreach ($segment in ($relative -split '\\')) {
+        if ([string]::IsNullOrWhiteSpace($segment) -or $segment -in @('.','..') -or $segment.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+            throw 'The test file path contains an unsafe path segment.'
+        }
+    }
+    $root = ([string]$SourceRoot).Trim().Trim('"')
+    if ($root.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { $root = '\\' + $root.Substring(8) }
+    elseif ($root.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) { $root = $root.Substring(4) }
+    if (-not [IO.Path]::IsPathRooted($root)) { throw 'The selected source folder must be an absolute local path.' }
+    $root = $root.TrimEnd('\')
+    if ($root -match '^[A-Za-z]:$') { $root += '\' }
+    $candidate = if ($root.EndsWith('\')) { $root + $relative } else { $root + '\' + $relative }
+    # String composition after segment validation avoids the legacy 260-character
+    # GetFullPath limit in Windows PowerShell 5.1.
+    $candidateIo = if ($candidate.Length -ge 248) {
+        if ($candidate.StartsWith('\\')) { '\\?\UNC\' + $candidate.TrimStart('\') } else { '\\?\' + $candidate }
+    } else { $candidate }
+    if (-not (Test-Path -LiteralPath $candidateIo -PathType Leaf)) {
         throw 'This file does not exist inside the selected source folder.'
     }
     return $candidate

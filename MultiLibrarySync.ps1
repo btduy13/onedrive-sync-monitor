@@ -53,10 +53,7 @@ function Get-SyncMappings {
 
 function Save-LibraryJson {
     param($Value,[string]$Path)
-    New-Item -ItemType Directory -Path (Split-Path $Path -Parent) -Force | Out-Null
-    $tmp = $Path + '.tmp'
-    $Value | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    Write-CloudJsonFile -Value $Value -Path $Path -Depth 12
 }
 
 function Resolve-SyncLibrary {
@@ -83,66 +80,859 @@ function Test-LibraryWriteAccess {
     # A unique non-sensitive probe is the evidence of actual write access, not token scope alone.
     $name = 'OneDriveMonitor-PermissionProbe-'+[guid]::NewGuid().ToString('N')+'.txt'
     $file = Join-Path $Folder $name
-    [IO.File]::WriteAllText($file,('OneDrive Monitor permission check '+[DateTime]::UtcNow.ToString('o')))
-    $result=Send-CloudFile -DriveId $Target.DriveId -RelativePath $name -LocalPath $file -RemoteItem $null
-    if (-not (Test-RemoteMatchesLocal -DriveId $Target.DriveId -RemoteItem $result -LocalPath $file)) { throw 'Write/readback probe failed.' }
-    return [pscustomobject]@{ DriveId=$Target.DriveId; Account=$Target.Account; TenantId=$Target.TenantId; Probe=$name; VerifiedUtc=[DateTime]::UtcNow.ToString('o') }
+    $remoteId=''
+    $verified=$false
+    try {
+        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        [IO.File]::WriteAllText($file,('OneDrive Monitor permission check '+[DateTime]::UtcNow.ToString('o')))
+        $result=Send-CloudFile -DriveId $Target.DriveId -RelativePath $name -LocalPath $file -RemoteItem $null
+        $remoteId=[string]$result.id
+        if (-not (Test-RemoteMatchesLocal -DriveId $Target.DriveId -RemoteItem $result -LocalPath $file)) { throw 'Write/readback probe failed.' }
+        $verified=$true
+        return [pscustomobject]@{ DriveId=$Target.DriveId; Account=$Target.Account; TenantId=$Target.TenantId; VerifiedUtc=[DateTime]::UtcNow.ToString('o') }
+    }
+    finally {
+        $cleanupError=''
+        if(-not $remoteId){
+            try {
+                $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $name
+                if($remote){$remoteId=[string]$remote.id}
+            } catch { }
+        }
+        if($remoteId){
+            try {
+                $uri='https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f
+                    [Uri]::EscapeDataString($Target.DriveId),[Uri]::EscapeDataString($remoteId)
+                Invoke-CloudGraph -Method DELETE -Uri $uri | Out-Null
+            } catch { $cleanupError='Cloud probe cleanup failed: '+$_.Exception.Message }
+        }
+        if(Test-Path -LiteralPath $file -PathType Leaf){
+            try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop }
+            catch { if(-not $cleanupError){$cleanupError='Local probe cleanup failed: '+$_.Exception.Message} }
+        }
+        if($verified -and $cleanupError){throw $cleanupError}
+    }
+}
+
+function Test-OwnedPermissionProbeFile {
+    param($Item)
+    if($null -eq $Item -or $Item.PSIsContainer -or $Item.Name -cnotmatch '^OneDriveMonitor-PermissionProbe-[a-f0-9]{32}\.txt$' -or $Item.Length -gt 1024){return $false}
+    try {
+        return [IO.File]::ReadAllText((ConvertTo-CloudExtendedPath $Item.FullName)).StartsWith('OneDrive Monitor permission check ',[StringComparison]::Ordinal)
+    } catch { return $false }
+}
+
+function Clear-LibraryPermissionProbeArtifacts {
+    param($Target,[string]$Folder)
+    $removed=0
+    foreach($local in @(Get-ChildItem -LiteralPath $Folder -Filter 'OneDriveMonitor-PermissionProbe-*.txt' -File -ErrorAction SilentlyContinue)){
+        if(-not(Test-OwnedPermissionProbeFile $local)){continue}
+        try {
+            $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $local.Name
+            # A similarly named user file must never be removed. Clean the
+            # cloud copy only when it still exactly matches this app-owned probe.
+            if($remote -and -not(Test-RemoteMatchesLocal -DriveId $Target.DriveId -RemoteItem $remote -LocalPath $local.FullName)){continue}
+            if($remote){
+                $uri='https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f
+                    [Uri]::EscapeDataString($Target.DriveId),[Uri]::EscapeDataString([string]$remote.id)
+                Invoke-CloudGraph -Method DELETE -Uri $uri | Out-Null
+            }
+            Remove-Item -LiteralPath $local.FullName -Force -ErrorAction Stop
+            $removed++
+        } catch {
+            # Permission probes are non-production artifacts. Leave an item for
+            # a later safe retry rather than hiding a failed cleanup operation.
+        }
+    }
+    return $removed
+}
+
+# Paths the user chose to skip from the dashboard, loaded per library from ignored.json.
+$script:LibraryUserIgnored=$null
+
+function Get-LibraryUserIgnored {
+    param([string]$Folder)
+    $set=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $file=Join-Path $Folder 'ignored.json'
+    if(Test-Path -LiteralPath $file -PathType Leaf){
+        # Enumerate the parsed array directly: PowerShell 5.1 emits it as one pipeline object.
+        try{foreach($path in (ConvertFrom-Json -InputObject (Get-Content -LiteralPath $file -Raw -ErrorAction Stop))){if($path -is [string] -and $path){[void]$set.Add($path)}}}
+        catch{}
+    }
+    return ,$set
 }
 
 function Test-LibraryIgnoredPath {
     param([string]$Path)
-    $leaf=Split-Path $Path -Leaf
-    return ($leaf -ieq 'desktop.ini' -or $leaf -match '^\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+    if($null -ne $script:LibraryUserIgnored -and $script:LibraryUserIgnored.Contains($Path)){return $true}
+    if($null -ne $script:LibrarySyncOptions -and (Get-LibraryFileClass -Path $Path) -eq 'Excluded'){return $true}
+    $leaf=$Path.Substring($Path.LastIndexOf('\')+1)
+    return ($leaf -ieq 'desktop.ini' -or
+        $leaf -match '^\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -or
+        $Path -match '(^|\\)\.git(\\|$)')
+}
+
+function Test-LibraryAddressablePath {
+    param([string]$Path)
+    # Company document paths commonly exceed the legacy MAX_PATH limit. They
+    # are supported through the extended-path resolver; only blank paths are invalid.
+    return -not [string]::IsNullOrWhiteSpace($Path)
 }
 
 function Get-LibraryWorkStatus {
-    param([int]$ErrorCount,[int]$Pending,[int]$Tracked,[int]$ScanRemainingFolders)
-    if($ErrorCount -gt 0){return 'NeedsReview'}
+    param([int]$ErrorCount,[int]$Pending,[int]$Tracked,[int]$ScanRemainingFolders,[int]$ReviewCount=0)
+    # Only a durable review item needs human action.  A transport or file race
+    # is kept in the retry queue and must not be displayed as a conflict.
+    if($ReviewCount -gt 0){return 'NeedsReview'}
+    if($ErrorCount -gt 0){return 'Retrying'}
     if($Pending -gt 0){return 'Pending'}
-    if($Tracked -gt 0){return 'Monitoring'}
     if($ScanRemainingFolders -gt 0){return 'Scanning'}
+    if($Tracked -gt 0){return 'Monitoring'}
     return 'BaselineRequired'
 }
 
+function Test-LibraryReviewRequired {
+    param([string]$ErrorText)
+    foreach($reason in @(
+        'Local and cloud versions have no verified common baseline',
+        'Local and cloud versions both changed',
+        'Local deletion conflicts with a cloud change',
+        'Local file was deleted independently',
+        'Cloud file was deleted independently',
+        'Cloud-only file has no verified baseline',
+        'Cloud-only local file has no downloadable cloud version',
+        'Local-only file has no verified baseline',
+        'Cloud item changed during create-only upload; review required',
+        'Cloud file appeared during create-only upload with different content',
+        'Cloud file is absent without a verified baseline',
+        'Local path is a folder',
+        'Local destination is a folder',
+        'Cloud path is a folder',
+        'Cloud item is not a downloadable file',
+        'Local destination parent is missing',
+        'exceeds Microsoft''s 400-character SharePoint/OneDrive URL-path limit'
+    )){if($ErrorText.Contains($reason)){return $true}}
+    return $false
+}
+
+function Clear-LibraryAbandonedReviewPaths {
+    param($Target,$State,[int]$MaxPaths=10)
+    # A review item is only safe to remove when neither side contains the file.
+    # This handles a short-lived test/temporary folder that was deleted by both
+    # the local client and Graph after it was observed by the watcher or delta.
+    $removed=0
+    foreach($path in @($State.ReviewPaths | Select-Object -First $MaxPaths)){
+        try{
+            $local=Resolve-CloudLocalFilePath $Target $path
+            if(Test-Path -LiteralPath $local -PathType Leaf){continue}
+            if(Clear-LibraryGonePath -Target $Target -State $State -Path $path){$removed++}
+        }catch{
+            # A transient Graph failure must leave the review item intact.
+        }
+    }
+    return $removed
+}
+
+function Update-LibraryReviewPaths {
+    param($Target,$State,[string]$Folder,[int]$MaxPaths=20)
+    # A review item waits for a person, unless the two copies become identical (OneDrive
+    # finished syncing, or someone fixed it by hand). Re-check a few each cycle, in rotation,
+    # and record a baseline for the ones that now match. Different copies stay for review.
+    $paths=@($State.ReviewPaths)
+    if($paths.Count -eq 0){return 0}
+    if($null -eq $script:LibraryReviewCursor){$script:LibraryReviewCursor=@{}}
+    $start=[int]$script:LibraryReviewCursor[$Folder]
+    $count=[Math]::Min($MaxPaths,$paths.Count)
+    $script:LibraryReviewCursor[$Folder]=$start+$count
+    $resolved=0
+    for($i=0;$i -lt $count;$i++){
+        $path=[string]$paths[($start+$i)%$paths.Count]
+        try{
+            $local=Resolve-CloudLocalFilePath -Config $Target -RelativePath $path
+            $item=Get-CloudLocalFileItemIfPresent -LiteralPath $local
+            if($null -eq $item -or $item.PSIsContainer -or -not(Test-LocalContentPresent -Item $item)){continue}
+            if(Test-LibraryFileBusy -FullPath $local -Item $item){continue}
+            $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $path
+            if($null -eq $remote -or $null -eq $remote.file){continue}
+            if(-not(Test-RemoteMatchesLocal -DriveId $Target.DriveId -RemoteItem $remote -LocalPath $local)){continue}
+            # The file must not have changed while it was compared.
+            $after=Get-CloudLocalFileItemIfPresent -LiteralPath $local
+            if($null -eq $after -or (Get-CloudLocalSignature $after) -ne (Get-CloudLocalSignature $item)){continue}
+            $State.Files[$path]=New-CloudFileStateEntry -Signature (Get-CloudLocalSignature $item) -RemoteItem $remote -ContentHash ((Get-CloudFileHash -LiteralPath $local).Hash)
+            $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
+            $State.ReviewReasons.Remove($path) | Out-Null
+            $State.PendingPaths=@(@($State.PendingPaths) -ne $path)
+            Write-CloudLog "REVIEW-CLEARED $path (local and cloud copies are identical)"
+            $resolved++
+        }catch{
+            # A Graph or file error leaves the item for the next pass.
+        }
+    }
+    return $resolved
+}
+
+function Clear-LibraryGonePath {
+    param($Target,$State,[string]$Path)
+    $local=Resolve-CloudLocalFilePath $Target $Path
+    if(Test-Path -LiteralPath $local -PathType Leaf){return $false}
+    $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $Path
+    # The repair engine operates on files. FileSystemWatcher can report a
+    # deleted or renamed directory after it has disappeared locally; treating
+    # that structural event as a file leads to a permanent “Cloud path is a
+    # folder” retry. Leave folder synchronization to OneDrive and discard only
+    # this non-file work item.
+    if($remote -and $remote.folder){
+        $State.Files.Remove($Path) | Out-Null
+        $State.PendingPaths=@(@($State.PendingPaths) -ne $Path)
+        $State.ReviewPaths=@(@($State.ReviewPaths) -ne $Path)
+        $State.ReviewReasons.Remove($Path) | Out-Null
+        return $true
+    }
+    if($remote){return $false}
+    $State.Files.Remove($Path) | Out-Null
+    $State.PendingPaths=@(@($State.PendingPaths) -ne $Path)
+    $State.ReviewPaths=@(@($State.ReviewPaths) -ne $Path)
+    $State.ReviewReasons.Remove($Path) | Out-Null
+    return $true
+}
+
+function Clear-LibraryIgnoredPaths {
+    param($State,[string]$Folder='')
+    # Checking every tracked file costs seconds on a large library, and tracked files only
+    # become ignored when the ignore list or excluded patterns change. Check them all on the
+    # first cycle and after such a change; otherwise check only the queued and review paths.
+    $fingerprint=(@(if($script:LibraryUserIgnored){$script:LibraryUserIgnored | Sort-Object}) -join '|')+'#'+(@(if($script:LibrarySyncOptions){$script:LibrarySyncOptions.ExcludedPatterns}) -join '|')
+    if($null -eq $script:LibraryIgnoreFingerprint){$script:LibraryIgnoreFingerprint=@{}}
+    $candidates=if(-not $Folder -or $script:LibraryIgnoreFingerprint[$Folder] -cne $fingerprint){@($State.Files.Keys)+@($State.PendingPaths)+@($State.ReviewPaths)}else{@($State.PendingPaths)+@($State.ReviewPaths)}
+    $ignored=@($candidates | Where-Object {Test-LibraryIgnoredPath ([string]$_)} | Select-Object -Unique)
+    if($Folder){$script:LibraryIgnoreFingerprint[$Folder]=$fingerprint}
+    foreach($path in $ignored){
+        $State.Files.Remove([string]$path) | Out-Null
+        $State.PendingPaths=@(@($State.PendingPaths) -ne $path)
+        $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
+        $State.ReviewReasons.Remove([string]$path) | Out-Null
+    }
+    return $ignored.Count
+}
+
+function New-LibraryScanState {
+    param([Parameter(Mandatory = $true)][string]$SourceRoot)
+    return [pscustomobject]@{
+        # Version 3 records a complete OneDrive-aware traversal. Earlier
+        # checkpoints may have skipped cloud reparse-point folders.
+        SchemaVersion = 3
+        SourceRoot = (ConvertFrom-CloudExtendedPath $SourceRoot).TrimEnd('\')
+        Queue = @('')
+        Index = 0
+        KnownIndex = 0
+        InitialCompleted = $false
+        InitialEntriesVisited = [long]0
+        InitialFoldersVisited = [long]0
+    }
+}
+
+function Move-LibraryScanRecovery {
+    param([Parameter(Mandatory = $true)][string]$ScanFile)
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
+    $recovery = $ScanFile + '.recovery-' + $stamp + '-' + [guid]::NewGuid().ToString('N').Substring(0,8) + '.json'
+    Move-Item -LiteralPath $ScanFile -Destination $recovery -Force -ErrorAction Stop
+    return $recovery
+}
+
+function Read-LibraryScanState {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScanFile,
+        [Parameter(Mandatory = $true)][string]$SourceRoot,
+        [long]$MaxBytes = 67108864
+    )
+    $normalRoot = (ConvertFrom-CloudExtendedPath $SourceRoot).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $ScanFile -PathType Leaf)) {
+        return New-LibraryScanState -SourceRoot $normalRoot
+    }
+
+    $item = Get-Item -LiteralPath $ScanFile -Force -ErrorAction Stop
+    if ($item.Length -gt $MaxBytes) {
+        Move-LibraryScanRecovery -ScanFile $ScanFile | Out-Null
+        return New-LibraryScanState -SourceRoot $normalRoot
+    }
+
+    try {
+        $scan = [IO.File]::ReadAllText($ScanFile, [Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        Move-LibraryScanRecovery -ScanFile $ScanFile | Out-Null
+        return New-LibraryScanState -SourceRoot $normalRoot
+    }
+
+    # A checkpoint without source provenance can refer to a previous mount
+    # layout. Reusing it could scan the wrong relative paths, so restart the
+    # metadata-only baseline rather than touching a user file incorrectly.
+    $sameRoot = $scan.PSObject.Properties['SourceRoot'] -and
+        ([string]$scan.SourceRoot).TrimEnd('\').Equals($normalRoot, [StringComparison]::OrdinalIgnoreCase)
+    $currentSchema = if($scan.PSObject.Properties['SchemaVersion']){[int]$scan.SchemaVersion}else{0}
+    if (-not $sameRoot -or $currentSchema -lt 3) {
+        Move-LibraryScanRecovery -ScanFile $ScanFile | Out-Null
+        return New-LibraryScanState -SourceRoot $normalRoot
+    }
+    if (-not $scan.PSObject.Properties['InitialCompleted']) { $scan | Add-Member -NotePropertyName InitialCompleted -NotePropertyValue $false }
+    if (-not $scan.PSObject.Properties['InitialEntriesVisited']) { $scan | Add-Member -NotePropertyName InitialEntriesVisited -NotePropertyValue ([long]0) }
+    if (-not $scan.PSObject.Properties['InitialFoldersVisited']) { $scan | Add-Member -NotePropertyName InitialFoldersVisited -NotePropertyValue ([long]0) }
+    return $scan
+}
+
+function Test-LibraryInitialScanComplete {
+    param([string]$Folder)
+    try { return [bool]((Get-Content -LiteralPath (Join-Path $Folder 'scan.json') -Raw -ErrorAction Stop | ConvertFrom-Json).InitialCompleted) } catch { return $false }
+}
+
 function Get-LibraryLocalChangedPaths {
-    param($Target,[string]$Folder,$State,[int]$MaxEntries=100,[int]$MaxSeconds=8)
+    param($Target,[string]$Folder,$State,[int]$MaxEntries=100,[int]$MaxSeconds=8,[int]$MaxInitialEntries=0)
     $scanFile=Join-Path $Folder 'scan.json'
-    $scan=if(Test-Path $scanFile){Get-Content $scanFile -Raw | ConvertFrom-Json}else{[pscustomobject]@{Queue=@('');Index=0;KnownIndex=0}}
+    $scan=Read-LibraryScanState -ScanFile $scanFile -SourceRoot $Target.SourceRoot
+    $entryBudget=if(-not $scan.InitialCompleted -and $MaxInitialEntries -gt 0){$MaxInitialEntries}else{$MaxEntries}
     $queue=New-Object 'System.Collections.Generic.List[string]'
     foreach($part in @($scan.Queue)){$queue.Add([string]$part)}
     if($queue.Count -eq 0){$queue.Add('');$scan.Index=0}
+    # Advance a cursor instead of shifting every queued folder on completion.
+    # A large document library can have tens of thousands of pending folders.
+    $queueHead=0
     $changed=New-Object 'System.Collections.Generic.List[string]'
+    # Untracked files OneDrive already synced only need a baseline recorded. A library with a
+    # build or package folder (node_modules, .venv) has tens of thousands of them, so each scan
+    # hands over at most this many; the next scan continues with the ones still untracked.
+    $baselineBudget=1000
     $count=0; $until=[DateTime]::UtcNow.AddSeconds($MaxSeconds)
-    $cachedRelative=$null;$cachedEntries=@()
-    while($queue.Count -gt 0 -and $count -lt $MaxEntries -and [DateTime]::UtcNow -lt $until){
-        $relative=[string]$queue[0]
-        $directory=if($relative){Resolve-CloudLocalFilePath -Config $Target -RelativePath $relative}else{$Target.SourceRoot}
-        if(-not(Test-Path -LiteralPath $directory -PathType Container)){$queue.RemoveAt(0);$scan.Index=0;continue}
-        if($relative){Confirm-CloudLocalParentPath -Config $Target -FullPath $directory}
-        if($cachedRelative -cne $relative){$cachedEntries=@(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop | Sort-Object Name);$cachedRelative=$relative}
-        if([int]$scan.Index -ge $cachedEntries.Count){$queue.RemoveAt(0);$scan.Index=0;$cachedRelative=$null;continue}
-        $entry=$cachedEntries[[int]$scan.Index];$scan.Index=[int]$scan.Index+1;$count++
-        $path=if($relative){$relative+'\'+$entry.Name}else{$entry.Name}
-        if($entry.PSIsContainer){
-            if(($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -or [string]::IsNullOrWhiteSpace([string]$entry.LinkType)){$queue.Add($path)}
-            continue
+    $cachedRelative=$null;$cachedEntries=$null;$cachedPosition=0
+    [void](Get-LibraryCloudFilesState -Path $Target.SourceRoot)
+    try {
+        while($queueHead -lt $queue.Count -and $count -lt $entryBudget -and [DateTime]::UtcNow -lt $until){
+            $relative=[string]$queue[$queueHead]
+            if($relative -and -not(Test-LibraryAddressablePath $relative)){
+                $queueHead++;$scan.Index=0;$cachedRelative=$null
+                if(-not $scan.InitialCompleted){$scan.InitialFoldersVisited=[int]$scan.InitialFoldersVisited+1}
+                continue
+            }
+            $directory=if($relative){Resolve-CloudLocalFilePath -Config $Target -RelativePath $relative}else{$Target.SourceRoot}
+            if(-not(Test-Path -LiteralPath $directory -PathType Container)){
+                # A missing library root must not look like an empty, fully scanned library.
+                if(-not $relative){throw 'Library source root is missing; scan state retained.'}
+                $queueHead++;$scan.Index=0
+                if(-not $scan.InitialCompleted){$scan.InitialFoldersVisited=[int]$scan.InitialFoldersVisited+1}
+                continue
+            }
+            # One unreadable folder (access denied, path too long, transient lock)
+            # must not abort the whole pass and leave the cursor stuck on it forever.
+            $folderDone=$false
+            try{
+                if($cachedRelative -cne $relative){
+                    # One native listing per folder returns name, size, date, link and OneDrive
+                    # state together. Links are never queued, so a queued folder is always below a
+                    # checked parent and needs no separate parent-path check.
+                    $cachedEntries=$null
+                    $cachedEntries=[OdsmCloudFiles]::ListDirectory((ConvertTo-CloudExtendedPath $directory))
+                    $cachedPosition=[int]$scan.Index
+                    $cachedRelative=$relative
+                }
+                if($cachedPosition -ge $cachedEntries.Length){$folderDone=$true}
+            }catch{
+                # An unreadable root is a blocking fault, not an empty library.
+                if(-not $relative){throw}
+                $folderDone=$true
+            }
+            if($folderDone){
+                $queueHead++;$scan.Index=0;$cachedRelative=$null;$cachedEntries=$null
+                if(-not $scan.InitialCompleted){$scan.InitialFoldersVisited=[int]$scan.InitialFoldersVisited+1}
+                continue
+            }
+            $entry=$cachedEntries[$cachedPosition]; $cachedPosition++
+            $scan.Index=[int]$scan.Index+1;$count++
+            $name=$entry.Name
+            $path=if($relative){$relative+'\'+$name}else{$name}
+            # OneDrive items are reparse points with a cloud tag; a real junction or symlink
+            # could point back into the tree and is never followed or synced.
+            if($entry.IsLink){continue}
+            if($entry.IsDirectory){
+                if($name -ine '.git' -and -not($script:LibraryUserIgnored -and $script:LibraryUserIgnored.Contains($path))){$queue.Add($path)}
+                continue
+            }
+            if(-not $entry.ContentPresent -or $name.StartsWith('~$') -or $name.EndsWith('.tmp') -or $name.StartsWith('.onedrive-sync-monitor') -or (Test-LibraryIgnoredPath $path)){continue}
+            $previous=$State.Files[$path]
+            if(-not $previous -and $entry.CloudState -ge 0 -and ($entry.CloudState -band 0x8)){
+                if($baselineBudget -gt 0){$baselineBudget--;$changed.Add($path)}
+            }
+            elseif(-not $previous -or [string]$previous.Signature -ne $entry.Signature -or -not $previous.ETag){$changed.Add($path)}
+            # OneDrive placeholder (0x1) without IN_SYNC (0x8): OneDrive still owes this file.
+            elseif($entry.CloudState -ge 0 -and ($entry.CloudState -band 0x1) -and -not($entry.CloudState -band 0x8)){$changed.Add($path)}
         }
-        if(-not(Test-LocalContentPresent -Item $entry) -or $entry.Name.StartsWith('~$') -or $entry.Name.EndsWith('.tmp') -or $entry.Name.StartsWith('.onedrive-sync-monitor') -or (Test-LibraryIgnoredPath $path)){continue}
-        $previous=$State.Files[$path]
-        $signature=Get-CloudLocalSignature -Item $entry
-        if(-not $previous -or [string]$previous.Signature -ne $signature -or -not $previous.ETag){$changed.Add($path)}
     }
+    finally { $cachedEntries=$null }
+    # Re-check tracked files by size and modified time (no content read). The first cycle after
+    # the supervisor starts checks all of them, so edits made while it was stopped or restarting
+    # (the watcher was not running) are not left for the slow rolling scan; later cycles check
+    # 1,000 in rotation. A cheap .NET stat keeps 30,000 files to a few seconds.
     $known=@($State.Files.Keys | Sort-Object)
-    for($i=0;$i -lt [Math]::Min(5,$known.Count);$i++){
+    if($null -eq $script:LibraryKnownSweepDone){$script:LibraryKnownSweepDone=@{}}
+    $knownBudget=if($script:LibraryKnownSweepDone.ContainsKey($Folder)){[Math]::Min(1000,$known.Count)}else{$known.Count}
+    for($i=0;$i -lt $knownBudget;$i++){
         $index=([int]$scan.KnownIndex+$i)%$known.Count
         $path=[string]$known[$index]
-        $local=Resolve-CloudLocalFilePath -Config $Target -RelativePath $path
-        if(-not(Test-Path -LiteralPath $local -PathType Leaf)){$changed.Add($path)}
-        elseif(Test-LocalContentPresent -Item (Get-Item -LiteralPath $local -Force)){$changed.Add($path)}
+        if(-not(Test-LibraryAddressablePath $path) -or (Test-LibraryIgnoredPath $path)){continue}
+        try{$info=New-Object IO.FileInfo (ConvertTo-CloudExtendedPath (Resolve-CloudLocalFilePath -Config $Target -RelativePath $path))}catch{continue}
+        if(-not $info.Exists){$changed.Add($path); continue}
+        # Online-only placeholders are OneDrive's; only files with local content are compared.
+        if(([int]$info.Attributes -band 0x441000) -ne 0){continue}
+        $entry=$State.Files[$path]
+        if(('{0}|{1}' -f $info.Length,$info.LastWriteTimeUtc.Ticks) -ne [string]$entry.Signature){$changed.Add($path)}
     }
-    if($known.Count){$scan.KnownIndex=([int]$scan.KnownIndex+[Math]::Min(5,$known.Count))%$known.Count}
-    $scan.Queue=@($queue.ToArray());Save-LibraryJson $scan $scanFile
-    return @($changed.ToArray() | Select-Object -Unique)
+    $script:LibraryKnownSweepDone[$Folder]=$true
+    if($known.Count){$scan.KnownIndex=([int]$scan.KnownIndex+$knownBudget)%$known.Count}
+    if(-not $scan.InitialCompleted){
+        $scan.InitialEntriesVisited=[long]$scan.InitialEntriesVisited+$count
+        if($queueHead -eq $queue.Count){$scan.InitialCompleted=$true}
+    }
+    $scan.Queue=@($queue.GetRange($queueHead,$queue.Count-$queueHead).ToArray());Save-LibraryJson $scan $scanFile
+    $unique=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    return @($changed.ToArray() | Where-Object {$unique.Add($_)})
+}
+
+# ---- Background folder scans ----------------------------------------------------------
+# Each library is scanned in its own background runspace while the sync loop keeps
+# transferring, so a large library is not limited to a few seconds of scanning per cycle.
+$script:LibraryScanAsync = $false
+$script:LibraryScanJobs = @{}
+$script:LibraryScanPool = $null
+
+function Clear-LibraryMemory {
+    # Each cycle loads and drops full copies of large state files. Compact the large-object
+    # heap once per cycle so the freed memory goes back to Windows instead of staying reserved.
+    [Runtime.GCSettings]::LargeObjectHeapCompactionMode = [Runtime.GCLargeObjectHeapCompactionMode]::CompactOnce
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [GC]::Collect()
+}
+
+function New-LibrarySessionState {
+    param([switch]$NoGraph)
+    # Workers get this script's functions and the Graph module (the signed-in Graph session
+    # is shared by the whole process). Folder scans never call Graph, so they skip the module.
+    $sessionState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $graphModule = Get-Module Microsoft.Graph.Authentication | Select-Object -First 1
+    if ($graphModule -and -not $NoGraph) { $sessionState.ImportPSModule(@($graphModule.Path)) }
+    foreach ($function in @(Get-ChildItem function: | Where-Object { $_.ScriptBlock.File -and ($_.ScriptBlock.File -like '*OneDriveCloudBackup.ps1' -or $_.ScriptBlock.File -like '*MultiLibrarySync.ps1') })) {
+        $sessionState.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry($function.Name, $function.Definition)))
+    }
+    return $sessionState
+}
+
+function Start-LibraryBackgroundScan {
+    param($Target, [string]$Folder, $State, [int]$Seconds = 120)
+    if ($script:LibraryScanJobs.ContainsKey($Folder)) { return }
+    if (-not $script:LibraryScanPool -or $script:LibraryScanPool.RunspacePoolStateInfo.State -ne 'Opened') {
+        $script:LibraryScanPool = [runspacefactory]::CreateRunspacePool(1, 3, (New-LibrarySessionState -NoGraph), $Host)
+        $script:LibraryScanPool.Open()
+    }
+    $knownDone = $null -ne $script:LibraryKnownSweepDone -and $script:LibraryKnownSweepDone.ContainsKey($Folder)
+    $shell = [powershell]::Create(); $shell.RunspacePool = $script:LibraryScanPool
+    [void]$shell.AddScript({
+        param($Target, $Folder, $State, $Options, $UserIgnored, $KnownDone, $Root, $Seconds)
+        $global:DataRoot = $Root
+        $global:LibrarySyncOptions = $Options
+        $global:LibraryUserIgnored = $UserIgnored
+        $global:LibraryKnownSweepDone = @{}
+        if ($KnownDone) { $global:LibraryKnownSweepDone[$Folder] = $true }
+        ,@(Get-LibraryLocalChangedPaths -Target $Target -Folder $Folder -State $State -MaxEntries 200000 -MaxInitialEntries 400000 -MaxSeconds $Seconds)
+    }).AddArgument($Target).AddArgument($Folder).AddArgument($State).AddArgument($script:LibrarySyncOptions).AddArgument($script:LibraryUserIgnored).AddArgument($knownDone).AddArgument($DataRoot).AddArgument($Seconds)
+    $script:LibraryScanJobs[$Folder] = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke(); Started = [DateTime]::UtcNow }
+}
+
+function Receive-LibraryBackgroundScan {
+    param([string]$Folder)
+    # Returns the paths found by a finished scan of this library, or nothing while it runs.
+    if (-not $script:LibraryScanJobs.ContainsKey($Folder)) { return @() }
+    $job = $script:LibraryScanJobs[$Folder]
+    if (-not $job.Handle.IsCompleted) { return @() }
+    $script:LibraryScanJobs.Remove($Folder)
+    try {
+        $output = @($job.Shell.EndInvoke($job.Handle))
+        foreach ($problem in @($job.Shell.Streams.Error)) { Write-LibrarySupervisorFault $problem }
+        if ($null -eq $script:LibraryKnownSweepDone) { $script:LibraryKnownSweepDone = @{} }
+        $script:LibraryKnownSweepDone[$Folder] = $true
+        return @($output | ForEach-Object { $_ } | Where-Object { $_ -is [string] })
+    } catch {
+        Write-LibrarySupervisorFault $_
+        return @()
+    } finally { $job.Shell.Dispose() }
+}
+
+# ---- File classes, end-of-day sweep and parallel transfers --------------------------
+
+$script:LibrarySyncOptions = $null
+
+function Get-LibrarySyncOptions {
+    # Preferences live in the monitor's config.json; every value has a safe default.
+    $options = [pscustomobject]@{
+        HandoffMinutes = 10
+        TransferThreads = 4
+        EndOfDayHour = 18
+        # Lock and cache files: never synced by this tool (OneDrive stalls on these too).
+        ExcludedPatterns = @('*.dwl', '*.dwl2', '*.lck', '~$*', '*.tmp', 'Thumbs.db', '*.nwc')
+        # Rewritten on every save or held open all day: synced once, after EndOfDayHour.
+        EndOfDayExtensions = @('.bak', '.sv$', '.mdf', '.ldf')
+        # Drawings and native design/office files go to the front of the queue.
+        PriorityExtensions = @('.dwg', '.dwt', '.dxf', '.dws', '.rvt', '.rfa', '.rte', '.nwd', '.nwf', '.ifc', '.dgn', '.step', '.stp', '.sldprt', '.sldasm', '.xlsx', '.xlsm', '.xls', '.docx', '.doc', '.pdf', '.pptx')
+    }
+    $configPath = Join-Path (Split-Path -Parent $DataRoot) 'config.json'
+    try {
+        $raw = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($null -ne $raw.HandoffMinutes) { $options.HandoffMinutes = [Math]::Min(240, [Math]::Max(1, [int]$raw.HandoffMinutes)) }
+        if ($null -ne $raw.TransferThreads) { $options.TransferThreads = [Math]::Min(8, [Math]::Max(1, [int]$raw.TransferThreads)) }
+        if ($null -ne $raw.EndOfDayHour) { $options.EndOfDayHour = [Math]::Min(23, [Math]::Max(0, [int]$raw.EndOfDayHour)) }
+        foreach ($name in 'ExcludedPatterns', 'EndOfDayExtensions', 'PriorityExtensions') {
+            $value = $raw.$name
+            if ($null -ne $value) {
+                $list = @(@($value) -join ',' -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                if ($name -ne 'ExcludedPatterns') { $list = @($list | ForEach-Object { if ($_.StartsWith('.')) { $_.ToLowerInvariant() } else { '.' + $_.ToLowerInvariant() } }) }
+                $options.$name = $list
+            }
+        }
+    } catch { }
+    return $options
+}
+
+function Update-LibrarySyncOptions { $script:LibrarySyncOptions = Get-LibrarySyncOptions; return $script:LibrarySyncOptions }
+
+function Get-LibraryHandoffMinutes {
+    $options = if ($script:LibrarySyncOptions) { $script:LibrarySyncOptions } else { Get-LibrarySyncOptions }
+    return [int]$options.HandoffMinutes
+}
+
+function Get-LibraryFileClass {
+    param([string]$Path, $Options = $script:LibrarySyncOptions)
+    if ($null -eq $Options) { $Options = Get-LibrarySyncOptions }
+    $leaf = $Path.Substring($Path.LastIndexOf('\') + 1)
+    foreach ($pattern in @($Options.ExcludedPatterns)) { if ($leaf -like $pattern) { return 'Excluded' } }
+    $extension = [IO.Path]::GetExtension($leaf).ToLowerInvariant()
+    if ($extension -and $extension -in @($Options.EndOfDayExtensions)) { return 'EndOfDay' }
+    if ($extension -and $extension -in @($Options.PriorityExtensions)) { return 'Priority' }
+    return 'Normal'
+}
+
+function Test-LibraryEndOfDaySweepDue {
+    param($State, [int]$Hour, [DateTime]$Now = (Get-Date))
+    # Due from Hour:00 each day until one full pass has run. If the PC was off at that
+    # time, the pass runs at the first cycle after it starts again.
+    $todayMark = $Now.Date.AddHours($Hour)
+    $mark = if ($Now -ge $todayMark) { $todayMark } else { $todayMark.AddDays(-1) }
+    $last = $null
+    $parsed = [DateTime]::MinValue
+    if ($State.LastEveningSweepUtc -and [DateTime]::TryParse([string]$State.LastEveningSweepUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { $last = $parsed.ToLocalTime() }
+    return ($null -eq $last -or $last -lt $mark)
+}
+
+function Get-LibraryQueueOrder {
+    param([string[]]$Paths, [bool]$EndOfDayOpen)
+    # Priority files first, everything else in arrival order, end-of-day files last.
+    $rank = @{ Priority = 0; Normal = 1; EndOfDay = 2; Excluded = 3 }
+    if ($EndOfDayOpen) { $rank.EndOfDay = 1 }
+    # Stable bucket order; no per-path objects or sort, so a long queue stays cheap.
+    $buckets = @(0..3 | ForEach-Object { New-Object 'System.Collections.Generic.List[string]' })
+    foreach ($path in @($Paths)) { $buckets[$rank[(Get-LibraryFileClass -Path $path)]].Add($path) }
+    $ordered = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($bucket in $buckets) { $ordered.AddRange($bucket) }
+    return $ordered.ToArray()
+}
+
+$script:LibraryTransferPool = $null
+$script:LibraryTransferPoolSize = 0
+
+function Get-LibraryTransferPool {
+    param([int]$Threads)
+    if ($script:LibraryTransferPool -and $script:LibraryTransferPoolSize -eq $Threads -and $script:LibraryTransferPool.RunspacePoolStateInfo.State -eq 'Opened') { return $script:LibraryTransferPool }
+    if ($script:LibraryTransferPool) { try { $script:LibraryTransferPool.Dispose() } catch { } }
+    $pool = [runspacefactory]::CreateRunspacePool(1, $Threads, (New-LibrarySessionState), $Host)
+    $pool.Open()
+    $script:LibraryTransferPool = $pool
+    $script:LibraryTransferPoolSize = $Threads
+    return $pool
+}
+
+function Invoke-LibraryTransfers {
+    param($Target, [object[]]$Work, [int]$Threads, [int]$BudgetSeconds = 90)
+    # Each work item: Path, KnownEntry, DeferDownload. Returns one result per started item.
+    # Items not started before the time budget stay queued for the next cycle.
+    $results = New-Object 'System.Collections.Generic.List[object]'
+    if (-not $Work.Count) { return $results }
+    $deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
+    $worker = {
+        param($Target, $Path, $KnownEntry, $DeferDownload)
+        try {
+            Invoke-CloudPathRepair -Config $Target -RelativePath $Path -AutoCreateIfRemoteMissing -DeferCloudDownload:$DeferDownload -NoStateSave -KnownEntry $KnownEntry
+        } catch {
+            [pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$Path`: $($_.Exception.Message)"); Path = $Path; FileTracked = ($null -ne $KnownEntry); FileEntry = $KnownEntry }
+        }
+    }
+    if ($Threads -le 1 -or $Work.Count -eq 1) {
+        foreach ($item in $Work) {
+            if ([DateTime]::UtcNow -ge $deadline) { break }
+            $results.Add((& $worker $Target $item.Path $item.KnownEntry ([bool]$item.DeferDownload)))
+        }
+        return $results
+    }
+    $pool = Get-LibraryTransferPool -Threads $Threads
+    $running = New-Object System.Collections.ArrayList
+    $next = 0
+    while ($next -lt $Work.Count -or $running.Count) {
+        while ($running.Count -lt $Threads -and $next -lt $Work.Count -and [DateTime]::UtcNow -lt $deadline) {
+            $item = $Work[$next]; $next++
+            $shell = [powershell]::Create(); $shell.RunspacePool = $pool
+            [void]$shell.AddScript($worker).AddArgument($Target).AddArgument($item.Path).AddArgument($item.KnownEntry).AddArgument([bool]$item.DeferDownload)
+            [void]$running.Add([pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke(); Path = $item.Path })
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { $next = $Work.Count }
+        foreach ($job in $running.ToArray()) {
+            if (-not $job.Handle.IsCompleted) { continue }
+            try {
+                $output = @($job.Shell.EndInvoke($job.Handle))
+                $result = $output | Where-Object { $_ -and $_.PSObject.Properties['Failed'] } | Select-Object -Last 1
+                if (-not $result) { $result = [pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): transfer worker returned no result"); Path = $job.Path; FileTracked = $false; FileEntry = $null } }
+                $results.Add($result)
+            } catch {
+                $results.Add([pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): $($_.Exception.Message)"); Path = $job.Path; FileTracked = $false; FileEntry = $null })
+            } finally { $job.Shell.Dispose(); $running.Remove($job) }
+        }
+        if ($running.Count) { Start-Sleep -Milliseconds 150 }
+    }
+    return $results
+}
+
+# ---- Hand-off to the OneDrive app ---------------------------------------------
+# The OneDrive app and this supervisor write to the same cloud items. Uploading a
+# file while OneDrive is also uploading it makes OneDrive keep both versions as
+# "<name>-<COMPUTER>" conflict copies. So OneDrive gets the first turn: the
+# supervisor acts on a file only when OneDrive reports it in sync (safe, nothing
+# left to race) or when OneDrive has had HandoffMinutes and still has not synced it.
+
+function Get-LibraryCloudFilesState {
+    param([string]$Path)
+    # CF_PLACEHOLDER_STATE from the Windows Cloud Files API. 0x8 = IN_SYNC (the
+    # green tick); 0 = not a OneDrive placeholder yet, i.e. not uploaded.
+    # -1 means the state could not be read; callers treat that as "not in sync".
+    if (-not ('OdsmCloudFiles' -as [type])) {
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OdsmCloudFiles {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct FindData {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstFileW(string name, out FindData data);
+    [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr handle);
+    [DllImport("cldapi.dll")] static extern uint CfGetPlaceholderStateFromFindData(ref FindData data);
+    public static long State(string path) {
+        try {
+            FindData data; IntPtr handle = FindFirstFileW(path, out data);
+            if (handle == new IntPtr(-1)) return -1;
+            try { uint state = CfGetPlaceholderStateFromFindData(ref data); return state == 0xFFFFFFFF ? -1L : (long)state; }
+            finally { FindClose(handle); }
+        }
+        catch (DllNotFoundException) { return -1; }
+        catch (EntryPointNotFoundException) { return -1; }
+    }
+    // True for a reparse point that is not a OneDrive cloud item (junction, symlink, ...).
+    // Cloud tags are IO_REPARSE_TAG_CLOUD_0..F: (tag & 0xFFFF0FFF) == 0x9000001A.
+    public static bool IsNonCloudReparsePoint(string path) {
+        FindData data; IntPtr handle = FindFirstFileW(path, out data);
+        if (handle == new IntPtr(-1)) return true;
+        try { return (data.Attributes & 0x400u) != 0 && (data.Reserved0 & 0xFFFF0FFFu) != 0x9000001Au; } finally { FindClose(handle); }
+    }
+    public sealed class Entry {
+        public string Name; public bool IsDirectory; public bool IsLink; public bool ContentPresent;
+        public long Length; public long LastWriteUtcTicks; public long CloudState; public string Signature;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileExW(string name, int infoLevel, out FindData data, int searchOp, IntPtr filter, int flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool FindNextFileW(IntPtr handle, out FindData data);
+    // Lists one folder with a single FindFirstFileEx pass (basic info, large fetch). Throws on an
+    // unreadable folder so the caller can skip it. Online-only and pinned state come from the
+    // same data, so no per-file call is needed.
+    public static Entry[] ListDirectory(string directory) {
+        var list = new System.Collections.Generic.List<Entry>();
+        FindData data;
+        IntPtr handle = FindFirstFileExW(directory.TrimEnd('\\') + "\\*", 1, out data, 0, IntPtr.Zero, 2);
+        if (handle == new IntPtr(-1)) {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2 || error == 18) return list.ToArray();
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        try {
+            do {
+                if (data.Name == "." || data.Name == "..") continue;
+                bool reparse = (data.Attributes & 0x400u) != 0;
+                long ticks = DateTime.FromFileTimeUtc(((long)(uint)data.Written.dwHighDateTime << 32) | (uint)data.Written.dwLowDateTime).Ticks;
+                long length = ((long)data.SizeHigh << 32) | data.SizeLow;
+                uint state = 0xFFFFFFFF;
+                try { state = CfGetPlaceholderStateFromFindData(ref data); } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+                list.Add(new Entry {
+                    Name = data.Name,
+                    IsDirectory = (data.Attributes & 0x10u) != 0,
+                    IsLink = reparse && (data.Reserved0 & 0xFFFF0FFFu) != 0x9000001Au,
+                    // Offline, recall-on-open and recall-on-data-access mark online-only items.
+                    ContentPresent = (data.Attributes & 0x441000u) == 0,
+                    Length = length, LastWriteUtcTicks = ticks,
+                    CloudState = state == 0xFFFFFFFF ? -1L : (long)state,
+                    Signature = length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|" + ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                });
+            } while (FindNextFileW(handle, out data));
+        } finally { FindClose(handle); }
+        return list.ToArray();
+    }
+}
+'@
+        } catch { return -1 }
+    }
+    return [long][OdsmCloudFiles]::State((ConvertTo-CloudExtendedPath $Path))
+}
+
+function Test-LibraryLinkEntry {
+    param($Entry)
+    # OneDrive files and folders are reparse points with a cloud tag (0x9000xx1A); only a
+    # real junction, symlink or other non-cloud reparse point is a link to skip.
+    if (([int]$Entry.Attributes -band 0x400) -eq 0) { return $false }
+    if (-not ('OdsmCloudFiles' -as [type])) { [void](Get-LibraryCloudFilesState -Path $Entry.FullName) }
+    if (-not ('OdsmCloudFiles' -as [type])) { return $true }
+    return [OdsmCloudFiles]::IsNonCloudReparsePoint($Entry.FullName)
+}
+
+
+function Test-LibraryFileBusy {
+    param([string]$FullPath, $Item)
+    # An Office document being edited has a "~$" owner file beside it.
+    $directory = Split-Path -Parent $FullPath
+    $name = [string]$Item.Name
+    foreach ($owner in @(('~$' + $name), $(if ($name.Length -gt 2) { '~$' + $name.Substring(2) }))) {
+        if ($owner -and (Test-Path -LiteralPath (Join-Path $directory $owner) -PathType Leaf)) { return $true }
+    }
+    # AutoCAD keeps a .dwl/.dwl2 lock file open beside a drawing while it is open. A lock file
+    # left behind by a crash can be opened freely, so only a held lock counts.
+    $base = [IO.Path]::GetFileNameWithoutExtension($name)
+    foreach ($lock in @(($base + '.dwl'), ($base + '.dwl2'))) {
+        $lockPath = Join-Path $directory $lock
+        if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { continue }
+        try { $stream = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $stream.Dispose() }
+        catch [IO.IOException] { return $true }
+        catch { }
+    }
+    # Sharing only reads fails while any application (CAD, Office, Plant 3D) has the file open
+    # for writing, which is exactly when its content is still changing.
+    try { $stream = [IO.File]::Open($FullPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $stream.Dispose(); return $false }
+    catch [IO.IOException] { return $true }
+    catch { return $false }
+}
+
+function Test-LibraryOneDriveStall {
+    # Written by the alert monitor while OneDrive reports a sync stall or no progress.
+    $signal = Join-Path $DataRoot 'onedrive-stall.json'
+    try {
+        if (-not (Test-Path -LiteralPath $signal -PathType Leaf)) { return $false }
+        return ([DateTime]::UtcNow - (Get-Item -LiteralPath $signal).LastWriteTimeUtc).TotalMinutes -lt 5
+    } catch { return $false }
+}
+
+function Get-LibraryStuckReason {
+    param($Target, [string]$Path, $Decision)
+    # Common reasons the OneDrive app stops on one file; the first match is reported.
+    if ($Decision.Reason -eq 'open in an application') { return 'open in another application' }
+    $leaf = Split-Path -Leaf $Path
+    if ($leaf -match '["*:<>?|]' -or $leaf -match '[ .]$' -or $leaf -like '~$*' -or $Path -match '(^|\\)_vti_' -or
+        $leaf -in @('.lock','desktop.ini') -or ([IO.Path]::GetFileNameWithoutExtension($leaf)) -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$') {
+        return 'file name is not allowed by OneDrive'
+    }
+    if (-not (Test-CloudServerPathSupported -Config $Target -RelativePath $Path)) { return 'cloud path is longer than 400 characters' }
+    try {
+        $item = Get-CloudLocalFileItemIfPresent -LiteralPath (Resolve-CloudLocalFilePath -Config $Target -RelativePath $Path)
+        if ($null -ne $item -and -not $item.PSIsContainer -and $item.Length -gt 250GB) { return 'larger than 250 GB' }
+    } catch { }
+    try {
+        # 0 = not a OneDrive placeholder: OneDrive has not registered the file at all.
+        if ((Get-LibraryCloudFilesState -Path (Resolve-CloudLocalFilePath -Config $Target -RelativePath $Path)) -eq 0) {
+            return 'OneDrive has not picked up this file yet (check OneDrive sync issues)'
+        }
+    } catch { }
+    if ([IO.Path]::GetExtension($leaf).ToLowerInvariant() -in @('.xlsx', '.xlsm', '.xlsb', '.xls', '.docx', '.docm', '.doc', '.pptx', '.pptm', '.ppt')) {
+        return 'Office file held by Office upload or co-authoring (check OneDrive sync issues)'
+    }
+    return 'not synced by OneDrive (cause unknown; see OneDrive activity)'
+}
+
+function Get-LibraryHandoffSince {
+    param($State, [string]$Path)
+    if (-not $State.HandoffSince.ContainsKey($Path)) { return $null }
+    $parsed = [DateTime]::MinValue
+    if ([DateTime]::TryParse([string]$State.HandoffSince[$Path], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { return $parsed.ToUniversalTime() }
+    return $null
+}
+
+function Get-LibraryUnsyncedSince {
+    param($State, [string]$Path, [DateTime]$NowUtc)
+    # First time this supervisor saw the file not synced by OneDrive (kept in the state).
+    if ($null -eq $State.UnsyncedSince) { try { $State.UnsyncedSince = [hashtable]::new([StringComparer]::OrdinalIgnoreCase) } catch { return $NowUtc } }
+    $parsed = [DateTime]::MinValue
+    if ($State.UnsyncedSince.ContainsKey($Path) -and [DateTime]::TryParse([string]$State.UnsyncedSince[$Path], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        return $parsed.ToUniversalTime()
+    }
+    $State.UnsyncedSince[$Path] = $NowUtc.ToString('o')
+    return $NowUtc
+}
+
+function Get-LibraryHandoffDecision {
+    param($Target, $State, [string]$Path, [int]$Minutes, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    $decision = [pscustomobject]@{ Action = 'Wait'; Reason = ''; Changed = $false; UnsyncedMinutes = 0; DeferDownload = $false }
+    $threshold = [TimeSpan]::FromMinutes([Math]::Max(1, $Minutes))
+    if (-not (Test-LibraryAddressablePath $Path) -or (Test-LibraryIgnoredPath $Path)) { $decision.Action = 'Proceed'; return $decision }
+    $local = Resolve-CloudLocalFilePath -Config $Target -RelativePath $Path
+    $item = Get-CloudLocalFileItemIfPresent -LiteralPath $local
+    if ($null -ne $item -and $item.PSIsContainer) { $decision.Action = 'Proceed'; return $decision }
+    $since = Get-LibraryHandoffSince -State $State -Path $Path
+    if ($null -ne $item) {
+        # Files On-Demand placeholders are OneDrive working as designed; never re-download them.
+        if (-not (Test-LocalContentPresent -Item $item)) { $decision.Action = 'Drop'; $decision.Reason = 'online-only file managed by OneDrive'; return $decision }
+        $cloudState = Get-LibraryCloudFilesState -Path $local
+        if ($cloudState -ge 0 -and ($cloudState -band 0x8)) {
+            if ($null -ne $State.UnsyncedSince) { $State.UnsyncedSince.Remove($Path) }
+            # OneDrive finished this file. Verifying now cannot race it; normally this only records a
+            # baseline. A newer cloud version is left for OneDrive to download (the timer below
+            # starts when the supervisor defers); only if OneDrive misses it is it pulled here.
+            if ($null -eq $since) { $decision.Action = 'Proceed'; $decision.Reason = 'in sync'; $decision.DeferDownload = $true; return $decision }
+            if (($NowUtc - $since) -lt $threshold) { $decision.Reason = 'waiting for OneDrive to download'; return $decision }
+            $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive did not download it'; return $decision
+        }
+        if ($null -ne $since) { $State.HandoffSince.Remove($Path); $decision.Changed = $true }
+        # OneDrive's turn is measured from the latest of: when this supervisor first saw the file
+        # unsynced, when the file was created here, and when it was last written. A copied or
+        # extracted file keeps an old write time, so the write time alone handed it over at once
+        # and raced OneDrive; the first sighting alone made a file edited weeks ago look stuck.
+        $elapsed = $NowUtc - (Get-LibraryUnsyncedSince -State $State -Path $Path -NowUtc $NowUtc)
+        foreach ($moment in @($item.LastWriteTimeUtc, $item.CreationTimeUtc)) {
+            $sinceMoment = $NowUtc - $moment
+            if ($sinceMoment.TotalSeconds -ge 0 -and $sinceMoment -lt $elapsed) { $elapsed = $sinceMoment }
+        }
+        if ($elapsed.TotalMinutes -gt 0) { $decision.UnsyncedMinutes = [int][Math]::Floor($elapsed.TotalMinutes) }
+        if ($elapsed -lt $threshold) { $decision.Reason = 'waiting for OneDrive'; return $decision }
+        if (Test-LibraryFileBusy -FullPath $local -Item $item) { $decision.Reason = 'open in an application'; return $decision }
+        $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive did not sync it'; return $decision
+    }
+    # No local file (new cloud file or local deletion): OneDrive should bring it down or
+    # report it. Give it the same time from the moment this supervisor first saw it.
+    if ($null -eq $since) { $State.HandoffSince[$Path] = $NowUtc.ToString('o'); $decision.Changed = $true; $decision.Reason = 'waiting for OneDrive'; return $decision }
+    if (($NowUtc - $since) -lt $threshold) { $decision.Reason = 'waiting for OneDrive'; return $decision }
+    $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive did not sync it'; return $decision
 }
 
 function Register-LibraryWatchers {
@@ -166,30 +956,74 @@ function Register-LibraryWatchers {
     }
 }
 
+function Write-LibrarySupervisorFault {
+    param($ErrorRecord)
+    try {
+        New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
+        $text='{0:u} (non-fatal) {1}{2}{3}' -f [DateTime]::UtcNow,$ErrorRecord.Exception.Message,[Environment]::NewLine,$ErrorRecord.ScriptStackTrace
+        [IO.File]::AppendAllText((Join-Path $DataRoot 'supervisor-error.log'),$text+[Environment]::NewLine+[Environment]::NewLine)
+    } catch {}
+}
+
 function Add-LibraryFileEvents {
     param([string]$Root,$Watchers)
+    # Events are grouped per library: the state is loaded and saved once per library, not once
+    # per event. A busy library raises hundreds of events, and a 30,000-file state is 10 MB.
+    $groups=@{}
     foreach($event in @(Get-Event | Where-Object SourceIdentifier -Like 'OneDriveMultiLibrarySync.*')){
+        $id=($event.SourceIdentifier -split '\.')[1]
+        if(-not $groups.ContainsKey($id)){$groups[$id]=New-Object 'System.Collections.Generic.List[object]'}
+        $groups[$id].Add($event)
+    }
+    foreach($id in @($groups.Keys)){
+        $events=$groups[$id]
         try{
-            $parts=$event.SourceIdentifier -split '\.'
-            $id=$parts[1]
             if(-not $Watchers.ContainsKey($id)){continue}
             $source=$Watchers[$id].Root
+            $script:LibraryUserIgnored=Get-LibraryUserIgnored (Join-Path $Root $id)
+            if($null -eq $script:LibrarySyncOptions){[void](Update-LibrarySyncOptions)}
             $stateFile=Join-Path (Join-Path $Root $id) 'state.json'
             $state=Read-CloudState -Path $stateFile
-            if($parts[2] -eq 'Error'){
-                $state.WatcherOverflow=$true
-            }else{
-                foreach($full in @($event.SourceEventArgs.FullPath,$event.SourceEventArgs.OldFullPath)){
-                    if(-not $full -or -not $full.StartsWith($source+'\',[StringComparison]::OrdinalIgnoreCase)){continue}
-                    $relative=$full.Substring($source.Length).TrimStart('\')
-                    if(-not $relative -or (Test-LibraryIgnoredPath $relative)){continue}
-                    if((Test-Path -LiteralPath $full -PathType Container) -and -not $state.Files.ContainsKey($relative)){continue}
-                    # A newly saved file must not wait behind an old, large baseline queue.
-                    $state.PendingPaths=@(@($relative)+@($state.PendingPaths | Where-Object {$_ -ne $relative}))
-                }
+            $overflow=$false
+            # Newest event first, so a just-saved file goes to the front of the queue.
+            $front=New-Object 'System.Collections.Generic.List[string]'
+            $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            for($index=$events.Count-1;$index -ge 0;$index--){
+                $event=$events[$index]
+                try{
+                    if(($event.SourceIdentifier -split '\.')[2] -eq 'Error'){$state.WatcherOverflow=$true;$overflow=$true;continue}
+                    $deleted=($event.SourceIdentifier -split '\.')[2] -eq 'Deleted'
+                    foreach($full in @($event.SourceEventArgs.FullPath,$event.SourceEventArgs.OldFullPath)){
+                        if(-not $full -or -not $full.StartsWith($source+'\',[StringComparison]::OrdinalIgnoreCase)){continue}
+                        $relative=$full.Substring($source.Length).TrimStart('\')
+                        if($seen.Contains($relative)){continue}
+                        if(-not(Test-LibraryAddressablePath $relative) -or (Test-LibraryIgnoredPath $relative)){continue}
+                        # A deleted untracked path is normally a directory event:
+                        # its children are handled as files, while an empty folder
+                        # has no direct Graph repair operation. Do not create an
+                        # unrepairable folder item in the file queue.
+                        if($deleted -and -not $state.Files.ContainsKey($relative)){continue}
+                        # FileSystemWatcher reports a normal Win32 path. Resolve it
+                        # before probing so a saved file below legacy MAX_PATH is
+                        # handled by the same extended-path code as the scanner.
+                        $localEventPath=Resolve-CloudLocalFilePath -Config ([pscustomobject]@{SourceRoot=$source}) -RelativePath $relative
+                        if((Test-Path -LiteralPath $localEventPath -PathType Container) -and -not $state.Files.ContainsKey($relative)){continue}
+                        [void]$seen.Add($relative); $front.Add($relative)
+                    }
+                }catch{Write-LibrarySupervisorFault $_}
             }
-            Save-CloudState -State $state -Path $stateFile
-        }finally{Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction SilentlyContinue}
+            if($front.Count){
+                # A newly saved file must not wait behind an old, large baseline queue.
+                $state.PendingPaths=@($front.ToArray()+@($state.PendingPaths | Where-Object {-not $seen.Contains([string]$_)}))
+                $state.ReviewPaths=@($state.ReviewPaths | Where-Object {-not $seen.Contains([string]$_)})
+                foreach($relative in $front){$state.ReviewReasons.Remove($relative) | Out-Null}
+            }
+            if($front.Count -or $overflow){Save-CloudState -State $state -Path $stateFile}
+        }catch{Write-LibrarySupervisorFault $_}
+        finally{
+            foreach($event in $events){Remove-Event -EventIdentifier $event.EventIdentifier -ErrorAction SilentlyContinue}
+            $state=$null
+        }
     }
 }
 
@@ -198,7 +1032,10 @@ function Invoke-LibraryCycle {
     $folder=Join-Path $Root $Mapping.Id
     $report=[ordered]@{Id=$Mapping.Id; Name=$Mapping.Name; SourceRoot=$Mapping.SourceRoot; LibraryWebUrl=$Mapping.LibraryWebUrl;
         Status=$Mapping.Status; CheckedUtc=[DateTime]::UtcNow.ToString('o'); FilesTracked=0; Pending=0;
-        ScanRemainingFolders=0; Pushed=0; Pulled=0; Error=''}
+        ScanRemainingFolders=0; ScanFoldersVisited=0; ScanEntriesVisited=0; InitialScanComplete=$false; ReviewRequired=0; Pushed=0; Pulled=0;
+        LastTransferUtc=''; LastTransferAction=''; LastTransferPath=''; PushedToday=0; PulledToday=0; WaitingForOneDrive=0; StuckFiles=@(); EndOfDaySweepDue=$false; Error=''}
+    $script:LibraryUserIgnored=Get-LibraryUserIgnored $folder
+    [void](Update-LibrarySyncOptions)
     try {
         if($Mapping.Status -ne 'Discovered'){ return [pscustomobject]$report }
         $target=Resolve-SyncLibrary $Mapping
@@ -210,6 +1047,7 @@ function Invoke-LibraryCycle {
         }
         Save-LibraryJson $target $configFile
         $permissionFile=Join-Path $folder 'permission.json'
+        Clear-LibraryPermissionProbeArtifacts -Target $target -Folder $folder | Out-Null
         if($CheckWrite){
             Save-LibraryJson (Test-LibraryWriteAccess $target $folder) $permissionFile
             $report.Status='WriteVerified'; return [pscustomobject]$report
@@ -221,43 +1059,218 @@ function Invoke-LibraryCycle {
         # Dynamic scope isolates all existing repair/delta functions to this library's state file.
         $StatePath=Join-Path $folder 'state.json'
         $state=Read-CloudState
+        if((Clear-LibraryIgnoredPaths -State $state -Folder $folder) -gt 0){Save-CloudState $state}
+        if((Clear-LibraryAbandonedReviewPaths -Target $target -State $state) -gt 0){Save-CloudState $state}
+        if((Update-LibraryReviewPaths -Target $target -State $state -Folder $folder) -gt 0){Save-CloudState $state}
         # Discover local files for equality-only baseline acquisition; different copies stay conflicts.
-        $paths=if(@($state.PendingPaths).Count -lt 100){@(Get-LibraryLocalChangedPaths -Target $target -Folder $folder -State $state -MaxEntries 30)}else{@()}
-        $paths+=@(Get-CloudRemoteChangedPaths -Config $target -MaxPages 1)
-        $state=Read-CloudState
-        $paths=@(@($state.PendingPaths)+$paths | Select-Object -Unique)
-        $state.PendingPaths=$paths; Save-CloudState $state
-        $errors=New-Object 'System.Collections.Generic.List[string]'
-        foreach($path in @($paths | Select-Object -First 10)){
-            if(Test-LibraryIgnoredPath $path){$state=Read-CloudState;$state.PendingPaths=@($state.PendingPaths | Where-Object {$_ -ne $path});Save-CloudState $state;continue}
-            try{
-                $local=Resolve-CloudLocalFilePath $target $path
-                if(Test-Path -LiteralPath $local -PathType Leaf){
-                    $localItem=Get-Item -LiteralPath $local -Force -ErrorAction Stop
-                    if(-not(Test-LocalContentPresent -Item $localItem)){$state=Read-CloudState;$state.PendingPaths=@($state.PendingPaths | Where-Object {$_ -ne $path});Save-CloudState $state;continue}
-                    if(([DateTime]::UtcNow-$localItem.LastWriteTimeUtc).TotalSeconds -lt 60){continue}
-                }
-                $r=Invoke-CloudPathRepair -Config $target -RelativePath $path -AutoCreateIfRemoteMissing
-                $report.Pushed+=$r.Pushed; $report.Pulled+=$r.Pulled
-                if($r.Failed){foreach($e in $r.Errors){$errors.Add($e)}}
-                else{$state=Read-CloudState; $state.PendingPaths=@($state.PendingPaths | Where-Object {$_ -ne $path}); Save-CloudState $state;continue}
-            }catch{$errors.Add("$path`: $($_.Exception.Message)")}
-            # Rotate failures so one conflict cannot starve unprocessed files.
-            $state=Read-CloudState; $state.PendingPaths=@($state.PendingPaths | Where-Object {$_ -ne $path})+@($path); Save-CloudState $state
+        # Local metadata traversal is cheap; keep the cloud repair budget below at 10 paths.
+        # A larger bounded batch prevents large libraries taking hours just to enumerate.
+        # Keep discovering changes even with a long queue (a stalled OneDrive makes the queue
+        # long exactly when discovery matters most). While the monitor reports a OneDrive
+        # stall, sweep much faster so files OneDrive is not syncing are found and handed over.
+        $stallBoost=Test-LibraryOneDriveStall
+        $scanEntries=if($stallBoost){3000}elseif(@($state.PendingPaths).Count -lt 100){300}else{100}
+        $scanInitial=if($stallBoost){6000}elseif(@($state.PendingPaths).Count -lt 100){3000}else{300}
+        # A library still on its first pass with little queued work gets a longer sweep, so a big
+        # mostly online-only library is mapped in hours instead of most of a day.
+        $firstPassIdle=@($state.PendingPaths).Count -lt 100 -and -not (Test-LibraryInitialScanComplete -Folder $folder)
+        $scanSeconds=if($stallBoost){30}elseif($firstPassIdle){25}else{8}
+        if($firstPassIdle -and -not $stallBoost){$scanInitial=10000}
+        if($script:LibraryScanAsync){
+            # Collect what the last background scan of this library found, then start the next
+            # one; it runs while this cycle transfers and the other libraries are processed.
+            $paths=@(Receive-LibraryBackgroundScan -Folder $folder | Where-Object {$_ -notin @($state.ReviewPaths)})
+            Start-LibraryBackgroundScan -Target $target -Folder $folder -State $state -Seconds $(if($stallBoost){60}else{120})
         }
-        $state=Read-CloudState; $state.LastCycleUtc=[DateTime]::UtcNow.ToString('o'); $state.LastFailure=($errors -join '; ')
+        else{
+            $paths=@(Get-LibraryLocalChangedPaths -Target $target -Folder $folder -State $state -MaxEntries $scanEntries -MaxInitialEntries $scanInitial -MaxSeconds $scanSeconds | Where-Object {$_ -notin @($state.ReviewPaths)})
+        }
+        # The delta check updates and saves this same state object, so no reload is needed.
+        $paths+=@(Get-CloudRemoteChangedPaths -Config $target -MaxPages 1 -State $state)
+        # Merge queue and new finds in order without duplicates. A first pass over a big library
+        # can queue tens of thousands of files, so use a set, not Select-Object -Unique.
+        $merged=New-Object 'System.Collections.Generic.List[string]'
+        $mergedSeen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        # Untracked paths in the queue are capped: the folder scan finds them again later, while
+        # tracked paths (including cloud changes from the delta feed) are always kept.
+        $untrackedRoom=5000
+        foreach($candidate in @($state.PendingPaths)+$paths){
+            $candidate=[string]$candidate
+            # Same rule as Test-LibraryAddressablePath, inline: a function call per path is slow here.
+            if([string]::IsNullOrWhiteSpace($candidate) -or $mergedSeen.Contains($candidate)){continue}
+            if(-not $state.Files.ContainsKey($candidate)){if($untrackedRoom -le 0){continue}; $untrackedRoom--}
+            [void]$mergedSeen.Add($candidate); $merged.Add($candidate)
+        }
+        $paths=$merged.ToArray(); $merged=$null; $mergedSeen=$null
+        $state.PendingPaths=$paths
+        # Choose the files that are ready: OneDrive finished them, or OneDrive had its turn and
+        # missed them. Drawings and native files are looked at first; end-of-day files (.bak,
+        # autosaves, Plant 3D databases) wait for the evening sweep. Files still waiting keep
+        # their place, so a long queue cannot hide one that is ready.
+        $options=Update-LibrarySyncOptions
+        $handoffMinutes=[int]$options.HandoffMinutes
+        $endOfDayOpen=Test-LibraryEndOfDaySweepDue -State $state -Hour ([int]$options.EndOfDayHour)
+        # Hash comparison makes a verify-only file cost well under a second, so allow plenty per
+        # cycle; the 90-second transfer budget still bounds the time one library can take.
+        $readyLimit=100*[int]$options.TransferThreads
+        $ready=New-Object 'System.Collections.Generic.List[string]'
+        $stuck=New-Object 'System.Collections.Generic.List[object]'
+        $waiting=0; $examined=0; $endOfDayReady=0
+        $deferDownload=@{}
+        # One classification pass: end-of-day files apart, the rest in queue order with
+        # drawings and native files first (same order as Get-LibraryQueueOrder).
+        $dropped=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $endOfDayPaths=New-Object 'System.Collections.Generic.List[string]'
+        $priorityPaths=New-Object 'System.Collections.Generic.List[string]'
+        $normalPaths=New-Object 'System.Collections.Generic.List[string]'
+        $excludedPaths=New-Object 'System.Collections.Generic.List[string]'
+        foreach($candidate in $paths){
+            switch(Get-LibraryFileClass -Path $candidate -Options $options){
+                'EndOfDay'{$endOfDayPaths.Add($candidate)}
+                'Priority'{$priorityPaths.Add($candidate)}
+                'Excluded'{$excludedPaths.Add($candidate)}
+                default{$normalPaths.Add($candidate)}
+            }
+        }
+        $priorityPaths.AddRange($normalPaths); $priorityPaths.AddRange($excludedPaths)
+        $otherPaths=$priorityPaths; $normalPaths=$null; $excludedPaths=$null
+        $evaluate={
+            param([string]$Candidate,[bool]$EndOfDay)
+            $decision=Get-LibraryHandoffDecision -Target $target -State $state -Path $Candidate -Minutes $handoffMinutes
+            if($decision.UnsyncedMinutes -ge $handoffMinutes -and -not $EndOfDay){
+                $stuck.Add([pscustomobject]@{Path=$Candidate;MinutesUnsynced=[int]$decision.UnsyncedMinutes;Reason=(Get-LibraryStuckReason -Target $target -Path $Candidate -Decision $decision)})
+            }
+            if($decision.Action -eq 'Proceed'){
+                if($ready.Count -lt $readyLimit){$ready.Add($Candidate); $deferDownload[$Candidate]=[bool]$decision.DeferDownload}
+                return 'Proceed'
+            }
+            # Collected and removed in one pass below: rebuilding a long queue per dropped file
+            # made hundreds of large temporary arrays each cycle.
+            if($decision.Action -eq 'Drop'){[void]$dropped.Add($Candidate); return 'Drop'}
+            return 'Wait'
+        }
+        if($endOfDayOpen){
+            # Evening pass: look at every end-of-day file (they are few), using up to half the
+            # slots so drawings keep moving too. The pass is done when none is ready any more;
+            # files still open wait for the next evening, never for working hours.
+            $endOfDaySlots=[Math]::Max(1,[int]($readyLimit/2))
+            foreach($candidate in $endOfDayPaths){
+                if($ready.Count -ge $endOfDaySlots){$endOfDayReady++; continue}
+                $outcome=& $evaluate $candidate $true
+                if($outcome -eq 'Proceed'){$endOfDayReady++}elseif($outcome -eq 'Wait'){$waiting++}
+            }
+            if($endOfDayReady -eq 0){$state.LastEveningSweepUtc=[DateTime]::UtcNow.ToString('o')}
+        }
+        else{$waiting+=$endOfDayPaths.Count}
+        # Drawings and native files first, then everything else in arrival order.
+        foreach($candidate in $otherPaths){
+            if($examined -ge 2000){break}
+            $examined++
+            if((& $evaluate ([string]$candidate) $false) -eq 'Wait'){$waiting++}
+        }
+        if($dropped.Count){$state.PendingPaths=@(@($state.PendingPaths) | Where-Object {-not $dropped.Contains([string]$_)})}
+        $dropped=$null
+        $pendingSet=New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($state.PendingPaths),[StringComparer]::OrdinalIgnoreCase)
+        foreach($stale in @($state.HandoffSince.Keys | Where-Object {-not $pendingSet.Contains([string]$_)})){$state.HandoffSince.Remove($stale)}
+        if($null -ne $state.UnsyncedSince){foreach($stale in @($state.UnsyncedSince.Keys | Where-Object {-not $pendingSet.Contains([string]$_)})){$state.UnsyncedSince.Remove($stale)}}
+        $pendingSet=$null
+        $report.WaitingForOneDrive=$waiting
+        $report.StuckFiles=@($stuck | Sort-Object MinutesUnsynced -Descending | Select-Object -First 5)
+        $report.EndOfDaySweepDue=[bool]$endOfDayOpen
+        $errors=New-Object 'System.Collections.Generic.List[string]'
+        # Paths whose local file is gone need one cloud lookup before any transfer; do those
+        # here, then hand the rest to the parallel transfer workers.
+        $work=New-Object 'System.Collections.Generic.List[object]'
+        foreach($path in @($ready)){
+            if(-not(Test-LibraryAddressablePath $path) -or (Test-LibraryIgnoredPath $path)){$state.PendingPaths=@(@($state.PendingPaths) -ne $path);continue}
+            try{if(Clear-LibraryGonePath -Target $target -State $state -Path $path){continue}}
+            catch{$errors.Add("$path`: $($_.Exception.Message)");continue}
+            # A file open in CAD, Office or Plant 3D is still changing; comparing it now would
+            # report a false conflict. It stays queued until the application closes it.
+            try{
+                $localFull=Resolve-CloudLocalFilePath -Config $target -RelativePath $path
+                $localItem=Get-CloudLocalFileItemIfPresent -LiteralPath $localFull
+                if($null -ne $localItem -and -not $localItem.PSIsContainer -and (Test-LocalContentPresent -Item $localItem) -and (Test-LibraryFileBusy -FullPath $localFull -Item $localItem)){$report.WaitingForOneDrive++;continue}
+            }catch{}
+            $known=if($state.Files.ContainsKey($path)){$state.Files[$path]}else{$null}
+            $work.Add([pscustomobject]@{Path=$path;KnownEntry=$known;DeferDownload=[bool]$deferDownload[$path]})
+        }
+        Save-CloudState $state
+        $results=Invoke-LibraryTransfers -Target $target -Work $work.ToArray() -Threads ([int]$options.TransferThreads) -BudgetSeconds 90
+        # Apply every worker result to a fresh copy of the state and save once.
+        $work=$null; $state=$null
+        $state=Read-CloudState
+        # Finished and failed paths leave the queue in one pass after the loop; a failure that
+        # is not a conflict goes to the back so one bad file cannot starve the queue.
+        $finished=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $requeue=New-Object 'System.Collections.Generic.List[string]'
+        foreach($r in @($results | Where-Object {$null -ne $_})){
+            $path=[string]$r.Path
+            if($r.PSObject.Properties['FileTracked']){
+                if($r.FileTracked -and $null -ne $r.FileEntry){$state.Files[$path]=$r.FileEntry}
+                elseif(-not $r.FileTracked){$state.Files.Remove($path) | Out-Null}
+            }
+            if(-not $r.Failed -and $r.Deferred -gt 0){
+                # OneDrive owes this download. Keep the file queued and start its timer; if
+                # OneDrive still has not brought it down after the wait, it is pulled here.
+                if(-not $state.HandoffSince.ContainsKey($path)){$state.HandoffSince[$path]=[DateTime]::UtcNow.ToString('o')}
+                continue
+            }
+            $report.Pushed+=$r.Pushed; $report.Pulled+=$r.Pulled
+            if(-not $r.Failed){
+                [void]$finished.Add($path)
+                $state.HandoffSince.Remove($path) | Out-Null
+                if($state.ReviewPaths -contains $path){$state.ReviewPaths=@(@($state.ReviewPaths) -ne $path); $state.ReviewReasons.Remove($path) | Out-Null}
+                if($r.Pushed -gt 0 -or $r.Pulled -gt 0){
+                    $state.LastTransferUtc=[DateTime]::UtcNow.ToString('o')
+                    $state.LastTransferAction=if($r.Pushed -gt 0){'Pushed'}else{'Pulled'}
+                    $state.LastTransferPath=$path
+                    $today=(Get-Date).ToString('yyyy-MM-dd')
+                    if([string]$state.TransferDay -ne $today){$state.TransferDay=$today;$state.PushedToday=0;$state.PulledToday=0}
+                    $state.PushedToday=[int]$state.PushedToday+[int]$r.Pushed
+                    $state.PulledToday=[int]$state.PulledToday+[int]$r.Pulled
+                }
+                continue
+            }
+            $reviewError=''
+            foreach($e in @($r.Errors)){$errors.Add([string]$e); if(Test-LibraryReviewRequired ([string]$e)){$reviewError=[string]$e}}
+            [void]$finished.Add($path)
+            if($reviewError){
+                $state.ReviewPaths=@(@($state.ReviewPaths)+@($path) | Select-Object -Unique)
+                $state.ReviewReasons[$path]=$reviewError
+            }
+            else{$requeue.Add($path)}
+        }
+        if($finished.Count){$state.PendingPaths=@(@(@($state.PendingPaths) | Where-Object {-not $finished.Contains([string]$_)})+$requeue.ToArray())}
+        $finished=$null; $requeue=$null; $results=$null
+        $state.LastCycleUtc=[DateTime]::UtcNow.ToString('o'); $state.LastFailure=($errors -join '; ')
         if(-not $errors.Count){$state.LastSuccessfulCycleUtc=$state.LastCycleUtc}
         Save-CloudState $state
-        $report.FilesTracked=$state.Files.Count; $report.Pending=@($state.PendingPaths).Count
+        $report.FilesTracked=$state.Files.Count; $report.Pending=@($state.PendingPaths).Count; $report.ReviewRequired=@($state.ReviewPaths).Count
+        if([string]$state.TransferDay -eq (Get-Date).ToString('yyyy-MM-dd')){$report.PushedToday=[int]$state.PushedToday;$report.PulledToday=[int]$state.PulledToday}
+        $report.LastTransferUtc=[string]$state.LastTransferUtc; $report.LastTransferAction=[string]$state.LastTransferAction; $report.LastTransferPath=[string]$state.LastTransferPath
         $scanFile=Join-Path $folder 'scan.json'
         if(Test-Path -LiteralPath $scanFile -PathType Leaf){
             $scan=Get-Content -LiteralPath $scanFile -Raw | ConvertFrom-Json
-            $report.ScanRemainingFolders=@($scan.Queue).Count
+            $report.InitialScanComplete=[bool]$scan.InitialCompleted
+            $report.ScanFoldersVisited=[long]$scan.InitialFoldersVisited
+            $report.ScanEntriesVisited=[long]$scan.InitialEntriesVisited
+            $report.ScanRemainingFolders=if($report.InitialScanComplete){0}else{@($scan.Queue).Count}
         }
-        $report.Error=$state.LastFailure
+        $report.Error=if($state.LastFailure){$state.LastFailure}elseif($report.ReviewRequired){[string]$state.ReviewReasons[[string]$state.ReviewPaths[0]]}else{''}
         $report.Status=Get-LibraryWorkStatus -ErrorCount $errors.Count -Pending $report.Pending `
-            -Tracked $report.FilesTracked -ScanRemainingFolders $report.ScanRemainingFolders
-    } catch { $report.Status='Blocked'; $report.Error=$_.Exception.Message }
+            -Tracked $report.FilesTracked -ScanRemainingFolders $report.ScanRemainingFolders -ReviewCount $report.ReviewRequired
+    } catch {
+        $report.Status='Blocked'; $report.Error=$_.Exception.Message
+        # Keep the stack trace next to this library's state. The dashboard only
+        # shows a safe one-line message, while this file makes a background
+        # failure diagnosable without guessing or exposing it in alerts.
+        try {
+            $detailPath=Join-Path $folder 'library-error.log'
+            $detail='{0:u} {1}{2}{3}' -f [DateTime]::UtcNow,$_.Exception.Message,[Environment]::NewLine,$_.ScriptStackTrace
+            [IO.File]::AppendAllText($detailPath,$detail+[Environment]::NewLine+[Environment]::NewLine)
+        } catch {}
+    }
     finally { Save-LibraryJson ([pscustomobject]$report) (Join-Path $folder 'status.json') }
     return [pscustomobject]$report
 }
@@ -271,9 +1284,43 @@ if($Authenticate){
     $accounts=@($available.Account | Select-Object -Unique)
     $tenants=@($available.TenantId | Select-Object -Unique)
     if($accounts.Count -ne 1 -or $tenants.Count -ne 1){throw 'Multiple Graph accounts or tenants need separate interactive sessions.'}
-    Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+    # Use the same bundled Graph runtime as the background supervisor.
+    $runtimePointer=Join-Path $PSScriptRoot 'graph-runtime.json'
+    if(Test-Path -LiteralPath $runtimePointer -PathType Leaf){Import-Module ([string](Get-Content -LiteralPath $runtimePointer -Raw | ConvertFrom-Json).ManifestPath) -ErrorAction Stop}
+    else{Import-Module Microsoft.Graph.Authentication -ErrorAction Stop}
     Connect-MgGraph -TenantId $tenants[0] -Scopes 'Files.ReadWrite.All','Sites.Read.All','Files.ReadWrite' -UseDeviceAuthentication -ContextScope CurrentUser -NoWelcome -ErrorAction Stop
-    if((Get-MgContext).Account -ine $accounts[0]){throw 'Signed-in Graph account differs from the mapped Windows OneDrive account.'}
+    $signedIn=[string](Get-MgContext).Account
+    if($signedIn -ine $accounts[0]){
+        # Connect-MgGraph silently reuses a cached token, so a wrong account would be picked
+        # again on every retry. Sign it out now so the next run shows a fresh device code.
+        try{Disconnect-MgGraph -ErrorAction Stop | Out-Null}catch{}
+        throw ("Signed-in Graph account '$signedIn' differs from the mapped Windows OneDrive account '"+$accounts[0]+"'. It was signed out; run again and sign in as "+$accounts[0]+'.')
+    }
+    # Background sync signs in silently, and the Graph SDK only does that when its
+    # authentication record (~\.mg\mg.authrecord.json) names a cached account. A device-code
+    # sign-in after Disconnect-MgGraph can leave the token cache without that record, so
+    # write it explicitly from the account that just signed in.
+    $context=Get-MgContext
+    $me=Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/me?$select=id' -ErrorAction Stop
+    $recordFolder=Join-Path ([Environment]::GetFolderPath('UserProfile')) '.mg'
+    New-Item -ItemType Directory -Path $recordFolder -Force | Out-Null
+    $record=[ordered]@{username=$signedIn;authority='login.microsoftonline.com';homeAccountId=([string]$me.id+'.'+[string]$context.TenantId);
+        tenantId=[string]$context.TenantId;clientId=[string]$context.ClientId;version='1.0'}
+    [IO.File]::WriteAllText((Join-Path $recordFolder 'mg.authrecord.json'),($record | ConvertTo-Json -Compress),(New-Object Text.UTF8Encoding($false)))
+    # Prove a separate process can reuse the sign-in, exactly as the background supervisor does.
+    $manifest=(Get-Module Microsoft.Graph.Authentication | Select-Object -First 1).Path
+    $probe=Start-Job -ScriptBlock {
+        param($m,$tenant)
+        Import-Module $m -ErrorAction Stop
+        Connect-MgGraph -TenantId $tenant -Scopes 'Files.ReadWrite.All','Sites.Read.All' -UseDeviceAuthentication -ContextScope CurrentUser -NoWelcome -ClientTimeout 15 -ErrorAction Stop | Out-Null
+        (Get-MgContext).Account
+    } -ArgumentList $manifest,[string]$context.TenantId
+    try{
+        if(-not(Wait-Job $probe -Timeout 25)){throw 'Background reuse of the sign-in timed out.'}
+        $probeAccount=Receive-Job $probe -ErrorAction Stop
+        if([string]$probeAccount -ine $signedIn){throw "Background reuse returned '$probeAccount'."}
+        Write-Host ('Signed in as '+$signedIn+'; background sync can reuse this sign-in.')
+    } finally {Remove-Job $probe -Force -ErrorAction SilentlyContinue}
     $Once=$true
 }
 $runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -290,32 +1337,72 @@ if($Enable){
     return
 }
 $mutex=New-Object Threading.Mutex($false,('Local\OneDriveMultiLibrarySync-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
-if(-not $mutex.WaitOne(0)){ $mutex.Dispose(); throw 'Multi-library supervisor is already running. Stop it before manual verification.' }
+$mutexHeld=$false
+try{$mutexHeld=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$mutexHeld=$true}
+if(-not $mutexHeld){
+    $mutex.Dispose()
+    # Sign-in alone is complete at this point; the running supervisor uses the cached token.
+    if($Authenticate -and -not $VerifyWrite){Write-Host 'Graph sign-in saved. The running sync supervisor will use it on its next cycle.'; return}
+    throw 'Multi-library supervisor is already running. Stop it before manual verification.'
+}
 $watchers=@{}
+# Continuous mode scans in the background; one-shot checks stay synchronous and repeatable.
+$script:LibraryScanAsync=(-not $Once -and -not $VerifyWrite)
 try{
     do{
         $mappings=@(Get-SyncMappings)
         if($LibraryId -and $LibraryId -notin @($mappings.Id)){throw 'Requested library is not currently mapped.'}
         if($VerifyWrite){$mappings=@($mappings | Where-Object Id -eq $LibraryId)}
-        if(-not $Once -and -not $VerifyWrite){Register-LibraryWatchers -Mappings $mappings -Watchers $watchers;Add-LibraryFileEvents -Root $DataRoot -Watchers $watchers}
-        $reports=@(foreach($mapping in $mappings){ Invoke-LibraryCycle -Mapping $mapping -Root $DataRoot -CheckWrite:($VerifyWrite -and $mapping.Id -eq $LibraryId) })
+        if(-not $Once -and -not $VerifyWrite){
+            # A watcher or event fault must not stop sync for every library.
+            try{Register-LibraryWatchers -Mappings $mappings -Watchers $watchers}catch{Write-LibrarySupervisorFault $_}
+            try{Add-LibraryFileEvents -Root $DataRoot -Watchers $watchers}catch{Write-LibrarySupervisorFault $_}
+        }
         $priorStatus=Join-Path $DataRoot 'status.json'
+        $priorLibraries=@()
         if(-not $VerifyWrite -and (Test-Path -LiteralPath $priorStatus)){
-            $prior=Get-Content -LiteralPath $priorStatus -Raw | ConvertFrom-Json
-            foreach($old in @($prior.Libraries)){
-                if($old.Id -in @($mappings.Id)){continue}
-                $reports+=([pscustomobject]@{Id=$old.Id;Name=$old.Name;SourceRoot=$old.SourceRoot;LibraryWebUrl=$old.LibraryWebUrl;
-                    Status='MappingMissing';CheckedUtc=[DateTime]::UtcNow.ToString('o');FilesTracked=$old.FilesTracked;Pending=$old.Pending;Pushed=0;Pulled=0;Error='Local mapping is no longer reported by OneDrive.'})
+            try{$priorLibraries=@((Get-Content -LiteralPath $priorStatus -Raw | ConvertFrom-Json).Libraries)}catch{$priorLibraries=@()}
+        }
+        $missing=@(foreach($old in $priorLibraries){
+            if(-not $old -or $old.Id -in @($mappings.Id)){continue}
+            [pscustomobject]@{Id=$old.Id;Name=$old.Name;SourceRoot=$old.SourceRoot;LibraryWebUrl=$old.LibraryWebUrl;
+                Status='MappingMissing';CheckedUtc=[DateTime]::UtcNow.ToString('o');FilesTracked=$old.FilesTracked;Pending=$old.Pending;Pushed=0;Pulled=0;Error='Local mapping is no longer reported by OneDrive.'}
+        })
+        $reports=@()
+        foreach($mapping in $mappings){
+            $reports+=@(Invoke-LibraryCycle -Mapping $mapping -Root $DataRoot -CheckWrite:($VerifyWrite -and $mapping.Id -eq $LibraryId))
+            if(-not $VerifyWrite){
+                # Publish after every library so a long cycle on one library does not
+                # make the others look stale. Unprocessed libraries keep their last report.
+                $done=@($reports.Id)
+                $waiting=@($priorLibraries | Where-Object {$_ -and $_.Id -in @($mappings.Id) -and $_.Id -notin $done})
+                Save-LibraryJson ([pscustomobject]@{CheckedUtc=[DateTime]::UtcNow.ToString('o'); Libraries=@($reports)+$waiting+$missing}) $priorStatus
             }
         }
+        $reports+=$missing
         if(-not $VerifyWrite){Save-LibraryJson ([pscustomobject]@{CheckedUtc=[DateTime]::UtcNow.ToString('o'); Libraries=$reports}) $priorStatus}
         if($Once -or $VerifyWrite){$reports; break}
-        for($i=0;$i -lt 30 -and -not(Test-Path $stop);$i++){Start-Sleep -Seconds 1}
+        Clear-LibraryMemory
+        $cyclePause=if(@($reports | Where-Object {$_.Status -in @('Scanning','Pending','Retrying','NeedsReview')}).Count -gt 0){15}else{30}
+        for($i=0;$i -lt $cyclePause -and -not(Test-Path $stop);$i++){Start-Sleep -Seconds 1}
     }while(-not(Test-Path $stop))
+} catch {
+    # A hidden background PowerShell window otherwise loses its terminating
+    # exception. Persist a compact fault record so the monitor can report the
+    # real cause instead of only restarting a missing supervisor.
+    try {
+        New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
+        $faultPath=Join-Path $DataRoot 'supervisor-error.log'
+        $faultText='{0:u} {1}{2}{3}' -f [DateTime]::UtcNow,$_.Exception.Message,[Environment]::NewLine,$_.ScriptStackTrace
+        [IO.File]::AppendAllText($faultPath,$faultText+[Environment]::NewLine+[Environment]::NewLine)
+    } catch {}
+    throw
 } finally{
     foreach($id in @($watchers.Keys)){
         foreach($eventName in @('Changed','Created','Deleted','Renamed','Error')){Unregister-Event -SourceIdentifier ('OneDriveMultiLibrarySync.'+$id+'.'+$eventName) -ErrorAction SilentlyContinue}
         $watchers[$id].Watcher.Dispose()
     }
-    $mutex.ReleaseMutex();$mutex.Dispose()
+    foreach($pool in @($script:LibraryScanPool,$script:LibraryTransferPool)){if($pool){try{$pool.Dispose()}catch{}}}
+    try{$mutex.ReleaseMutex()}catch{}
+    $mutex.Dispose()
 }

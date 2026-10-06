@@ -6,135 +6,431 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 internal sealed partial class DashboardForm
 {
+    // Review panel (Tổng quan, right side): files that need the user's decision.
+    private Label reviewTitle;
+    private DataGridView reviewGrid;
+    private Label compareText;
+    private Button keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal;
+    private string selectedReviewPath;
+    private readonly Dictionary<string, string> cloudInfo = new Dictionary<string, string>();
+
+    // Queue tab.
+    private TabPage queueTab, logTab, settingsTab;
     private DataGridView queueGrid;
     private Label queueSummary;
+    private TextBox queueSearch;
+    private string selectedPendingPath;
+
+    // Settings tab.
     private Label configSummary;
     private TextBox machineLabel;
     private TextBox webhookInput;
+    private Button emailButton, updateButton, recoveryButton, stallRestartButton;
+    private Label ignoredTitle;
+    private ListBox ignoredList;
+    private Label versionLabel;
+    private NumericUpDown handoffMinutes, transferThreads, endOfDayHour;
+    private TextBox excludedPatterns, endOfDayExtensions, priorityExtensions;
+    private const string DefaultExcluded = "*.dwl, *.dwl2, *.lck, ~$*, *.tmp, Thumbs.db, *.nwc";
+    private const string DefaultEndOfDay = ".bak, .sv$, .mdf, .ldf";
+    private const string DefaultPriority = ".dwg, .dwt, .dxf, .dws, .rvt, .rfa, .rte, .nwd, .nwf, .ifc, .dgn, .step, .stp, .sldprt, .sldasm, .xlsx, .xlsm, .xls, .docx, .doc, .pdf, .pptx";
+
+    // Log tab.
     private TextBox logText;
-    private Button emailButton, updateButton, recoveryButton, syncButton;
-    private string selectedPendingPath;
+    private ComboBox logSource;
+    private CheckBox errorsOnly;
+
     private bool isRefreshingOperations;
+    private readonly Dictionary<string, KeyValuePair<DateTime, IDictionary<string, object>>> stateCache =
+        new Dictionary<string, KeyValuePair<DateTime, IDictionary<string, object>>>();
 
     private static Button ActionButton(string title, EventHandler handler, int width = 145)
     {
-        var button = new Button { Text = title, Width = width, Height = 31, Margin = new Padding(5) };
+        var button = new Button { Text = title, Width = width, Height = 31, Margin = new Padding(4) };
         button.Click += handler;
         return button;
     }
 
     private static FlowLayoutPanel ActionRow()
     {
-        return new FlowLayoutPanel { Dock = DockStyle.Top, Height = 45, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoScroll = true };
+        return new FlowLayoutPanel { Dock = DockStyle.Top, Height = 42, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoScroll = true };
+    }
+
+    private static Label SectionTitle(string text)
+    {
+        return new Label { Text = text, Width = 900, Height = 30, Padding = new Padding(0, 10, 0, 0), Font = new Font("Segoe UI", 10F, FontStyle.Bold), ForeColor = Color.FromArgb(29, 55, 84) };
+    }
+
+    private static Label Note(string text, int height = 24)
+    {
+        return new Label { Text = text, Width = 900, Height = height, ForeColor = Color.FromArgb(75, 91, 109) };
+    }
+
+    private static DataGridView NewGrid()
+    {
+        var grid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, MultiSelect = false,
+            AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false, RowHeadersVisible = false,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+            BackgroundColor = Color.White, BorderStyle = BorderStyle.None, EnableHeadersVisualStyles = false };
+        grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(240, 244, 249);
+        grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(216, 232, 250);
+        grid.DefaultCellStyle.SelectionForeColor = Color.FromArgb(20, 40, 62);
+        return grid;
+    }
+
+    private Control BuildReviewPanel()
+    {
+        var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6) };
+        reviewTitle = new Label { Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), ForeColor = Color.FromArgb(29, 55, 84), Text = "File cần xử lý" };
+        reviewGrid = NewGrid();
+        reviewGrid.Columns.Add("File", "File");
+        reviewGrid.Columns.Add("Folder", "Thư mục");
+        reviewGrid.Columns.Add("Reason", "Lý do");
+        reviewGrid.Columns[0].FillWeight = 150; reviewGrid.Columns[1].FillWeight = 150; reviewGrid.Columns[2].FillWeight = 230;
+        reviewGrid.SelectionChanged += (s, e) =>
+        {
+            selectedReviewPath = reviewGrid.SelectedRows.Count > 0 ? reviewGrid.SelectedRows[0].Tag as string : null;
+            ShowComparison();
+        };
+        compareText = new Label { Dock = DockStyle.Bottom, Height = 46, ForeColor = Color.FromArgb(32, 55, 79), Padding = new Padding(0, 4, 0, 0) };
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 76, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
+        keepBothButton = ActionButton("Giữ cả hai", (s, e) => ResolveSelected("ResolveBoth"), 110);
+        keepBothButton.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+        keepLocalButton = ActionButton("Giữ bản máy", (s, e) => ResolveSelected("ResolveLocal"), 110);
+        keepCloudButton = ActionButton("Giữ bản cloud", (s, e) => ResolveSelected("ResolveCloud"), 115);
+        ignoreButton = ActionButton("Bỏ qua file", (s, e) => IgnoreSelected(), 100);
+        cloudInfoButton = ActionButton("Xem bản cloud", (s, e) => FetchCloudInfo(), 115);
+        openReviewLocal = ActionButton("Mở trên máy", (s, e) => OpenLibraryFile(selectedReviewPath), 105);
+        foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal }) buttons.Controls.Add(b);
+        panel.Controls.Add(reviewGrid);
+        panel.Controls.Add(reviewTitle);
+        panel.Controls.Add(compareText);
+        panel.Controls.Add(buttons);
+        ShowComparison();
+        return panel;
     }
 
     private void InitializeOperationsTabs(TabControl tabs)
     {
-        var queueTab = new TabPage("Hàng đợi") { BackColor = Color.White, Padding = new Padding(10) };
-        queueSummary = new Label { Dock = DockStyle.Top, Height = 48, ForeColor = Color.FromArgb(75, 91, 109),
-            Text = "Chọn thư viện ở tab Tổng quan để xem file đang chờ. Chờ không đồng nghĩa với lỗi." };
-        queueGrid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, MultiSelect = false,
-            AllowUserToAddRows = false, AllowUserToDeleteRows = false, RowHeadersVisible = false,
-            SelectionMode = DataGridViewSelectionMode.FullRowSelect, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-            BackgroundColor = Color.White, BorderStyle = BorderStyle.None };
-        queueGrid.Columns.Add("Path", "File / đường dẫn tương đối");
+        queueTab = new TabPage("Hàng đợi") { BackColor = Color.White, Padding = new Padding(10) };
+        queueSummary = new Label { Dock = DockStyle.Top, Height = 28, ForeColor = Color.FromArgb(75, 91, 109),
+            Text = "File đang chờ đồng bộ của thư viện đang chọn. Đang chờ không phải là lỗi." };
+        queueGrid = NewGrid();
+        queueGrid.Columns.Add("File", "File");
+        queueGrid.Columns.Add("Folder", "Thư mục");
         queueGrid.Columns.Add("Baseline", "Mốc");
         queueGrid.Columns.Add("Local", "Trên máy");
         queueGrid.Columns.Add("Modified", "Sửa lúc");
-        queueGrid.Columns[0].FillWeight = 330;
-        queueGrid.Columns[1].FillWeight = 90;
-        queueGrid.Columns[2].FillWeight = 95;
-        queueGrid.Columns[3].FillWeight = 125;
+        queueGrid.Columns[0].FillWeight = 200; queueGrid.Columns[1].FillWeight = 260; queueGrid.Columns[2].FillWeight = 85;
+        queueGrid.Columns[3].FillWeight = 90; queueGrid.Columns[4].FillWeight = 110;
         queueGrid.SelectionChanged += (s, e) => selectedPendingPath = queueGrid.SelectedRows.Count > 0 ? queueGrid.SelectedRows[0].Tag as string : null;
         var queueActions = ActionRow();
-        queueActions.Controls.Add(ActionButton("Làm mới hàng đợi", (s, e) => RefreshQueue(), 150));
-        queueActions.Controls.Add(ActionButton("Mở trên máy", (s, e) => OpenPendingLocal(), 120));
-        queueActions.Controls.Add(ActionButton("Đẩy máy → cloud", (s, e) => ResolveSelected("ResolveLocal"), 145));
-        queueActions.Controls.Add(ActionButton("Kéo cloud → máy", (s, e) => ResolveSelected("ResolveCloud"), 145));
+        queueActions.Controls.Add(new Label { Text = "Tìm:", AutoSize = true, Margin = new Padding(4, 12, 0, 0) });
+        queueSearch = new TextBox { Width = 260, Margin = new Padding(4, 8, 4, 4) };
+        queueSearch.TextChanged += (s, e) => RefreshQueue();
+        queueActions.Controls.Add(queueSearch);
+        queueActions.Controls.Add(ActionButton("Làm mới", (s, e) => { stateCache.Clear(); RefreshQueue(); }, 95));
+        queueActions.Controls.Add(ActionButton("Mở trên máy", (s, e) => OpenLibraryFile(selectedPendingPath), 115));
         queueTab.Controls.Add(queueGrid);
         queueTab.Controls.Add(queueActions);
         queueTab.Controls.Add(queueSummary);
         tabs.TabPages.Add(queueTab);
 
-        var controlsTab = new TabPage("Điều khiển") { BackColor = Color.White, Padding = new Padding(16), AutoScroll = true };
-        var controlStack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-        controlStack.Controls.Add(new Label { Text = "SYNC VÀ QUYỀN GRAPH", Width = 800, Height = 28, Font = new Font(Font, FontStyle.Bold), ForeColor = Color.FromArgb(29, 55, 84) });
-        var syncActions = ActionRow(); syncActions.Width = 830;
-        syncButton = ActionButton("Dừng tự sync", (s, e) => ToggleSync(), 130);
-        syncActions.Controls.Add(syncButton);
-        syncActions.Controls.Add(ActionButton("Đăng nhập Graph", (s, e) => RunVisibleAction("SignIn"), 145));
-        syncActions.Controls.Add(ActionButton("Xác minh quyền ghi", (s, e) => VerifyWrite(), 165));
-        syncActions.Controls.Add(ActionButton("Khởi động lại monitor", (s, e) => { restartMonitor(); RefreshData(); }, 180));
-        controlStack.Controls.Add(syncActions);
-        controlStack.Controls.Add(new Label { Text = "Đăng nhập và kiểm tra quyền mở cửa sổ PowerShell để bạn xác nhận tài khoản. Bộ tự sync được tạm dừng rồi khôi phục sau khi thao tác xong.", Width = 850, Height = 48, ForeColor = Color.FromArgb(75, 91, 109) });
-        controlStack.Controls.Add(new Label { Text = "CẢNH BÁO VÀ TÙY CHỌN", Width = 800, Height = 28, Font = new Font(Font, FontStyle.Bold), ForeColor = Color.FromArgb(29, 55, 84) });
-        var alertActions = ActionRow(); alertActions.Width = 830;
-        emailButton = ActionButton("Email IT: —", (s, e) => TogglePreference("Email", "email IT"), 145);
-        updateButton = ActionButton("Tự cập nhật: —", (s, e) => TogglePreference("AutoUpdate", "tự cập nhật"), 160);
-        recoveryButton = ActionButton("Tự khắc phục: —", (s, e) => TogglePreference("SafeRecovery", "tự khắc phục an toàn"), 180);
-        alertActions.Controls.Add(emailButton); alertActions.Controls.Add(updateButton); alertActions.Controls.Add(recoveryButton);
-        alertActions.Controls.Add(ActionButton("Gửi cảnh báo thử", (s, e) => SendTestAlert(), 165));
-        controlStack.Controls.Add(alertActions);
-        configSummary = new Label { Width = 850, Height = 48, ForeColor = Color.FromArgb(75, 91, 109) };
-        controlStack.Controls.Add(configSummary);
-        controlsTab.Controls.Add(controlStack);
-        tabs.TabPages.Add(controlsTab);
-
-        var settingsTab = new TabPage("Thiết lập") { BackColor = Color.White, Padding = new Padding(16), AutoScroll = true };
-        var settings = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-        settings.Controls.Add(new Label { Text = "TÊN MÁY HIỂN THỊ TRONG CẢNH BÁO", Width = 800, Height = 27, Font = new Font(Font, FontStyle.Bold) });
-        var machineRow = ActionRow(); machineRow.Width = 830;
-        machineLabel = new TextBox { Width = 380, Margin = new Padding(5, 8, 5, 5) };
-        machineRow.Controls.Add(machineLabel);
-        machineRow.Controls.Add(ActionButton("Lưu tên máy", (s, e) => SaveMachineName(), 120));
-        settings.Controls.Add(machineRow);
-        settings.Controls.Add(new Label { Text = "POWER AUTOMATE WEBHOOK · URL được mã hóa cho tài khoản Windows hiện tại và không hiện lại trong ứng dụng.", Width = 850, Height = 46, ForeColor = Color.FromArgb(75, 91, 109) });
-        var webhookRow = ActionRow(); webhookRow.Width = 830;
-        webhookInput = new TextBox { Width = 385, Margin = new Padding(5, 8, 5, 5), UseSystemPasswordChar = true };
-        webhookRow.Controls.Add(webhookInput);
-        webhookRow.Controls.Add(ActionButton("Lưu URL mới", (s, e) => SaveWebhook(), 125));
-        webhookRow.Controls.Add(ActionButton("Xóa URL", (s, e) => ClearWebhook(), 100));
-        settings.Controls.Add(webhookRow);
-        settings.Controls.Add(new Label { Text = "Gửi cảnh báo thử chỉ có hiệu lực khi URL hợp lệ. Chỉ bật email IT khi bạn muốn Power Automate gửi email.", Width = 850, Height = 47, ForeColor = Color.FromArgb(75, 91, 109) });
-        settings.Controls.Add(ActionButton("Mở thư mục cấu hình", (s, e) => OpenPath(installPath), 180));
-        settingsTab.Controls.Add(settings);
-        tabs.TabPages.Add(settingsTab);
-
-        var logTab = new TabPage("Nhật ký") { BackColor = Color.White, Padding = new Padding(10) };
+        logTab = new TabPage("Nhật ký") { BackColor = Color.White, Padding = new Padding(10) };
         logText = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
             WordWrap = false, Font = new Font("Consolas", 9F), BackColor = Color.FromArgb(249, 251, 253) };
         var logActions = ActionRow();
-        logActions.Controls.Add(ActionButton("Làm mới log", (s, e) => RefreshLog(), 120));
-        logActions.Controls.Add(ActionButton("Mở file log", (s, e) => OpenPath(Path.Combine(installPath, "monitor.log")), 120));
-        logActions.Controls.Add(ActionButton("Mở dữ liệu trạng thái", (s, e) => OpenPath(Path.Combine(installPath, "libraries", "status.json")), 185));
+        logSource = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230, Margin = new Padding(4, 8, 4, 4) };
+        logSource.Items.AddRange(new object[] { "Đồng bộ (cloud-backup.log)", "Monitor (monitor.log)", "Lỗi bộ đồng bộ (supervisor-error.log)" });
+        logSource.SelectedIndex = 0;
+        logSource.SelectedIndexChanged += (s, e) => RefreshLog();
+        errorsOnly = new CheckBox { Text = "Chỉ lỗi và cảnh báo", AutoSize = true, Margin = new Padding(10, 11, 4, 4) };
+        errorsOnly.CheckedChanged += (s, e) => RefreshLog();
+        logActions.Controls.Add(logSource);
+        logActions.Controls.Add(errorsOnly);
+        logActions.Controls.Add(ActionButton("Làm mới", (s, e) => RefreshLog(), 95));
+        logActions.Controls.Add(ActionButton("Mở file log", (s, e) => OpenPath(LogPath()), 110));
         logTab.Controls.Add(logText); logTab.Controls.Add(logActions);
         tabs.TabPages.Add(logTab);
-        tabs.SelectedIndexChanged += (s, e) => { if (tabs.SelectedTab == queueTab) RefreshQueue(); if (tabs.SelectedTab == logTab) RefreshLog(); };
-        libraries.SelectionChanged += (s, e) => { if (queueGrid != null && !isRefreshingOperations) RefreshQueue(); };
+
+        settingsTab = new TabPage("Cài đặt") { BackColor = Color.White, Padding = new Padding(16), AutoScroll = true };
+        var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
+
+        stack.Controls.Add(SectionTitle("ĐỒNG BỘ"));
+        var syncRow = ActionRow(); syncRow.Width = 900;
+        syncRow.Controls.Add(ActionButton("Đăng nhập cloud", (s, e) => RunVisibleAction("SignIn"), 140));
+        syncRow.Controls.Add(ActionButton("Kiểm tra quyền ghi (thư viện đang chọn)", (s, e) => VerifyWrite(), 270));
+        syncRow.Controls.Add(ActionButton("Khởi động lại monitor", (s, e) => { restartMonitor(); RefreshData(); }, 170));
+        stack.Controls.Add(syncRow);
+        var handoffRow = ActionRow(); handoffRow.Width = 900;
+        handoffRow.Controls.Add(new Label { Text = "Chờ OneDrive (phút):", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
+        handoffMinutes = new NumericUpDown { Minimum = 1, Maximum = 240, Value = 10, Width = 60, Margin = new Padding(4, 9, 14, 4) };
+        handoffRow.Controls.Add(handoffMinutes);
+        handoffRow.Controls.Add(new Label { Text = "Số luồng tải song song:", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
+        transferThreads = new NumericUpDown { Minimum = 1, Maximum = 8, Value = 4, Width = 50, Margin = new Padding(4, 9, 14, 4) };
+        handoffRow.Controls.Add(transferThreads);
+        handoffRow.Controls.Add(new Label { Text = "Quét file cuối ngày lúc (giờ):", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
+        endOfDayHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 18, Width = 50, Margin = new Padding(4, 9, 4, 4) };
+        handoffRow.Controls.Add(endOfDayHour);
+        stack.Controls.Add(handoffRow);
+        stack.Controls.Add(Note("Tool chỉ ra tay khi OneDrive chưa đồng bộ được file sau thời gian chờ, nên không tạo bản trùng (conflict). File có dấu tích xanh chỉ được kiểm tra.", 24));
+        excludedPatterns = PatternRow(stack, "Bỏ qua hẳn (file khóa, cache):");
+        endOfDayExtensions = PatternRow(stack, "Chỉ quét cuối ngày:");
+        priorityExtensions = PatternRow(stack, "Ưu tiên (bản vẽ, file native):");
+        var optionsRow = ActionRow(); optionsRow.Width = 900;
+        optionsRow.Controls.Add(ActionButton("Lưu thiết lập đồng bộ", (s, e) => SaveSyncOptions(), 180));
+        optionsRow.Controls.Add(ActionButton("Khôi phục mặc định", (s, e) => { handoffMinutes.Value = 10; transferThreads.Value = 4; endOfDayHour.Value = 18; excludedPatterns.Text = DefaultExcluded; endOfDayExtensions.Text = DefaultEndOfDay; priorityExtensions.Text = DefaultPriority; }, 160));
+        stack.Controls.Add(optionsRow);
+        stack.Controls.Add(Note("Đăng nhập và kiểm tra quyền ghi mở cửa sổ PowerShell để bạn xác nhận tài khoản. Đồng bộ tạm dừng trong lúc thao tác rồi tự chạy lại.", 36));
+
+        stack.Controls.Add(SectionTitle("THÔNG BÁO"));
+        var alertRow = ActionRow(); alertRow.Width = 900;
+        emailButton = ActionButton("Email IT: —", (s, e) => TogglePreference("Email", "email IT"), 140);
+        alertRow.Controls.Add(emailButton);
+        alertRow.Controls.Add(ActionButton("Gửi cảnh báo thử", (s, e) => SendTestAlert(), 150));
+        stack.Controls.Add(alertRow);
+        var webhookRow = ActionRow(); webhookRow.Width = 900;
+        webhookRow.Controls.Add(new Label { Text = "Webhook Power Automate:", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
+        webhookInput = new TextBox { Width = 330, Margin = new Padding(4, 8, 4, 4), UseSystemPasswordChar = true };
+        webhookRow.Controls.Add(webhookInput);
+        webhookRow.Controls.Add(ActionButton("Lưu URL", (s, e) => SaveWebhook(), 90));
+        webhookRow.Controls.Add(ActionButton("Xóa URL", (s, e) => ClearWebhook(), 90));
+        stack.Controls.Add(webhookRow);
+        var machineRow = ActionRow(); machineRow.Width = 900;
+        machineRow.Controls.Add(new Label { Text = "Tên máy trong cảnh báo:", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
+        machineLabel = new TextBox { Width = 260, Margin = new Padding(4, 8, 4, 4) };
+        machineRow.Controls.Add(machineLabel);
+        machineRow.Controls.Add(ActionButton("Lưu tên máy", (s, e) => SaveMachineName(), 110));
+        stack.Controls.Add(machineRow);
+        configSummary = Note("", 24);
+        stack.Controls.Add(configSummary);
+
+        stack.Controls.Add(SectionTitle("DANH SÁCH BỎ QUA"));
+        ignoredTitle = Note("Chọn một thư viện ở tab Tổng quan.", 22);
+        stack.Controls.Add(ignoredTitle);
+        ignoredList = new ListBox { Width = 880, Height = 110, HorizontalScrollbar = true };
+        stack.Controls.Add(ignoredList);
+        var ignoredRow = ActionRow(); ignoredRow.Width = 900;
+        ignoredRow.Controls.Add(ActionButton("Đồng bộ lại file này", (s, e) => UnignoreSelected(), 170));
+        stack.Controls.Add(ignoredRow);
+
+        stack.Controls.Add(SectionTitle("HỆ THỐNG"));
+        var systemRow = ActionRow(); systemRow.Width = 900;
+        updateButton = ActionButton("Tự cập nhật: —", (s, e) => TogglePreference("AutoUpdate", "tự cập nhật"), 150);
+        recoveryButton = ActionButton("Tự khắc phục: —", (s, e) => TogglePreference("SafeRecovery", "tự khắc phục an toàn"), 160);
+        stallRestartButton = ActionButton("Tự khởi động lại OneDrive khi kẹt: —", (s, e) => TogglePreference("StallRestart", "tự khởi động lại OneDrive khi OneDrive kẹt quá 30 phút (tối đa 1 lần/2 giờ, không xóa hay sửa file)"), 260);
+        systemRow.Controls.Add(updateButton); systemRow.Controls.Add(recoveryButton); systemRow.Controls.Add(stallRestartButton);
+        systemRow.Controls.Add(ActionButton("Mở thư mục cấu hình", (s, e) => OpenPath(installPath), 170));
+        stack.Controls.Add(systemRow);
+        versionLabel = Note("", 24);
+        stack.Controls.Add(versionLabel);
+
+        settingsTab.Controls.Add(stack);
+        tabs.TabPages.Add(settingsTab);
+
+        tabs.SelectedIndexChanged += (s, e) => RefreshVisibleTab();
+    }
+
+    // ---- JSON and path helpers -------------------------------------------------
+
+    private object ReadJsonValue(string path)
+    {
+        if (!File.Exists(path)) return null;
+        // PowerShell rewrites these files while the UI polls them: a torn file or sharing
+        // violation must read as "no data this tick", not crash the tray on a UI click.
+        try { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(path)); }
+        catch (IOException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private IDictionary<string, object> ReadJson(string path)
     {
+        return ReadJsonValue(path) as IDictionary<string, object>;
+    }
+
+    private static List<string> StringList(object raw)
+    {
+        var items = raw as IEnumerable;
+        if (items == null || raw is string) return new List<string>();
+        return items.Cast<object>().Select(x => Convert.ToString(x)).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+    }
+
+    private IDictionary<string, object> LibraryState(string id)
+    {
+        var path = Path.Combine(installPath, "libraries", id, "state.json");
         if (!File.Exists(path)) return null;
-        return new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }.DeserializeObject(File.ReadAllText(path)) as IDictionary<string, object>;
+        var stamp = File.GetLastWriteTimeUtc(path);
+        KeyValuePair<DateTime, IDictionary<string, object>> cached;
+        bool hasCached = stateCache.TryGetValue(id, out cached);
+        if (hasCached && cached.Key == stamp) return cached.Value;
+        // The supervisor replaces this file often; retry briefly instead of showing an empty list.
+        IDictionary<string, object> state = null;
+        for (int attempt = 0; attempt < 4 && state == null; attempt++)
+        {
+            if (attempt > 0) System.Threading.Thread.Sleep(60);
+            state = ReadJson(path);
+        }
+        if (state == null) return hasCached ? cached.Value : null;
+        stateCache[id] = new KeyValuePair<DateTime, IDictionary<string, object>>(stamp, state);
+        return state;
+    }
+
+    // status.json is only rewritten when a library finishes its cycle, which can take minutes.
+    // A manual resolve or ignore changes state.json/ignored.json immediately, so count from those.
+    private int EffectiveReviewCount(string id, int reported)
+    {
+        if (reported <= 0) return reported;
+        var state = LibraryState(id);
+        object reviewRaw;
+        if (state == null || !state.TryGetValue("ReviewPaths", out reviewRaw)) return reported;
+        var ignored = IgnoredPaths(id);
+        return StringList(reviewRaw).Where(p => !ignored.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+    }
+
+    private HashSet<string> IgnoredPaths(string id)
+    {
+        return new HashSet<string>(StringList(ReadJsonValue(Path.Combine(installPath, "libraries", id, "ignored.json"))), StringComparer.OrdinalIgnoreCase);
+    }
+
+    // Keep the UI on the same long-path-safe code path as the background
+    // worker. Path.GetFullPath in the .NET Framework tray application can
+    // reject a valid company path past legacy MAX_PATH before File.Exists gets
+    // a chance to use the extended Windows API.
+    private static string FromExtendedLocalPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return path;
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + path.Substring(8);
+        if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) return path.Substring(4);
+        return path;
+    }
+
+    private static string ToExtendedLocalPath(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) return path;
+        if (path.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + path.Substring(2);
+        return @"\\?\" + path;
+    }
+
+    private static bool TryResolveLibraryLocalPath(string root, string relativePath, out string displayPath, out string ioPath)
+    {
+        displayPath = null;
+        ioPath = null;
+        root = FromExtendedLocalPath(root);
+        if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(relativePath) || !Path.IsPathRooted(root)) return false;
+
+        var relative = relativePath.Replace('/', '\\');
+        if (Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0) return false;
+        foreach (var segment in relative.Split('\\'))
+        {
+            if (string.IsNullOrWhiteSpace(segment) || segment == "." || segment == ".." ||
+                segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+        }
+
+        var normalizedRoot = root.TrimEnd('\\');
+        if (normalizedRoot.Length == 2 && normalizedRoot[1] == ':') normalizedRoot += "\\";
+        if (string.IsNullOrWhiteSpace(normalizedRoot)) return false;
+        displayPath = normalizedRoot.EndsWith("\\", StringComparison.Ordinal) ? normalizedRoot + relative : normalizedRoot + "\\" + relative;
+        ioPath = displayPath.Length >= 248 ? ToExtendedLocalPath(displayPath) : displayPath;
+        return true;
+    }
+
+    private static string ParentLocalPath(string path)
+    {
+        var separator = path == null ? -1 : path.LastIndexOf('\\');
+        return separator > 2 ? path.Substring(0, separator) : path;
+    }
+
+    private static string Leaf(string relative)
+    {
+        return relative.Substring(relative.LastIndexOf('\\') + 1);
+    }
+
+    private static string Folder(string relative)
+    {
+        var separator = relative.LastIndexOf('\\');
+        return separator > 0 ? relative.Substring(0, separator) : "(gốc thư viện)";
+    }
+
+    private FileInfo LocalFile(string id, string relative)
+    {
+        string full, ioFull;
+        if (id == null || relative == null || !roots.ContainsKey(id) || !TryResolveLibraryLocalPath(roots[id], relative, out full, out ioFull)) return null;
+        try { return File.Exists(ioFull) ? new FileInfo(ioFull) : null; } catch { return null; }
+    }
+
+    private void OpenLibraryFile(string relative)
+    {
+        var id = SelectedId();
+        if (id == null || relative == null || !roots.ContainsKey(id)) return;
+        string full, ioFull;
+        if (!TryResolveLibraryLocalPath(roots[id], relative, out full, out ioFull)) return;
+        OpenPath(File.Exists(ioFull) ? full : ParentLocalPath(full));
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024) return (bytes / (1024.0 * 1024 * 1024)).ToString("0.0") + " GB";
+        if (bytes >= 1024L * 1024) return (bytes / (1024.0 * 1024)).ToString("0.0") + " MB";
+        if (bytes >= 1024) return (bytes / 1024.0).ToString("0") + " KB";
+        return bytes + " B";
+    }
+
+    private static string FriendlyReason(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "Cần kiểm tra thủ công.";
+        var text = raw;
+        if (text.Contains("no verified common baseline")) return "Hai bản khác nhau, chưa có bản gốc chung để so.";
+        if (text.Contains("both changed")) return "Cả bản máy và bản cloud đều đã sửa.";
+        if (text.Contains("Local deletion conflicts")) return "Đã xóa trên máy nhưng bản cloud vừa được sửa.";
+        if (text.Contains("Local file was deleted independently")) return "Đã xóa trên máy; bản cloud vẫn còn.";
+        if (text.Contains("Cloud file was deleted independently")) return "Đã xóa trên cloud; bản máy vẫn còn.";
+        if (text.Contains("Cloud-only file has no verified baseline")) return "Chỉ có trên cloud, chưa từng đồng bộ với máy này.";
+        if (text.Contains("Local-only file has no verified baseline")) return "Chỉ có trên máy, chưa từng đồng bộ.";
+        if (text.Contains("appeared during create-only upload")) return "Bản cloud xuất hiện cùng lúc với nội dung khác.";
+        if (text.Contains("changed during")) return "File thay đổi trong lúc đang chuyển; cần kiểm tra lại.";
+        var colon = text.IndexOf(": ", StringComparison.Ordinal);
+        return colon > 0 && colon < text.Length - 2 ? text.Substring(colon + 2) : text;
     }
 
     private bool ConfigFlag(string name)
     {
         var config = ReadJson(Path.Combine(installPath, "config.json"));
         object value;
-        return config != null && config.TryGetValue(name, out value) && value != null && Convert.ToBoolean(value);
+        try { return config != null && config.TryGetValue(name, out value) && value != null && Convert.ToBoolean(value); }
+        catch (FormatException) { return false; }
+        catch (InvalidCastException) { return false; }
     }
+
+    // ---- Refresh -----------------------------------------------------------------
 
     private void RefreshOperationsData()
     {
         if (isRefreshingOperations) return;
         isRefreshingOperations = true;
+        try { RefreshVisibleTab(); }
+        finally { isRefreshingOperations = false; }
+    }
+
+    // Only the visible tab is rebuilt on each 10-second tick: parsing a large state file
+    // for a hidden queue grid would make the whole window sluggish.
+    private void RefreshVisibleTab()
+    {
+        if (tabs.SelectedTab == queueTab) RefreshQueue();
+        else if (tabs.SelectedTab == logTab) RefreshLog();
+        else if (tabs.SelectedTab == settingsTab) RefreshSettings();
+    }
+
+    private void RefreshSettings()
+    {
         try
         {
             var config = ReadJson(Path.Combine(installPath, "config.json"));
@@ -142,15 +438,80 @@ internal sealed partial class DashboardForm
             emailButton.Text = "Email IT: " + (mail ? "bật" : "tắt");
             updateButton.Text = "Tự cập nhật: " + (updates ? "bật" : "tắt");
             recoveryButton.Text = "Tự khắc phục: " + (recovery ? "bật" : "tắt");
-            syncButton.Text = supervisorRunning() ? "Dừng tự sync" : "Bật tự sync";
+            stallRestartButton.Text = "Tự khởi động lại OneDrive khi kẹt: " + (ConfigFlag("StallRestartEnabled") ? "bật" : "tắt");
             var configured = !string.IsNullOrWhiteSpace(Value(config, "WebhookUrlProtected")) || !string.IsNullOrWhiteSpace(Value(config, "WebhookUrl"));
-            configSummary.Text = "Webhook: " + (configured ? "đã lưu" : "chưa thiết lập") +
-                "  ·  Email IT: " + (mail ? "bật" : "tắt") + "  ·  Tên máy cảnh báo: " + Value(config, "ComputerName");
+            configSummary.Text = "Webhook: " + (configured ? "đã lưu (mã hóa cho tài khoản Windows này)" : "chưa thiết lập") + "  ·  Email IT: " + (mail ? "bật" : "tắt");
             if (!machineLabel.Focused) machineLabel.Text = Value(config, "ComputerName");
-            RefreshQueue();
+            if (!handoffMinutes.Focused) handoffMinutes.Value = NumberSetting(config, "HandoffMinutes", 1, 240, 10);
+            if (!transferThreads.Focused) transferThreads.Value = NumberSetting(config, "TransferThreads", 1, 8, 4);
+            if (!endOfDayHour.Focused) endOfDayHour.Value = NumberSetting(config, "EndOfDayHour", 0, 23, 18);
+            if (!excludedPatterns.Focused) excludedPatterns.Text = ListSetting(config, "ExcludedPatterns", DefaultExcluded);
+            if (!endOfDayExtensions.Focused) endOfDayExtensions.Text = ListSetting(config, "EndOfDayExtensions", DefaultEndOfDay);
+            if (!priorityExtensions.Focused) priorityExtensions.Text = ListSetting(config, "PriorityExtensions", DefaultPriority);
+            versionLabel.Text = "Phiên bản " + Value(ReadJson(Path.Combine(installPath, "version.json")), "version") + "  ·  Dữ liệu: " + installPath;
+
+            var id = SelectedId();
+            var previous = ignoredList.SelectedItem as string;
+            ignoredList.Items.Clear();
+            if (id == null) { ignoredTitle.Text = "Chọn một thư viện ở tab Tổng quan."; return; }
+            var ignored = IgnoredPaths(id).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+            ignoredTitle.Text = (rowData.ContainsKey(id) ? Value(rowData[id], "Name") : id) + ": " + ignored.Count + " file đang bị bỏ qua (không đồng bộ).";
+            foreach (var path in ignored) ignoredList.Items.Add(path);
+            if (previous != null && ignoredList.Items.Contains(previous)) ignoredList.SelectedItem = previous;
         }
         catch (Exception ex) { configSummary.Text = "Không đọc được thiết lập: " + ex.Message; }
-        finally { isRefreshingOperations = false; }
+    }
+
+    private void RefreshReview()
+    {
+        if (reviewGrid == null) return;
+        var id = SelectedId();
+        var oldPath = selectedReviewPath;
+        reviewGrid.Rows.Clear();
+        selectedReviewPath = null;
+        if (id == null) { reviewTitle.Text = "File cần xử lý"; ShowComparison(); return; }
+        try
+        {
+            var state = LibraryState(id);
+            object reviewRaw, reasonsRaw;
+            var reviewPaths = state != null && state.TryGetValue("ReviewPaths", out reviewRaw) ? StringList(reviewRaw) : new List<string>();
+            var reasons = state != null && state.TryGetValue("ReviewReasons", out reasonsRaw) ? reasonsRaw as IDictionary<string, object> : null;
+            var ignored = IgnoredPaths(id);
+            foreach (var path in reviewPaths.Where(p => !ignored.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                object reason = null;
+                if (reasons != null) reasons.TryGetValue(path, out reason);
+                int index = reviewGrid.Rows.Add(Leaf(path), Folder(path), FriendlyReason(Convert.ToString(reason)));
+                reviewGrid.Rows[index].Tag = path;
+                reviewGrid.Rows[index].Cells[2].ToolTipText = Convert.ToString(reason);
+            }
+            reviewTitle.Text = reviewGrid.Rows.Count == 0 ? "Không có file cần xử lý" : "File cần xử lý (" + reviewGrid.Rows.Count + ")";
+            reviewGrid.ClearSelection();
+            foreach (DataGridViewRow row in reviewGrid.Rows)
+                if (string.Equals(row.Tag as string, oldPath, StringComparison.Ordinal)) { row.Selected = true; break; }
+            if (reviewGrid.SelectedRows.Count == 0 && reviewGrid.Rows.Count > 0) reviewGrid.Rows[0].Selected = true;
+            selectedReviewPath = reviewGrid.SelectedRows.Count > 0 ? reviewGrid.SelectedRows[0].Tag as string : null;
+        }
+        catch (Exception ex) { reviewTitle.Text = "Không đọc được danh sách: " + ex.Message; }
+        ShowComparison();
+    }
+
+    private void ShowComparison()
+    {
+        if (compareText == null) return;
+        var id = SelectedId();
+        var path = selectedReviewPath;
+        bool any = id != null && path != null;
+        foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal }) b.Enabled = any;
+        if (!any) { compareText.Text = "Chọn một file để so sánh bản máy và bản cloud."; return; }
+        var local = LocalFile(id, path);
+        keepLocalButton.Enabled = local != null;
+        keepBothButton.Enabled = local != null;
+        var localLine = local == null ? "Bản máy: không có trên máy." :
+            "Bản máy: " + FormatSize(local.Length) + " · sửa " + local.LastWriteTime.ToString("dd/MM/yyyy HH:mm");
+        string cloud;
+        var cloudLine = cloudInfo.TryGetValue(id + "|" + path, out cloud) ? cloud : "Bản cloud: bấm \"Xem bản cloud\" để tải thông tin.";
+        compareText.Text = localLine + Environment.NewLine + cloudLine;
     }
 
     private void RefreshQueue()
@@ -163,61 +524,137 @@ internal sealed partial class DashboardForm
         if (id == null || !roots.ContainsKey(id)) { queueSummary.Text = "Chọn thư viện ở tab Tổng quan để xem file đang chờ."; return; }
         try
         {
-            var state = ReadJson(Path.Combine(installPath, "libraries", id, "state.json"));
-            object pendingRaw, filesRaw;
-            var pending = state != null && state.TryGetValue("PendingPaths", out pendingRaw) ? pendingRaw as IEnumerable : null;
+            var state = LibraryState(id);
+            object pendingRaw, reviewRaw, filesRaw;
+            var pending = state != null && state.TryGetValue("PendingPaths", out pendingRaw) ? StringList(pendingRaw) : new List<string>();
+            var review = new HashSet<string>(state != null && state.TryGetValue("ReviewPaths", out reviewRaw) ? StringList(reviewRaw) : new List<string>(), StringComparer.OrdinalIgnoreCase);
             var files = state != null && state.TryGetValue("Files", out filesRaw) ? filesRaw as IDictionary<string, object> : null;
-            int known = 0, withoutBaseline = 0;
-            if (pending != null)
-            foreach (object raw in pending)
+            var filter = queueSearch.Text.Trim();
+            var shown = pending.Where(p => !review.Contains(p) && (filter.Length == 0 || p.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            const int limit = 1000;
+            foreach (string path in shown.Take(limit))
             {
-                var path = Convert.ToString(raw);
-                if (string.IsNullOrWhiteSpace(path)) continue;
                 bool baseline = files != null && files.ContainsKey(path);
-                var full = Path.GetFullPath(Path.Combine(roots[id], path));
-                bool safe = full.StartsWith(Path.GetFullPath(roots[id]).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
-                var local = safe && File.Exists(full) ? new FileInfo(full) : null;
-                int index = queueGrid.Rows.Add(path, baseline ? "Đã theo dõi" : "Chưa có", local == null ? "Không có sẵn" : "Có file",
-                    local == null ? "—" : local.LastWriteTime.ToString("dd/MM HH:mm:ss"));
+                var local = LocalFile(id, path);
+                int index = queueGrid.Rows.Add(Leaf(path), Folder(path), baseline ? "Đã theo dõi" : "Chưa có",
+                    local == null ? "Không có sẵn" : "Có file", local == null ? "—" : local.LastWriteTime.ToString("dd/MM HH:mm"));
                 queueGrid.Rows[index].Tag = path;
-                if (baseline) known++; else withoutBaseline++;
             }
-            queueSummary.Text = Value(ReadJson(Path.Combine(installPath, "libraries", id, "status.json")), "Name") +
-                ": " + queueGrid.Rows.Count + " mục chờ  ·  " + withoutBaseline + " chưa có mốc  ·  " + known +
-                " đã theo dõi. Đây là hàng đợi kiểm tra, không phải số file chắc chắn sync lỗi.";
+            var name = rowData.ContainsKey(id) ? Value(rowData[id], "Name") : id;
+            queueSummary.Text = name + ": " + shown.Count.ToString("N0") + " file đang chờ" + (filter.Length > 0 ? " khớp \"" + filter + "\"" : "") +
+                (shown.Count > limit ? " (hiện " + limit + " file đầu)" : "") + ". Đang chờ không phải là lỗi; file cần xử lý nằm ở tab Tổng quan.";
             queueGrid.ClearSelection();
             foreach (DataGridViewRow row in queueGrid.Rows)
                 if (string.Equals(row.Tag as string, oldPath, StringComparison.Ordinal)) { row.Selected = true; break; }
-            if (queueGrid.SelectedRows.Count == 0 && queueGrid.Rows.Count > 0) queueGrid.Rows[0].Selected = true;
         }
         catch (Exception ex) { queueSummary.Text = "Không đọc được hàng đợi: " + ex.Message; }
     }
 
-    private void OpenPendingLocal()
+    private string LogPath()
     {
-        var id = SelectedId();
-        if (id == null || selectedPendingPath == null || !roots.ContainsKey(id)) return;
-        var full = Path.GetFullPath(Path.Combine(roots[id], selectedPendingPath));
-        if (!full.StartsWith(Path.GetFullPath(roots[id]).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return;
-        OpenPath(File.Exists(full) ? full : Path.GetDirectoryName(full));
+        switch (logSource == null ? 0 : logSource.SelectedIndex)
+        {
+            case 1: return Path.Combine(installPath, "monitor.log");
+            case 2: return Path.Combine(installPath, "libraries", "supervisor-error.log");
+            default: return Path.Combine(installPath, "cloud-backup.log");
+        }
     }
+
+    private void RefreshLog()
+    {
+        try
+        {
+            var path = LogPath();
+            if (!File.Exists(path)) { logText.Text = "Chưa có " + Path.GetFileName(path); return; }
+            string[] lines;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+                lines = reader.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            IEnumerable<string> shown = lines;
+            if (errorsOnly.Checked) shown = lines.Where(l => Regex.IsMatch(l, @"(?i)\b(error|warn|warning|fail|failed|blocked|review)\b"));
+            var list = shown.ToList();
+            logText.Lines = list.Skip(Math.Max(0, list.Count - 300)).ToArray();
+            logText.SelectionStart = logText.TextLength;
+            logText.ScrollToCaret();
+        }
+        catch (Exception ex) { logText.Text = "Không đọc được log: " + ex.Message; }
+    }
+
+    // ---- Actions -----------------------------------------------------------------
 
     private void ResolveSelected(string action)
     {
-        var id = SelectedId(); var path = selectedPendingPath;
-        if (id == null || string.IsNullOrWhiteSpace(path)) { MessageBox.Show("Chọn một file đang chờ trước."); return; }
-        string direction = action == "ResolveLocal" ? "MÁY → CLOUD" : "CLOUD → MÁY";
-        var warning = "Chỉ xử lý file này:\n" + path + "\n\nChiều ưu tiên: " + direction +
-            "\nPhiên bản ở phía còn lại có thể bị thay thế. Hãy xác nhận bạn đã kiểm tra nội dung trước khi tiếp tục.";
-        if (MessageBox.Show(warning, "Xác nhận xử lý thủ công", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var id = SelectedId(); var path = selectedReviewPath;
+        if (id == null || string.IsNullOrWhiteSpace(path)) { MessageBox.Show("Chọn một file cần xử lý trước."); return; }
+        string message;
+        if (action == "ResolveBoth")
+            message = "Giữ cả hai bản của:\n" + path + "\n\nBản trên máy được đổi tên thành \"" + Path.GetFileNameWithoutExtension(Leaf(path)) +
+                " (bản máy <ngày giờ>)" + Path.GetExtension(path) + "\" và tải lên như file mới.\nBản cloud được tải về đúng tên cũ.\nKhông bản nào bị mất.";
+        else if (action == "ResolveLocal")
+            message = "Giữ bản MÁY cho:\n" + path + "\n\nBản trên cloud sẽ bị THAY THẾ bằng bản trên máy.\n(OneDrive/SharePoint vẫn giữ lịch sử phiên bản trên web.)";
+        else
+            message = "Giữ bản CLOUD cho:\n" + path + "\n\nBản trên máy sẽ bị THAY THẾ bằng bản trên cloud.";
+        var icon = action == "ResolveBoth" ? MessageBoxIcon.Question : MessageBoxIcon.Warning;
+        var defaultButton = action == "ResolveBoth" ? MessageBoxDefaultButton.Button1 : MessageBoxDefaultButton.Button2;
+        if (MessageBox.Show(message, "Xác nhận xử lý file", MessageBoxButtons.YesNo, icon, defaultButton) != DialogResult.Yes) return;
         RunVisibleAction(action, id, path);
+    }
+
+    private void IgnoreSelected()
+    {
+        var id = SelectedId(); var path = selectedReviewPath;
+        if (id == null || string.IsNullOrWhiteSpace(path)) return;
+        if (MessageBox.Show("Bỏ qua file này?\n" + path + "\n\nApp sẽ không đồng bộ file này nữa (cả hai bản giữ nguyên). Có thể đồng bộ lại trong Cài đặt → Danh sách bỏ qua.",
+            "Bỏ qua file", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (RunAction("IgnorePath", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path), null, false)) { stateCache.Remove(id); RefreshData(); }
+    }
+
+    private void UnignoreSelected()
+    {
+        var id = SelectedId(); var path = ignoredList.SelectedItem as string;
+        if (id == null || path == null) { MessageBox.Show("Chọn một file trong danh sách bỏ qua."); return; }
+        if (RunAction("UnignorePath", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path), null, false)) RefreshSettings();
+    }
+
+    private void FetchCloudInfo()
+    {
+        var id = SelectedId(); var path = selectedReviewPath;
+        if (id == null || path == null) return;
+        var key = id + "|" + path;
+        cloudInfo[key] = "Bản cloud: đang tải thông tin…";
+        ShowComparison();
+        cloudInfoButton.Enabled = false;
+        Task.Factory.StartNew(() => RunCapture("CloudInfo", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path)))
+            .ContinueWith(t =>
+            {
+                string line;
+                if (t.IsFaulted) line = "Bản cloud: không tải được (" + t.Exception.GetBaseException().Message.Trim() + ")";
+                else
+                {
+                    var info = new JavaScriptSerializer().DeserializeObject(t.Result.Trim().Split('\n').Last()) as IDictionary<string, object>;
+                    if (info == null || !string.Equals(Value(info, "Exists"), "True", StringComparison.OrdinalIgnoreCase)) line = "Bản cloud: không có trên cloud.";
+                    else
+                    {
+                        long size; long.TryParse(Value(info, "Size"), out size);
+                        var modified = ParseUtc(Value(info, "LastModifiedUtc"));
+                        var local = LocalFile(id, path);
+                        var newer = modified.HasValue && local != null ? (modified.Value > local.LastWriteTimeUtc ? "  (cloud mới hơn)" : "  (máy mới hơn)") : "";
+                        var by = Value(info, "ModifiedBy");
+                        line = "Bản cloud: " + FormatSize(size) + (modified.HasValue ? " · sửa " + modified.Value.ToLocalTime().ToString("dd/MM/yyyy HH:mm") : "") +
+                            (string.IsNullOrEmpty(by) ? "" : " bởi " + by) + newer;
+                    }
+                }
+                cloudInfo[key] = line;
+                if (!IsDisposed) { cloudInfoButton.Enabled = true; ShowComparison(); }
+            }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
     private void VerifyWrite()
     {
         var id = SelectedId();
         if (id == null) { MessageBox.Show("Chọn thư viện ở tab Tổng quan trước."); return; }
-        if (MessageBox.Show("Kiểm tra quyền ghi sẽ tạo một file thử riêng trên thư viện đã chọn. Tiếp tục?", "Xác minh quyền Graph", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        if (MessageBox.Show("Kiểm tra quyền ghi sẽ tạo một file thử riêng trên thư viện đã chọn rồi xóa nó. Tiếp tục?", "Kiểm tra quyền ghi", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         RunVisibleAction("VerifyWrite", id);
     }
 
@@ -229,10 +666,26 @@ internal sealed partial class DashboardForm
         if (!File.Exists(HelperPath)) throw new FileNotFoundException("Thiếu bộ điều khiển UI; hãy cài lại bản mới.", HelperPath);
         var ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
         return new ProcessStartInfo(ps, "-NoProfile -ExecutionPolicy Bypass -File " + Quote(HelperPath) + " -Action " + action + extra)
-            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+              StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
     }
 
-    private void RunAction(string action, string extra = "", string secret = null)
+    // Runs a helper action off the UI thread's message pump concerns: output is read before
+    // waiting so a chatty child cannot fill its pipe and deadlock.
+    private string RunCapture(string action, string extra)
+    {
+        var start = ActionProcess(action, extra);
+        using (var process = Process.Start(start))
+        {
+            var errorTask = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            if (!process.WaitForExit(60000)) { try { process.Kill(); } catch { } throw new TimeoutException("Quá 60 giây."); }
+            if (process.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(errorTask.Result) ? output : errorTask.Result);
+            return output;
+        }
+    }
+
+    private bool RunAction(string action, string extra = "", string secret = null, bool showResult = true)
     {
         try
         {
@@ -241,29 +694,33 @@ internal sealed partial class DashboardForm
             using (var process = Process.Start(start))
             {
                 if (secret != null) { process.StandardInput.WriteLine(secret); process.StandardInput.Close(); }
-                if (!process.WaitForExit(30000)) throw new TimeoutException("Thao tác chưa kết thúc sau 30 giây. Kiểm tra log trước khi thử lại.");
-                var output = process.StandardOutput.ReadToEnd();
-                var error = process.StandardError.ReadToEnd();
+                var errorTask = process.StandardError.ReadToEndAsync();
+                var outputTask = process.StandardOutput.ReadToEndAsync();
+                if (!process.WaitForExit(30000)) { try { process.Kill(); } catch { } throw new TimeoutException("Thao tác chưa kết thúc sau 30 giây. Kiểm tra log trước khi thử lại."); }
+                var output = outputTask.Result; var error = errorTask.Result;
                 if (process.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(error) ? output : error);
-                MessageBox.Show(string.IsNullOrWhiteSpace(output) ? "Đã hoàn tất." : output.Trim(), "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (showResult) MessageBox.Show(string.IsNullOrWhiteSpace(output) ? "Đã hoàn tất." : output.Trim(), "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             RefreshData();
+            return true;
         }
-        catch (Exception ex) { MessageBox.Show(ex.Message, "Thao tác không thành công", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { MessageBox.Show(ex.Message, "Thao tác không thành công", MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
     }
 
     private void RunVisibleAction(string action, string id = null, string path = null)
     {
         try
         {
+            string confirm = action == "ResolveLocal" ? "LocalToCloud" : action == "ResolveCloud" ? "CloudToLocal" : "KeepBoth";
             var start = ActionProcess(action,
                 (id == null ? "" : " -LibraryId " + Quote(id)) +
-                (path == null ? "" : " -RelativePath " + Quote(path) + " -ConfirmDirection " + (action == "ResolveLocal" ? "LocalToCloud" : "CloudToLocal")));
+                (path == null ? "" : " -RelativePath " + Quote(path) + " -ConfirmDirection " + confirm));
             start.Arguments = "-NoExit " + start.Arguments;
             start.CreateNoWindow = false;
             start.RedirectStandardOutput = false; start.RedirectStandardError = false;
-            Process.Start(start);
-            MessageBox.Show("Đã mở cửa sổ PowerShell để thực hiện. Xem kết quả trong cửa sổ đó rồi quay lại Làm mới.", "OneDrive Sync Monitor");
+            start.StandardOutputEncoding = null; start.StandardErrorEncoding = null;
+            using (Process.Start(start)) { }
+            MessageBox.Show("Đã mở cửa sổ PowerShell để thực hiện. Xem kết quả trong cửa sổ đó, rồi bấm Làm mới.", "OneDrive Sync Monitor");
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "Không mở được thao tác", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
@@ -271,17 +728,17 @@ internal sealed partial class DashboardForm
     private void ToggleSync()
     {
         bool running = supervisorRunning();
-        if (MessageBox.Show(running ? "Tạm dừng tự sync cho tài khoản Windows này?" : "Bật lại tự sync cho tài khoản Windows này?",
-            "Điều khiển tự sync", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-        RunAction(running ? "StopSync" : "StartSync");
+        if (MessageBox.Show(running ? "Tạm dừng đồng bộ cho tài khoản Windows này?" : "Tiếp tục đồng bộ cho tài khoản Windows này?",
+            "Đồng bộ", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        RunAction(running ? "StopSync" : "StartSync", "", null, false);
     }
 
     private void TogglePreference(string name, string title)
     {
-        string property = name == "Email" ? "NotifyItEmailEnabled" : name == "AutoUpdate" ? "AutoUpdateEnabled" : "SafeRecoveryEnabled";
+        string property = name == "Email" ? "NotifyItEmailEnabled" : name == "AutoUpdate" ? "AutoUpdateEnabled" : name == "StallRestart" ? "StallRestartEnabled" : "SafeRecoveryEnabled";
         bool next = !ConfigFlag(property);
         if (MessageBox.Show((next ? "Bật " : "Tắt ") + title + "?", "Xác nhận thiết lập", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-        RunAction("SetPreference", " -Name " + name + " -Value " + (next ? "true" : "false"));
+        if (RunAction("SetPreference", " -Name " + name + " -Value " + (next ? "true" : "false"), null, false)) RefreshSettings();
     }
 
     private void SendTestAlert()
@@ -291,10 +748,43 @@ internal sealed partial class DashboardForm
         RunAction("TestAlert");
     }
 
+    private TextBox PatternRow(FlowLayoutPanel stack, string title)
+    {
+        var row = ActionRow(); row.Width = 900;
+        row.Controls.Add(new Label { Text = title, Width = 215, Margin = new Padding(4, 12, 4, 0) });
+        var box = new TextBox { Width = 620, Margin = new Padding(4, 8, 4, 4) };
+        row.Controls.Add(box);
+        stack.Controls.Add(row);
+        return box;
+    }
+
+    private static int NumberSetting(IDictionary<string, object> config, string name, int min, int max, int fallback)
+    {
+        int value;
+        return int.TryParse(Value(config, name), out value) && value >= min && value <= max ? value : fallback;
+    }
+
+    private static string ListSetting(IDictionary<string, object> config, string name, string fallback)
+    {
+        object raw;
+        if (config == null || !config.TryGetValue(name, out raw) || raw == null) return fallback;
+        var list = raw as IEnumerable;
+        var text = raw is string || list == null ? Convert.ToString(raw) : string.Join(", ", list.Cast<object>().Select(x => Convert.ToString(x)));
+        return string.IsNullOrWhiteSpace(text) ? fallback : text;
+    }
+
+    private void SaveSyncOptions()
+    {
+        var options = new Dictionary<string, object> {
+            { "HandoffMinutes", (int)handoffMinutes.Value }, { "TransferThreads", (int)transferThreads.Value }, { "EndOfDayHour", (int)endOfDayHour.Value },
+            { "ExcludedPatterns", excludedPatterns.Text }, { "EndOfDayExtensions", endOfDayExtensions.Text }, { "PriorityExtensions", priorityExtensions.Text } };
+        if (RunAction("SetSyncOptions", "", new JavaScriptSerializer().Serialize(options), false)) RefreshSettings();
+    }
+
     private void SaveMachineName()
     {
         var value = machineLabel.Text.Trim();
-        if (!System.Text.RegularExpressions.Regex.IsMatch(value, @"^[\p{L}\p{N}_.-]{1,64}$")) { MessageBox.Show("Tên máy phải dài 1–64 ký tự: chữ, số, dấu chấm, gạch ngang hoặc gạch dưới."); return; }
+        if (!Regex.IsMatch(value, @"^[\p{L}\p{N}_.-]{1,64}$")) { MessageBox.Show("Tên máy phải dài 1–64 ký tự: chữ, số, dấu chấm, gạch ngang hoặc gạch dưới."); return; }
         RunAction("SetPreference", " -Name ComputerName -Value " + Quote(value));
     }
 
@@ -304,8 +794,7 @@ internal sealed partial class DashboardForm
         Uri parsed;
         if (!Uri.TryCreate(url, UriKind.Absolute, out parsed) || parsed.Scheme != "https" || !string.IsNullOrEmpty(parsed.UserInfo))
         { MessageBox.Show("Dán URL HTTPS đầy đủ từ Power Automate."); return; }
-        RunAction("SetWebhook", "", url);
-        webhookInput.Clear();
+        if (RunAction("SetWebhook", "", url)) webhookInput.Clear();
     }
 
     private void ClearWebhook()
@@ -313,19 +802,5 @@ internal sealed partial class DashboardForm
         if (MessageBox.Show("Xóa webhook đã lưu? App sẽ không gửi cảnh báo ra ngoài cho đến khi có URL mới.",
             "Xóa webhook", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         RunAction("ClearWebhook");
-    }
-
-    private void RefreshLog()
-    {
-        try
-        {
-            var path = Path.Combine(installPath, "monitor.log");
-            if (!File.Exists(path)) { logText.Text = "Chưa có monitor.log"; return; }
-            var lines = File.ReadAllLines(path);
-            logText.Lines = lines.Skip(Math.Max(0, lines.Length - 250)).ToArray();
-            logText.SelectionStart = logText.TextLength;
-            logText.ScrollToCaret();
-        }
-        catch (Exception ex) { logText.Text = "Không đọc được log: " + ex.Message; }
     }
 }

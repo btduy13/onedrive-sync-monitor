@@ -6,37 +6,12 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSha256,
     [Parameter(Mandatory = $true)][string]$InstallPath,
     [int]$MonitorPid = 0,
-    [string]$PowerShellPath = ''
+    [string]$PowerShellPath = '',
+    [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard',
+    [switch]$LoadFunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$updateFiles = @(
-    'OneDriveSyncMonitor.ps1',
-    'OneDriveCloudBackup.ps1',
-    'MultiLibrarySync.ps1',
-    'Manage-OneDriveSyncMonitorUi.ps1',
-    'Find-CompanyBackupSource.ps1',
-    'New-CloudBackupCertificate.ps1',
-    'OneDriveSyncMonitorTray.exe',
-    'Update-OneDriveSyncMonitor.ps1',
-    'Install-OneDriveSyncMonitor.ps1',
-    'Uninstall-OneDriveSyncMonitor.ps1',
-    'Manage-OneDriveSyncMonitorInstances.ps1',
-    'OneClick-Uninstall.cmd',
-    'Setup-OneDriveSyncMonitor.cmd',
-    'Test-OneDriveSyncMonitor.ps1',
-    'Test-OneDriveCloudBackup.ps1',
-    'Test-CloudBackupCertificate.ps1',
-    'Test-OneDriveInstallLifecycle.ps1',
-    'Test-OneDriveCloudBackup-Live.ps1',
-    'Test-OneDriveCloudWatcher-Live.ps1',
-    'README-OneDriveSyncMonitor-vi.md',
-    'OneClick-Setup.ps1',
-    'OneClick-Setup.cmd',
-    'Setup-MultiLibrarySync.cmd',
-    'Setup-MultiLibrarySync.ps1',
-    'version.json'
-)
 $logPath = Join-Path $InstallPath 'monitor.log'
 $stagePath = $null
 
@@ -52,15 +27,17 @@ function Test-SafeZipEntry {
     param([Parameter(Mandatory = $true)][string]$EntryName)
     $normalized = $EntryName.Replace('/', '\')
     if ([string]::IsNullOrWhiteSpace($normalized) -or [IO.Path]::IsPathRooted($normalized)) { return $false }
-    if ($normalized -match '(^|[\\])\.\.?($|[\\])') { return $false }
+    if ($normalized -match '(^|[\\])\.\.?($|[\\])' -or $normalized.Contains(':')) { return $false }
     return $true
 }
 
 function Get-ValidatedDownloadUri {
     param([Parameter(Mandatory = $true)][string]$Uri)
-    $parsed = [Uri]$Uri
-    if ($parsed.Scheme -ne 'https' -or $parsed.Host -notin @('github.com', 'objects.githubusercontent.com')) {
-        throw "Refusing release download from unexpected host: $($parsed.Host)"
+    $parsed = $null
+    if (-not [Uri]::TryCreate($Uri,[UriKind]::Absolute,[ref]$parsed) -or
+        $parsed.Scheme -ne 'https' -or $parsed.Host -notin @('github.com', 'objects.githubusercontent.com') -or
+        $parsed.UserInfo) {
+        throw 'Refusing release download from an unexpected URL.'
     }
     return $parsed
 }
@@ -84,6 +61,37 @@ function Remove-SafeStage {
     }
     Remove-Item -LiteralPath $resolvedStage -Recurse -Force
 }
+
+function Test-UpdatePayload {
+    param([string]$ExtractPath,[string]$Tag,[string]$Variant)
+    $versionMatch=[regex]::Match($Tag,'^v?(?<version>\d+\.\d+\.\d+)$')
+    if(-not $versionMatch.Success){throw 'Release tag is not an exact semantic version.'}
+    $required=@('version.json','Install-OneDriveSyncMonitor.ps1','Uninstall-OneDriveSyncMonitor.ps1',
+        'Manage-OneDriveSyncMonitorInstances.ps1','OneDriveSyncMonitor.ps1','OneDriveCloudBackup.ps1',
+        'MultiLibrarySync.ps1','Manage-OneDriveSyncMonitorUi.ps1','OneDriveSyncMonitorTray.exe',
+        'Update-OneDriveSyncMonitor.ps1','Find-CompanyBackupSource.ps1','New-CloudBackupCertificate.ps1',
+        'OneClick-Setup.ps1','OneClick-Setup.cmd','OneClick-Uninstall.cmd')
+    if($Variant -eq 'MultiLibrary'){
+        $required+=@('Setup-MultiLibrarySync.ps1','Setup-MultiLibrarySync.cmd',
+            'Setup-CompanyOneDrive.ps1','Graph.Authentication.zip','GraphDependency.json')
+    }
+    foreach($file in $required){
+        if(-not(Test-Path -LiteralPath (Join-Path $ExtractPath $file) -PathType Leaf)){throw "Release is missing required file: $file"}
+    }
+    $version=[string](Get-Content -LiteralPath (Join-Path $ExtractPath 'version.json') -Raw | ConvertFrom-Json).version
+    if($version -cne $versionMatch.Groups['version'].Value){throw 'Release tag and packaged version disagree.'}
+}
+
+function Start-InstalledMonitor {
+    $monitorPath=Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
+    $configPath=Join-Path $InstallPath 'config.json'
+    if(-not(Test-Path -LiteralPath $monitorPath -PathType Leaf) -or -not(Test-Path -LiteralPath $configPath -PathType Leaf)){return}
+    if([string]::IsNullOrWhiteSpace($PowerShellPath)){$PowerShellPath=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'}
+    $restartArguments='-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitorPath,$configPath
+    Start-Process -FilePath $PowerShellPath -ArgumentList $restartArguments -WorkingDirectory $InstallPath -WindowStyle Hidden | Out-Null
+}
+
+if($LoadFunctionsOnly){return}
 
 try {
     if (-not (Test-Path -LiteralPath $InstallPath)) { throw "Install folder does not exist: $InstallPath" }
@@ -115,47 +123,28 @@ try {
     }
     finally { $archive.Dispose() }
 
-    foreach ($file in $updateFiles) {
-        $source = Join-Path $extractPath $file
-        if (-not (Test-Path -LiteralPath $source)) { throw "Release is missing required file: $file" }
-    }
-
-    $trayPath = Join-Path $resolvedInstallPath 'OneDriveSyncMonitorTray.exe'
-    $trayWasRunning = $false
-    $trayProcesses = @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue | Where-Object {
-        try { $_.Path -ieq $trayPath } catch { $false }
-    })
-    if ($trayProcesses.Count -gt 0) {
-        $trayWasRunning = $true
-        $trayProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 300
-    }
+    Test-UpdatePayload -ExtractPath $extractPath -Tag $ReleaseTag -Variant $PackageVariant
 
     if ($MonitorPid -gt 0) {
         try { Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop } catch { Write-UpdaterLog "monitor process $MonitorPid did not exit before timeout; continuing" }
     }
 
-    foreach ($file in $updateFiles) {
-        Copy-Item -LiteralPath (Join-Path $extractPath $file) -Destination (Join-Path $resolvedInstallPath $file) -Force
+    if($PackageVariant -eq 'MultiLibrary'){
+        & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') -PreflightOnly | Out-Null
+        & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') | Out-Null
+    } else {
+        & (Join-Path $extractPath 'Install-OneDriveSyncMonitor.ps1') -InstallPath $resolvedInstallPath | Out-Null
     }
     Write-UpdaterLog "updated from $Repository release $ReleaseTag"
-
-    if ([string]::IsNullOrWhiteSpace($PowerShellPath)) {
-        $PowerShellPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    }
-    $monitorPath = Join-Path $resolvedInstallPath 'OneDriveSyncMonitor.ps1'
-    $configPath = Join-Path $resolvedInstallPath 'config.json'
-    $restartArguments = @(
-        '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
-        '-File', $monitorPath, '-ConfigPath', $configPath
-    )
-    Start-Process -FilePath $PowerShellPath -ArgumentList $restartArguments -WorkingDirectory $resolvedInstallPath -WindowStyle Hidden | Out-Null
-    if ($trayWasRunning -and (Test-Path -LiteralPath $trayPath)) {
-        Start-Process -FilePath $trayPath -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-    }
 }
 catch {
     Write-UpdaterLog "update failed: $($_.Exception.Message)"
+    if($MonitorPid -gt 0){try{Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop}catch{}}
+    if($MonitorPid -gt 0 -and (Get-Process -Id $MonitorPid -ErrorAction SilentlyContinue)){
+        Write-UpdaterLog 'previous monitor still runs; not starting a duplicate after update failure'
+        return
+    }
+    try{Start-InstalledMonitor}catch{Write-UpdaterLog "monitor restart after failed update also failed: $($_.Exception.Message)"}
 }
 finally {
     Remove-SafeStage

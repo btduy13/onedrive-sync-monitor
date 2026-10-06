@@ -323,7 +323,7 @@ function Register-CompanyBackupCredential {
             CredentialAdded = $credentialAdded; AppPermissionAdded = $appPermissionAdded; SitePermissionAdded = $sitePermissionAdded
         }
     }
-    finally { Disconnect-MgGraph -ErrorAction Stop | Out-Null }
+    finally { try { Disconnect-MgGraph -ErrorAction Stop | Out-Null } catch {} }
 }
 
 if (-not $LoadFunctionsOnly) {

@@ -23,8 +23,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Process monitorProcess;
     private DashboardForm dashboard;
     private bool exiting;
+    private readonly Control invoker;
+    private readonly System.Threading.EventWaitHandle showEvent;
+    internal const string ShowEventName = "OneDriveSyncMonitorTray-ShowDashboard-CurrentUser";
 
-    public TrayApplicationContext()
+    public TrayApplicationContext(bool showDashboard = false)
     {
         installPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OneDriveSyncMonitor");
         monitorScript = Path.Combine(installPath, "OneDriveSyncMonitor.ps1");
@@ -79,6 +82,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         timer.Start();
         StartMonitor();
         RefreshStatus(status);
+
+        // The desktop/Start menu shortcut launches a second copy with --dashboard; that copy
+        // signals this event and exits, and this instance opens the dashboard on its UI thread.
+        invoker = new Control();
+        invoker.CreateControl();
+        showEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ShowEventName);
+        var listener = new System.Threading.Thread(() =>
+        {
+            while (!exiting)
+            {
+                if (!showEvent.WaitOne(1000)) continue;
+                if (exiting) break;
+                try { invoker.BeginInvoke((Action)ShowDashboard); } catch (InvalidOperationException) { }
+            }
+        }) { IsBackground = true };
+        listener.Start();
+        if (showDashboard) ShowDashboard();
     }
 
     private void ShowDashboard()
@@ -213,10 +233,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         try {
             foreach (int id in OwnedMonitorIds()) {
-                using (var process = Process.GetProcessById(id)) {
-                    process.Kill();
-                    if (!process.WaitForExit(5000)) throw new TimeoutException("Monitor chưa dừng.");
-                }
+                try {
+                    using (var process = Process.GetProcessById(id)) {
+                        process.Kill();
+                        if (!process.WaitForExit(5000)) throw new TimeoutException("Monitor chưa dừng.");
+                    }
+                } catch (ArgumentException) { } catch (InvalidOperationException) { } // already exited
             }
         } catch (Exception ex) { MessageBox.Show(ex.Message, "Không thể dừng monitor"); }
     }
@@ -238,6 +260,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         timer.Stop();
         notifyIcon.Visible = false;
         notifyIcon.Dispose();
+        showEvent.Dispose();
+        invoker.Dispose();
         base.ExitThreadCore();
     }
 }
@@ -252,17 +276,24 @@ internal sealed partial class DashboardForm : Form
     private readonly Label headline;
     private readonly Label summary;
     private readonly Label activity;
-    private readonly Label email;
+    private readonly Button pauseButton;
     private readonly DataGridView libraries;
     private readonly TextBox details;
     private readonly Button openLocal;
     private readonly Font statusFont;
     private readonly Bitmap logoImage;
+    private readonly TabControl tabs;
+    private readonly TableLayoutPanel overviewLayout;
     private readonly Dictionary<string, string> roots = new Dictionary<string, string>();
     private readonly Dictionary<string, string> urls = new Dictionary<string, string>();
-    private readonly Dictionary<string, string> errors = new Dictionary<string, string>();
+    private readonly Dictionary<string, IDictionary<string, object>> rowData = new Dictionary<string, IDictionary<string, object>>();
     public bool DataLoadSucceeded { get; private set; }
     public int LibraryCount { get { return libraries.Rows.Count; } }
+
+    private static readonly Color Ok = Color.FromArgb(19, 116, 73);
+    private static readonly Color Warn = Color.FromArgb(161, 105, 14);
+    private static readonly Color Bad = Color.FromArgb(185, 45, 45);
+    private static readonly Color Muted = Color.FromArgb(75, 91, 109);
 
     public DashboardForm(string installPath, Func<bool> monitorRunning, Func<bool> supervisorRunning, Func<bool> emailEnabled, Action restartMonitor)
     {
@@ -276,40 +307,43 @@ internal sealed partial class DashboardForm : Form
         Font = new Font("Segoe UI", 9F);
         BackColor = Color.FromArgb(246, 248, 251);
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(800, 540);
-        Size = new Size(1040, 670);
+        MinimumSize = new Size(900, 600);
+        Size = new Size(1180, 760);
         statusFont = new Font(Font, FontStyle.Bold);
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(18) };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 80));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(14) };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(layout);
 
-        var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(21, 47, 78), Padding = new Padding(18, 10, 18, 8) };
-        logoImage = AppLogo.Render(52);
-        var logo = new PictureBox { Image = logoImage, Location = new Point(15, 12), Size = new Size(52, 52), SizeMode = PictureBoxSizeMode.StretchImage };
-        var title = new Label { Text = "OneDrive Sync Monitor", ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 16F), Location = new Point(77, 8), AutoSize = true };
-        headline = new Label { Text = "Đang đọc trạng thái…", ForeColor = Color.FromArgb(192, 215, 240), Font = new Font("Segoe UI", 10F), Location = new Point(79, 43), AutoSize = true };
-        header.Controls.Add(logo);
-        header.Controls.Add(title);
+        // Header: app identity, one-line health verdict, and the most used control.
+        var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(21, 47, 78) };
+        logoImage = AppLogo.Render(48);
+        header.Controls.Add(new PictureBox { Image = logoImage, Location = new Point(14, 12), Size = new Size(48, 48), SizeMode = PictureBoxSizeMode.StretchImage });
+        header.Controls.Add(new Label { Text = "OneDrive Sync Monitor", ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 15F), Location = new Point(72, 8), AutoSize = true });
+        headline = new Label { Text = "Đang đọc trạng thái…", ForeColor = Color.FromArgb(192, 215, 240), Font = new Font("Segoe UI Semibold", 10.5F), Location = new Point(74, 42), AutoSize = true };
         header.Controls.Add(headline);
+        pauseButton = new Button { Text = "Tạm dừng đồng bộ", Width = 170, Height = 34, FlatStyle = FlatStyle.Flat, ForeColor = Color.White,
+            BackColor = Color.FromArgb(44, 78, 117), Anchor = AnchorStyles.Top | AnchorStyles.Right };
+        pauseButton.FlatAppearance.BorderColor = Color.FromArgb(120, 150, 185);
+        pauseButton.Click += (s, e) => ToggleSync();
+        header.Controls.Add(pauseButton);
+        header.Resize += (s, e) => pauseButton.Location = new Point(header.ClientSize.Width - pauseButton.Width - 16, 20);
         layout.Controls.Add(header, 0, 0);
 
-        var overview = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(16) };
-        summary = new Label { Location = new Point(16, 9), AutoSize = true, Font = new Font("Segoe UI Semibold", 11F), ForeColor = Color.FromArgb(29, 55, 84) };
-        activity = new Label { Location = new Point(16, 37), AutoSize = true, ForeColor = Color.FromArgb(75, 91, 109) };
-        email = new Label { Location = new Point(16, 58), AutoSize = true, ForeColor = Color.FromArgb(75, 91, 109) };
+        var overview = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
+        summary = new Label { Location = new Point(14, 7), AutoSize = true, Font = new Font("Segoe UI Semibold", 11.5F), ForeColor = Color.FromArgb(29, 55, 84) };
+        activity = new Label { Location = new Point(15, 34), AutoSize = true, ForeColor = Muted };
         overview.Controls.Add(summary);
         overview.Controls.Add(activity);
-        overview.Controls.Add(email);
         layout.Controls.Add(overview, 0, 1);
 
-        var tabs = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 10F) };
+        tabs = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 10F) };
         var overviewTab = new TabPage("Tổng quan") { BackColor = Color.White };
-        var overviewLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(5) };
+        overviewLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(5) };
+        overviewLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 140));
         overviewLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        overviewLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 165));
         overviewTab.Controls.Add(overviewLayout);
         tabs.TabPages.Add(overviewTab);
         layout.Controls.Add(tabs, 0, 2);
@@ -319,8 +353,7 @@ internal sealed partial class DashboardForm : Form
             ReadOnly = true, MultiSelect = false, SelectionMode = DataGridViewSelectionMode.FullRowSelect,
             AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false,
             RowHeadersVisible = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-            ColumnHeadersHeight = 34, RowTemplate = { Height = 34 },
-            EnableHeadersVisualStyles = false
+            ColumnHeadersHeight = 32, RowTemplate = { Height = 32 }, EnableHeadersVisualStyles = false
         };
         libraries.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(230, 237, 245);
         libraries.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(32, 55, 79);
@@ -328,34 +361,39 @@ internal sealed partial class DashboardForm : Form
         libraries.DefaultCellStyle.SelectionForeColor = Color.FromArgb(20, 40, 62);
         libraries.Columns.Add("Name", "Thư viện");
         libraries.Columns.Add("Status", "Trạng thái");
-        libraries.Columns.Add("Tracked", "Đã theo dõi");
+        libraries.Columns.Add("Review", "Cần xử lý");
         libraries.Columns.Add("Pending", "Đang chờ");
-        libraries.Columns.Add("Pushed", "Đẩy lên*");
-        libraries.Columns.Add("Pulled", "Kéo về*");
+        libraries.Columns.Add("Tracked", "Đã theo dõi");
+        libraries.Columns.Add("Transfer", "Lần chuyển gần nhất");
         libraries.Columns.Add("Checked", "Kiểm tra lúc");
-        libraries.Columns[0].FillWeight = 200;
-        libraries.Columns[1].FillWeight = 145;
-        libraries.Columns[6].FillWeight = 130;
+        float[] weights = { 190, 170, 75, 75, 85, 250, 85 };
+        for (int i = 0; i < weights.Length; i++) libraries.Columns[i].FillWeight = weights[i];
+        foreach (int i in new[] { 2, 3, 4 }) libraries.Columns[i].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
         libraries.SelectionChanged += (s, e) => ShowSelection();
+        libraries.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0 && e.ColumnIndex == 3) tabs.SelectedIndex = 1; };
         overviewLayout.Controls.Add(libraries, 0, 0);
 
-        var bottom = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(10) };
-        details = new TextBox { Location = new Point(12, 9), Size = new Size(700, 95), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-            Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.White, ScrollBars = ScrollBars.Vertical,
-            Text = "Chọn một thư viện để xem đường dẫn và lỗi." };
-        bottom.Controls.Add(details);
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
-        openLocal = new Button { Text = "Mở thư mục", Width = 120, Enabled = false };
+        // Below the table: library details on the left, its files awaiting a decision on the right.
+        var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+        var left = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6) };
+        details = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.White,
+            ScrollBars = ScrollBars.Vertical, Text = "Chọn một thư viện để xem chi tiết." };
+        var leftButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
+        openLocal = new Button { Text = "Mở thư mục", Width = 105, Height = 30, Enabled = false };
         openLocal.Click += (s, e) => { var id = SelectedId(); if (id != null && roots.ContainsKey(id)) OpenPath(roots[id]); };
-        var refresh = new Button { Text = "Làm mới", Width = 95 };
+        var refresh = new Button { Text = "Làm mới", Width = 85, Height = 30 };
         refresh.Click += (s, e) => RefreshData();
-        var log = new Button { Text = "Mở log", Width = 95 };
-        log.Click += (s, e) => OpenPath(Path.Combine(installPath, "monitor.log"));
-        buttons.Controls.Add(openLocal);
-        buttons.Controls.Add(refresh);
-        buttons.Controls.Add(log);
-        bottom.Controls.Add(buttons);
+        var syncLog = new Button { Text = "Mở log sync", Width = 105, Height = 30 };
+        syncLog.Click += (s, e) => OpenPath(Path.Combine(installPath, "cloud-backup.log"));
+        leftButtons.Controls.Add(openLocal); leftButtons.Controls.Add(refresh); leftButtons.Controls.Add(syncLog);
+        left.Controls.Add(details);
+        left.Controls.Add(leftButtons);
+        bottom.Controls.Add(left, 0, 0);
+        bottom.Controls.Add(BuildReviewPanel(), 1, 0);
         overviewLayout.Controls.Add(bottom, 0, 1);
+
         InitializeOperationsTabs(tabs);
         RefreshData();
     }
@@ -377,23 +415,59 @@ internal sealed partial class DashboardForm : Form
         switch (status)
         {
             case "Monitoring": return "Đang theo dõi";
-            case "Pending": return "Đang chờ";
+            case "Pending": return "Đang xử lý";
+            case "Retrying": return "Đang thử lại";
             case "Scanning": return "Đang quét ban đầu";
             case "BaselineRequired": return "Cần mốc đồng bộ";
             case "NeedsReview": return "Cần xử lý";
             case "Blocked": return "Bị chặn";
-            case "ReadVerified_WriteNotVerified": return "Chưa xác minh ghi";
+            case "ReadVerified_WriteNotVerified": return "Chưa xác minh quyền ghi";
             case "WriteVerified": return "Đã xác minh ghi";
             case "MappingMissing": return "Mất ánh xạ";
+            case "Discovered": return "Đã phát hiện";
             default: return string.IsNullOrEmpty(status) ? "Chưa rõ" : status;
         }
     }
 
     private static Color StatusColor(string status)
     {
-        if (status == "Monitoring") return Color.FromArgb(19, 116, 73);
-        if (status == "NeedsReview" || status == "Blocked" || status == "MappingMissing") return Color.FromArgb(185, 45, 45);
-        return Color.FromArgb(161, 105, 14);
+        if (status == "Monitoring") return Ok;
+        if (status == "NeedsReview" || status == "Blocked" || status == "MappingMissing") return Bad;
+        return Warn;
+    }
+
+    private static string StatusText(IDictionary<string, object> row)
+    {
+        var status = Value(row, "Status");
+        bool scanComplete = string.Equals(Value(row, "InitialScanComplete"), "True", StringComparison.OrdinalIgnoreCase);
+        // A problem state always wins; scan progress is shown only for healthy, still-scanning libraries.
+        if (status == "Scanning" || (!scanComplete && Count(row, "ScanRemainingFolders") > 0 && (status == "Monitoring" || status == "Pending")))
+            return "Đang quét · " + Count(row, "ScanFoldersVisited").ToString("N0") + " thư mục";
+        return LabelFor(status);
+    }
+
+    private static DateTime? ParseUtc(string text)
+    {
+        DateTime parsed;
+        if (DateTime.TryParse(text, null, System.Globalization.DateTimeStyles.RoundtripKind, out parsed)) return parsed.ToUniversalTime();
+        return null;
+    }
+
+    private static string TransferText(IDictionary<string, object> row)
+    {
+        int pushed = Count(row, "PushedToday"), pulled = Count(row, "PulledToday");
+        var last = ParseUtc(Value(row, "LastTransferUtc"));
+        var path = Value(row, "LastTransferPath");
+        var leaf = string.IsNullOrEmpty(path) ? "" : path.Substring(path.LastIndexOf('\\') + 1);
+        var parts = new List<string>();
+        if (pushed > 0 || pulled > 0) parts.Add("↑" + pushed + " ↓" + pulled + " hôm nay");
+        if (last.HasValue)
+        {
+            var local = last.Value.ToLocalTime();
+            var arrow = Value(row, "LastTransferAction") == "Pulled" ? "↓ " : "↑ ";
+            parts.Add((local.Date == DateTime.Today ? local.ToString("HH:mm") : local.ToString("dd/MM HH:mm")) + " " + arrow + leaf);
+        }
+        return parts.Count == 0 ? "Chưa có" : string.Join(" · ", parts);
     }
 
     private string SelectedId()
@@ -403,17 +477,50 @@ internal sealed partial class DashboardForm : Form
 
     private void ShowSelection()
     {
-        var id = SelectedId();
-        openLocal.Enabled = id != null && roots.ContainsKey(id) && Directory.Exists(roots[id]);
-        if (id == null) { details.Text = "Chọn một thư viện để xem đường dẫn và lỗi."; return; }
-        var path = roots.ContainsKey(id) ? roots[id] : "";
-        var url = urls.ContainsKey(id) ? urls[id] : "";
-        var error = errors.ContainsKey(id) ? errors[id] : "";
-        var libraryStatus = ReadJson(Path.Combine(installPath, "libraries", id, "status.json"));
-        int remaining = Count(libraryStatus, "ScanRemainingFolders");
-        details.Text = "Máy: " + path + Environment.NewLine + "Cloud: " + url + Environment.NewLine +
-            (remaining > 0 ? "Quét ban đầu: còn " + remaining + " thư mục trong hàng quét." + Environment.NewLine : "") +
-            (string.IsNullOrEmpty(error) ? "Lỗi: không có trong lần kiểm tra gần nhất." : "Lỗi: " + error);
+        try
+        {
+            var id = SelectedId();
+            openLocal.Enabled = id != null && roots.ContainsKey(id) && Directory.Exists(roots[id]);
+            if (id == null || !rowData.ContainsKey(id)) { details.Text = "Chọn một thư viện để xem chi tiết."; RefreshReview(); return; }
+            var row = rowData[id];
+            var lines = new List<string>();
+            lines.Add(Value(row, "Name"));
+            lines.Add("Máy: " + Value(row, "SourceRoot"));
+            lines.Add("Cloud: " + Value(row, "LibraryWebUrl"));
+            bool scanComplete = string.Equals(Value(row, "InitialScanComplete"), "True", StringComparison.OrdinalIgnoreCase);
+            int remaining = Count(row, "ScanRemainingFolders");
+            if (scanComplete) lines.Add("Quét ban đầu: hoàn tất.");
+            else if (remaining > 0) lines.Add("Quét ban đầu: đã duyệt " + Count(row, "ScanFoldersVisited").ToString("N0") + " thư mục, " +
+                Count(row, "ScanEntriesVisited").ToString("N0") + " mục; còn " + remaining.ToString("N0") + " thư mục chờ quét.");
+            lines.Add("Đã theo dõi " + Count(row, "FilesTracked").ToString("N0") + " · Đang chờ " + Count(row, "Pending").ToString("N0") +
+                " · Cần xử lý " + Count(row, "ReviewRequired").ToString("N0"));
+            lines.Add("Lần chuyển gần nhất: " + TransferText(row));
+            int waitingForOneDrive = Count(row, "WaitingForOneDrive");
+            if (waitingForOneDrive > 0) lines.Add("Đang chờ OneDrive tự đồng bộ: " + waitingForOneDrive.ToString("N0") + " file (tool chỉ ra tay nếu OneDrive bỏ sót).");
+            object stuckRaw;
+            var stuckList = row.TryGetValue("StuckFiles", out stuckRaw) ? stuckRaw as IEnumerable : null;
+            if (stuckList != null && !(stuckRaw is string))
+            {
+                var stuckLines = new List<string>();
+                foreach (object entry in stuckList)
+                {
+                    var stuck = entry as IDictionary<string, object>;
+                    if (stuck == null) continue;
+                    stuckLines.Add("  • " + Value(stuck, "Path") + " — " + Value(stuck, "Reason") + " (" + Value(stuck, "MinutesUnsynced") + " phút)");
+                }
+                if (stuckLines.Count > 0) { lines.Add(""); lines.Add("OneDrive chưa đồng bộ được lâu nhất:"); lines.AddRange(stuckLines); }
+            }
+            var error = Value(row, "Error");
+            if (!string.IsNullOrEmpty(error))
+            {
+                var shown = error.Length > 300 ? error.Substring(0, 300).TrimEnd() + "… (xem Mở log sync)" : error;
+                lines.Add("");
+                lines.Add("Lỗi chu kỳ gần nhất: " + shown);
+            }
+            details.Text = string.Join(Environment.NewLine, lines);
+            RefreshReview();
+        }
+        catch (Exception ex) { details.Text = "Không đọc được chi tiết: " + ex.Message; }
     }
 
     public void RefreshData()
@@ -424,57 +531,72 @@ internal sealed partial class DashboardForm : Form
             DataLoadSucceeded = false;
             bool running = monitorRunning();
             bool syncing = supervisorRunning();
-            email.Text = "Email IT: " + (emailEnabled() ? "bật" : "tắt") + "  •  *Đẩy lên/kéo về là số file trong chu kỳ vừa qua, không phải tổng cộng.";
-            if (!File.Exists(statusPath))
+            bool paused = File.Exists(Path.Combine(installPath, "libraries", "supervisor.stop"));
+            pauseButton.Text = syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
+            var document = ReadJson(statusPath);
+            object rawLibraries;
+            var items = document != null && document.TryGetValue("Libraries", out rawLibraries) ? rawLibraries as IEnumerable : null;
+            if (items == null)
             {
-                headline.Text = running && syncing ? "App đang chạy · Chưa có dữ liệu từng thư viện" : "Monitor hoặc bộ tự sync chưa chạy";
-                headline.ForeColor = Color.FromArgb(255, 208, 140);
-                summary.Text = "Chưa có kết quả kiểm tra thư viện";
-                activity.Text = "Kiểm tra đăng nhập Graph và cấu hình thư viện.";
+                if (document == null && File.Exists(statusPath)) return; // torn read while the supervisor writes: keep the last rows
+                SetHeadline(!syncing ? "Đồng bộ chưa chạy" : "Đang chờ kết quả kiểm tra đầu tiên…", Color.FromArgb(255, 208, 140));
+                summary.Text = "Chưa có dữ liệu thư viện";
+                activity.Text = "Kiểm tra đăng nhập cloud trong tab Cài đặt.";
                 libraries.Rows.Clear();
                 return;
             }
-            var document = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }.DeserializeObject(File.ReadAllText(statusPath)) as IDictionary<string, object>;
-            object rawLibraries;
-            var items = document != null && document.TryGetValue("Libraries", out rawLibraries) ? rawLibraries as IEnumerable : null;
             var selected = SelectedId();
-            roots.Clear(); urls.Clear(); errors.Clear();
+            roots.Clear(); urls.Clear(); rowData.Clear();
             libraries.Rows.Clear();
-            int total = 0, attention = 0, pending = 0, tracked = 0;
-            if (items != null)
+            int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, blocked = 0, needsWriteCheck = 0;
             foreach (object item in items)
             {
                 var row = item as IDictionary<string, object>;
                 if (row == null) continue;
                 var id = Value(row, "Id");
                 var state = Value(row, "Status");
-                var checkedUtc = Value(row, "CheckedUtc");
-                DateTime checkedTime;
-                var when = DateTime.TryParse(checkedUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out checkedTime)
-                    ? checkedTime.ToLocalTime().ToString("dd/MM HH:mm:ss") : "—";
-                var index = libraries.Rows.Add(Value(row, "Name"), LabelFor(state), Count(row, "FilesTracked"),
-                    Count(row, "Pending"), Count(row, "Pushed"), Count(row, "Pulled"), when);
-                libraries.Rows[index].Tag = id;
-                libraries.Rows[index].Cells[1].Style.ForeColor = StatusColor(state);
-                libraries.Rows[index].Cells[1].Style.Font = statusFont;
+                var checkedUtc = ParseUtc(Value(row, "CheckedUtc"));
+                int reviewCount = EffectiveReviewCount(id, Count(row, "ReviewRequired"));
+                if (reviewCount == 0 && state == "NeedsReview") state = "Pending"; // resolved since the last cycle
+                row["ReviewRequired"] = reviewCount;
+                row["Status"] = state;
+                var index = libraries.Rows.Add(Value(row, "Name"), StatusText(row), reviewCount.ToString("N0"),
+                    Count(row, "Pending").ToString("N0"), Count(row, "FilesTracked").ToString("N0"), TransferText(row),
+                    checkedUtc.HasValue ? checkedUtc.Value.ToLocalTime().ToString("HH:mm:ss") : "—");
+                var gridRow = libraries.Rows[index];
+                gridRow.Tag = id;
+                gridRow.Cells[1].Style.ForeColor = reviewCount > 0 && state == "Monitoring" ? Warn : StatusColor(state);
+                gridRow.Cells[1].Style.Font = statusFont;
+                if (reviewCount > 0) { gridRow.Cells[2].Style.ForeColor = Bad; gridRow.Cells[2].Style.Font = statusFont; }
+                if (checkedUtc.HasValue && DateTime.UtcNow - checkedUtc.Value > TimeSpan.FromMinutes(5)) gridRow.Cells[6].Style.ForeColor = Warn;
                 roots[id] = Value(row, "SourceRoot");
                 urls[id] = Value(row, "LibraryWebUrl");
-                errors[id] = Value(row, "Error");
+                rowData[id] = row;
                 total++;
-                tracked += Count(row, "FilesTracked");
                 pending += Count(row, "Pending");
-                if ((state != "Monitoring" && state != "Scanning") || !string.IsNullOrEmpty(Value(row, "Error"))) attention++;
+                review += reviewCount;
+                if (state == "Blocked" || state == "MappingMissing" || state == "BaselineRequired") blocked++;
+                if (state == "ReadVerified_WriteNotVerified") needsWriteCheck++;
+                pushedToday += Count(row, "PushedToday");
+                pulledToday += Count(row, "PulledToday");
             }
+            // Size the table to its rows so the details and review panel get the rest of the space.
+            overviewLayout.RowStyles[0].Height = Math.Min(libraries.ColumnHeadersHeight + Math.Max(1, total) * libraries.RowTemplate.Height + 6, 300);
             var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(statusPath);
-            bool stale = age > TimeSpan.FromMinutes(5);
-            bool healthy = running && syncing && !stale && attention == 0 && total > 0;
-            headline.Text = !running ? "Monitor chưa chạy" : !syncing ? "Bộ tự sync thư viện chưa chạy" : stale ? "Dữ liệu đã cũ — kiểm tra tiến trình" :
-                healthy ? "Các thư viện đang được theo dõi" : "Có thư viện cần chú ý";
-            headline.ForeColor = healthy ? Color.FromArgb(150, 236, 188) : Color.FromArgb(255, 208, 140);
-            summary.Text = total + " thư viện  ·  " + attention + " cần chú ý  ·  " + pending + " file đang chờ  ·  " + tracked + " file đã theo dõi";
-            activity.Text = "Monitor: " + (running ? "đang chạy" : "đã dừng") + "  ·  Tự sync: " + (syncing ? "đang chạy" : "đã dừng") +
-                "  ·  Cập nhật: " + File.GetLastWriteTime(statusPath).ToString("dd/MM/yyyy HH:mm:ss") +
-                (stale ? "  (quá 5 phút)" : "") + "  ·  Tự làm mới mỗi 10 giây";
+            // Only real problems raise the banner: a stopped or paused supervisor, or one that
+            // has not published anything for 15 minutes. A long cycle alone is not a fault.
+            if (!syncing && paused) SetHeadline("Đồng bộ đang tạm dừng", Color.FromArgb(255, 208, 140));
+            else if (!syncing) SetHeadline("Đồng bộ đã dừng — bấm Tiếp tục đồng bộ", Color.FromArgb(255, 150, 150));
+            else if (age > TimeSpan.FromMinutes(15)) SetHeadline("Đồng bộ chậm, chưa cập nhật " + (int)age.TotalMinutes + " phút", Color.FromArgb(255, 208, 140));
+            else if (blocked > 0) SetHeadline(blocked + " thư viện chưa đồng bộ được — xem lỗi bên dưới", Color.FromArgb(255, 150, 150));
+            else if (needsWriteCheck > 0) SetHeadline(needsWriteCheck + " thư viện cần kiểm tra quyền ghi — Cài đặt → Kiểm tra quyền ghi", Color.FromArgb(255, 208, 140));
+            else if (review > 0) SetHeadline(review + " file cần bạn quyết định", Color.FromArgb(255, 208, 140));
+            else if (pending > 0) SetHeadline("Đang xử lý " + pending.ToString("N0") + " file", Color.FromArgb(192, 215, 240));
+            else if (!running) SetHeadline("Đồng bộ ổn · Monitor cảnh báo chưa chạy", Color.FromArgb(255, 208, 140));
+            else SetHeadline("Mọi thứ đã đồng bộ", Color.FromArgb(150, 236, 188));
+            summary.Text = total + " thư viện  ·  " + review + " file cần xử lý  ·  " + pending.ToString("N0") + " đang chờ  ·  ↑" + pushedToday + " ↓" + pulledToday + " hôm nay";
+            activity.Text = "Monitor: " + (running ? "đang chạy" : "đã dừng") + "  ·  Đồng bộ: " + (syncing ? "đang chạy" : paused ? "tạm dừng" : "đã dừng") +
+                "  ·  Email IT: " + (emailEnabled() ? "bật" : "tắt") + "  ·  Cập nhật lúc " + File.GetLastWriteTime(statusPath).ToString("HH:mm:ss");
             libraries.ClearSelection();
             foreach (DataGridViewRow row in libraries.Rows)
                 if (string.Equals(row.Tag as string, selected, StringComparison.Ordinal)) { row.Selected = true; break; }
@@ -485,16 +607,24 @@ internal sealed partial class DashboardForm : Form
         }
         catch (Exception ex)
         {
-            headline.Text = "Không đọc được trạng thái thư viện";
-            headline.ForeColor = Color.FromArgb(255, 208, 140);
-            summary.Text = "Giữ nguyên dữ liệu hiển thị gần nhất";
+            SetHeadline("Không đọc được trạng thái thư viện", Color.FromArgb(255, 208, 140));
             activity.Text = ex.Message;
         }
     }
 
+    private void SetHeadline(string text, Color color)
+    {
+        headline.Text = text;
+        headline.ForeColor = color;
+    }
+
     private static void OpenPath(string path)
     {
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+        try {
+            // Never shell-execute a synced file: reveal it in Explorer instead of running it.
+            if (File.Exists(path)) Process.Start(new ProcessStartInfo("explorer.exe", "/select,"+(char)34+path+(char)34) { UseShellExecute = true });
+            else Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
         catch (Exception ex) { MessageBox.Show(ex.Message, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
@@ -519,13 +649,23 @@ internal static class Program
                 Environment.ExitCode = form.DataLoadSucceeded && form.LibraryCount > 0 ? 0 : 2;
             return;
         }
+        bool showDashboard = args.Any(a => string.Equals(a, "--dashboard", StringComparison.OrdinalIgnoreCase));
         bool created;
         using (var mutex = new System.Threading.Mutex(true, "OneDriveSyncMonitorTray-CurrentUser", out created))
         {
-            if (!created) return;
+            if (!created)
+            {
+                // Already running (e.g. started at logon): ask that instance to open its dashboard.
+                if (showDashboard)
+                {
+                    try { using (var show = System.Threading.EventWaitHandle.OpenExisting(TrayApplicationContext.ShowEventName)) show.Set(); }
+                    catch (System.Threading.WaitHandleCannotBeOpenedException) { }
+                }
+                return;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new TrayApplicationContext());
+            Application.Run(new TrayApplicationContext(showDashboard));
         }
     }
 }

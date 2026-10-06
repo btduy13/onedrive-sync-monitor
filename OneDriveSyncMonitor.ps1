@@ -89,6 +89,8 @@ function Get-MonitorConfig {
         AutoUpdateEnabled       = $true
         NotifyItEmailEnabled    = $true
         SafeRecoveryEnabled     = $true
+        StallRestartEnabled     = $false
+        StallRestartMinutes     = 30
         UpdateCheckHours        = 24
         Repository              = $script:DefaultRepository
     }
@@ -103,6 +105,8 @@ function Get-MonitorConfig {
             if ($null -ne $raw.AutoUpdateEnabled) { $config.AutoUpdateEnabled = [bool]$raw.AutoUpdateEnabled }
             if ($null -ne $raw.NotifyItEmailEnabled) { $config.NotifyItEmailEnabled = [bool]$raw.NotifyItEmailEnabled }
             if ($null -ne $raw.SafeRecoveryEnabled) { $config.SafeRecoveryEnabled = [bool]$raw.SafeRecoveryEnabled }
+            if ($null -ne $raw.StallRestartEnabled) { $config.StallRestartEnabled = [bool]$raw.StallRestartEnabled }
+            if ($null -ne $raw.StallRestartMinutes) { $config.StallRestartMinutes = [Math]::Min(240, [Math]::Max(15, [int]$raw.StallRestartMinutes)) }
             if ($null -ne $raw.UpdateCheckHours) { $config.UpdateCheckHours = [int]$raw.UpdateCheckHours }
             if ($null -ne $raw.Repository) { $config.Repository = [string]$raw.Repository }
             if (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrl)) {
@@ -113,8 +117,9 @@ function Get-MonitorConfig {
             }
         }
         catch {
-            Write-MonitorLog "WARN config could not be read: $($_.Exception.Message)"
-            throw
+            # A torn or hand-edited config must not halt monitoring, alerts and recovery:
+            # continue with defaults (and any values parsed before the fault).
+            Write-MonitorLog "WARN config could not be read; using defaults: $($_.Exception.Message)"
         }
     }
 
@@ -153,7 +158,7 @@ function ConvertTo-MonitorVersion {
 
 function Get-LatestReleaseInfo {
     param([Parameter(Mandatory = $true)][string]$Repository)
-    if ($Repository -notmatch '^[^/\s]+/[^/\s]+$') { throw "Invalid GitHub repository: $Repository" }
+    if ($Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Invalid GitHub repository: $Repository" }
     $uri = "https://api.github.com/repos/$Repository/releases/latest"
     $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = "$script:MonitorName/$script:MonitorVersion" }
     return Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 15
@@ -179,8 +184,11 @@ function Test-CertificateBackupConfigured {
 
 function Get-UpdateReleaseAssets {
     param([Parameter(Mandatory = $true)]$Release,
-        [Parameter(Mandatory = $true)][Version]$ReleaseVersion)
-    $zipName = "OneDriveSyncMonitor-Setup-v$ReleaseVersion.zip"
+        [Parameter(Mandatory = $true)][Version]$ReleaseVersion,
+        [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard')
+    $zipName = if ($PackageVariant -eq 'MultiLibrary') {
+        "OneDriveSyncMonitor-MultiLibrary-AllInOne-v$ReleaseVersion.zip"
+    } else { "OneDriveSyncMonitor-Setup-v$ReleaseVersion.zip" }
     $zip = @($Release.assets | Where-Object { $_.name -eq $zipName }) | Select-Object -First 1
     $checksum = @($Release.assets | Where-Object { $_.name -eq ($zipName + '.sha256') }) | Select-Object -First 1
     if ($null -eq $zip -or [string]::IsNullOrWhiteSpace([string]$zip.browser_download_url)) {
@@ -196,9 +204,10 @@ function Start-ReleaseUpdate {
     param(
         [Parameter(Mandatory = $true)]$Release,
         [Parameter(Mandatory = $true)][string]$Repository,
-        [Parameter(Mandatory = $true)][Version]$ReleaseVersion
+        [Parameter(Mandatory = $true)][Version]$ReleaseVersion,
+        [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard'
     )
-    $assets = Get-UpdateReleaseAssets -Release $Release -ReleaseVersion $ReleaseVersion
+    $assets = Get-UpdateReleaseAssets -Release $Release -ReleaseVersion $ReleaseVersion -PackageVariant $PackageVariant
     $asset = $assets.Zip
     $checksumAsset = $assets.Checksum
 
@@ -216,16 +225,17 @@ function Start-ReleaseUpdate {
     if (-not (Test-Path -LiteralPath $updater)) { throw "Updater is missing: $updater" }
     $installPath = Split-Path -Parent $updater
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $updater,
-        '-Repository', $Repository,
-        '-ReleaseTag', [string]$Release.tag_name,
-        '-DownloadUrl', [string]$asset.browser_download_url,
-        '-ExpectedSha256', $expectedHashMatch.Value,
-        '-InstallPath', $installPath,
-        '-MonitorPid', [string]$PID,
-        '-PowerShellPath', $powershell
-    )
+    $tag=[string]$Release.tag_name
+    $url=[string]$asset.browser_download_url
+    $uri=$null
+    if($tag -cnotmatch '^v?\d+\.\d+\.\d+$' -or $Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+       $url -match '[\s"]' -or -not [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -or
+       $uri.Scheme -ne 'https' -or $uri.Host -notin @('github.com','objects.githubusercontent.com') -or $uri.UserInfo -or
+       $updater -match '[\r\n"]' -or $installPath -match '[\r\n"]' -or $powershell -match '[\r\n"]'){
+        throw 'Release update arguments are unsafe.'
+    }
+    $arguments='-NoProfile -ExecutionPolicy Bypass -File "{0}" -Repository "{1}" -ReleaseTag "{2}" -DownloadUrl "{3}" -ExpectedSha256 {4} -InstallPath "{5}" -MonitorPid {6} -PowerShellPath "{7}" -PackageVariant {8}' -f `
+        $updater,$Repository,$tag,$url,$expectedHashMatch.Value,$installPath,$PID,$powershell,$PackageVariant
     Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
     Write-MonitorLog "INFO update started: current=$script:MonitorVersion target=$ReleaseVersion tag=$($Release.tag_name)"
     return $true
@@ -253,7 +263,8 @@ function Invoke-SelfUpdateCheck {
             Write-MonitorLog "INFO update check: current=$script:MonitorVersion, latest=$($release.tag_name), no update"
             return $false
         }
-        return Start-ReleaseUpdate -Release $release -Repository ([string]$Config.Repository) -ReleaseVersion $releaseVersion
+        $variant = if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'libraries\status.json') -PathType Leaf) { 'MultiLibrary' } else { 'Standard' }
+        return Start-ReleaseUpdate -Release $release -Repository ([string]$Config.Repository) -ReleaseVersion $releaseVersion -PackageVariant $variant
     }
     catch {
         Write-MonitorLog "WARN update check failed: $($_.Exception.Message)"
@@ -391,6 +402,20 @@ function Get-DiagnosticsTimestampUtc {
     return $FallbackUtc
 }
 
+function ConvertTo-MonitorUtcDateTime {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    if ([string]::IsNullOrWhiteSpace([string]$Value)) { return $null }
+    $parsed = [DateTime]::MinValue
+    if ([DateTime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        return $parsed.ToUniversalTime()
+    }
+    return $null
+}
+
 function Get-AccountSnapshot {
     param(
         [Parameter(Mandatory = $true)]$Account
@@ -492,11 +517,11 @@ function Add-AccountIssues {
             if ([long]$Snapshot.Progress.$fieldName -ne $previousValue) { $progressMoved = $true; break }
         }
         if (-not $progressMoved) {
-            $since = if ($PreviousSnapshot.NoProgressSinceUtc) { [string]$PreviousSnapshot.NoProgressSinceUtc } else { [DateTime]::UtcNow.ToString('o') }
-            $Snapshot.NoProgressSinceUtc = $since
-            $sinceTime = [DateTime]::MinValue
-            if ([DateTime]::TryParse($since, [ref]$sinceTime)) {
-                $minutes = ([DateTime]::UtcNow - $sinceTime.ToUniversalTime()).TotalMinutes
+            $sinceTime = ConvertTo-MonitorUtcDateTime $PreviousSnapshot.NoProgressSinceUtc
+            if ($null -eq $sinceTime) { $sinceTime = [DateTime]::UtcNow }
+            $Snapshot.NoProgressSinceUtc = $sinceTime.ToString('o')
+            if ($null -ne $sinceTime) {
+                $minutes = ([DateTime]::UtcNow - $sinceTime).TotalMinutes
                 if ($minutes -ge $StallMinutes) {
                     $Issues.Value += New-MonitorIssue -Code 'Sync.NoProgress' -Severity Critical -Account $Snapshot.Name -Message "$($Snapshot.Progress.PendingChanges) local change(s) pending with no upload/download progress for $([math]::Round($minutes, 1)) minutes."
                 }
@@ -573,6 +598,107 @@ function Write-MonitorState {
     }
 }
 
+function Get-AlertAccountLabel {
+    param($Issue)
+    $name = [string]$Issue.Account
+    if ([string]$Issue.Code -like 'Library.*') { return "Library: $name" }
+    if ([string]::IsNullOrWhiteSpace($name)) { return 'OneDrive app' }
+    # Registry names such as Business1 mean nothing to IT; show the signed-in email instead.
+    try {
+        $email = [string](Get-ItemProperty -LiteralPath ("HKCU:\Software\Microsoft\OneDrive\Accounts\" + $name) -Name UserEmail -ErrorAction Stop).UserEmail
+        if ($email) { return "OneDrive: $email" }
+    } catch { }
+    return "OneDrive: $name"
+}
+
+function Get-AlertIssueText {
+    param($Issue)
+    $message = ([string]$Issue.Message).Trim()
+    if ([string]$Issue.Code -like 'Library.*') {
+        switch -Wildcard ([string]$Issue.Code) {
+            'Library.NeedsReview' { return 'Files need a decision (keep local, keep cloud or keep both) in the dashboard.' }
+            'Library.Blocked' { return 'Sync is blocked; open the dashboard for the error.' }
+            'Library.ReadVerified_WriteNotVerified' { return 'Write access has not been verified yet.' }
+            'Library.MappingMissing' { return 'The local library mapping is no longer reported by OneDrive.' }
+            'Library.BaselineRequired' { return 'A verified sync baseline is required.' }
+            'Library.StuckFile' { return $message }
+        }
+    }
+    return $message
+}
+
+function New-AlertCard {
+    param([Parameter(Mandatory = $true)]$Result, [string]$Reason)
+    $emoji = @{ Critical = 0x1F534; Warning = 0x1F7E0; Healthy = 0x1F7E2; Test = 0x1F9EA }
+    $style = @{ Critical = 'attention'; Warning = 'warning'; Healthy = 'good'; Test = 'emphasis' }
+    $status = [string]$Result.Status
+    $icon = if ($emoji.ContainsKey($status)) { [char]::ConvertFromUtf32($emoji[$status]) + ' ' } else { '' }
+    $headline = switch ($status) {
+        'Critical' { 'OneDrive sync needs attention now' }
+        'Warning'  { 'OneDrive sync warning' }
+        'Healthy'  { 'OneDrive sync has recovered' }
+        'Test'     { 'Test alert - no action needed' }
+        default    { "OneDrive sync: $status" }
+    }
+    $reasonText = switch ($Reason) {
+        'initial'       { 'First check after start' }
+        'state-changed' { 'New or changed problem' }
+        'reminder'      { 'Reminder - still unresolved' }
+        'recovered'     { 'All problems cleared' }
+        'latest-state'  { 'Latest state (earlier alerts were queued)' }
+        'test'          { 'Manual test from the dashboard' }
+        default         { $Reason }
+    }
+    $issues = @($Result.Issues)
+    $critical = @($issues | Where-Object { $_.Severity -eq 'Critical' })
+    $warning = @($issues | Where-Object { $_.Severity -eq 'Warning' })
+
+    $body = New-Object System.Collections.ArrayList
+    [void]$body.Add([ordered]@{
+        type = 'Container'; style = $(if ($style.ContainsKey($status)) { $style[$status] } else { 'emphasis' }); bleed = $true
+        items = @(
+            [ordered]@{ type = 'TextBlock'; text = $icon + $headline; size = 'Large'; weight = 'Bolder'; wrap = $true },
+            [ordered]@{ type = 'TextBlock'; text = ([string]$Result.Computer + '  |  ' + [string]$Result.TimestampLocal); isSubtle = $true; spacing = 'None'; wrap = $true }
+        )
+    })
+    $facts = @(
+        [ordered]@{ title = 'Computer'; value = [string]$Result.Computer },
+        [ordered]@{ title = 'Windows user'; value = "$env:USERDOMAIN\$env:USERNAME" },
+        [ordered]@{ title = 'Why sent'; value = $reasonText }
+    )
+    if ($issues.Count) { $facts += [ordered]@{ title = 'Problems'; value = ('{0} critical, {1} warning(s)' -f $critical.Count, $warning.Count) } }
+    [void]$body.Add([ordered]@{ type = 'FactSet'; facts = $facts; spacing = 'Medium' })
+
+    $shown = 0; $limit = 12
+    foreach ($group in @(@{ Name = 'Critical'; Items = $critical; Color = 'Attention' }, @{ Name = 'Warning'; Items = $warning; Color = 'Warning' })) {
+        if (-not $group.Items.Count) { continue }
+        [void]$body.Add([ordered]@{ type = 'TextBlock'; text = ('{0} ({1})' -f $group.Name.ToUpperInvariant(), $group.Items.Count); weight = 'Bolder'; color = $group.Color; separator = $true; spacing = 'Medium' })
+        # Name each account or library once, then list its problems underneath. Plain text
+        # (no markdown) so the card reads the same in Teams, Outlook and email clients.
+        foreach ($accountGroup in @($group.Items | Group-Object { Get-AlertAccountLabel $_ })) {
+            if ($shown -ge $limit) { break }
+            [void]$body.Add([ordered]@{ type = 'TextBlock'; text = $accountGroup.Name; weight = 'Bolder'; size = 'Small'; spacing = 'Small'; wrap = $true })
+            foreach ($issue in $accountGroup.Group) {
+                if ($shown -ge $limit) { break }
+                [void]$body.Add([ordered]@{ type = 'TextBlock'; text = ([string][char]0x2022 + ' ' + (Get-AlertIssueText $issue)); wrap = $true; spacing = 'None' })
+                $shown++
+            }
+        }
+    }
+    if ($issues.Count -gt $shown) { [void]$body.Add([ordered]@{ type = 'TextBlock'; text = ('...and {0} more. See monitor.log on the computer.' -f ($issues.Count - $shown)); isSubtle = $true; wrap = $true }) }
+    if ($status -eq 'Healthy') { [void]$body.Add([ordered]@{ type = 'TextBlock'; text = 'All OneDrive problems reported earlier have cleared. No action needed.'; wrap = $true; spacing = 'Medium' }) }
+    $footer = if ($status -eq 'Test') { 'If you can read this, alert delivery works.' } else { 'Open OneDrive Sync Monitor on this computer (desktop shortcut) for details and actions.' }
+    [void]$body.Add([ordered]@{ type = 'TextBlock'; text = $footer + "  OneDrive Sync Monitor v$script:MonitorVersion"; isSubtle = $true; size = 'Small'; wrap = $true; separator = $true; spacing = 'Medium' })
+
+    return [ordered]@{
+        '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
+        type      = 'AdaptiveCard'
+        version   = '1.4'
+        msteams   = @{ width = 'Full' }
+        body      = @($body)
+    }
+}
+
 function Send-WebhookAlert {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Url,
@@ -588,15 +714,7 @@ function Send-WebhookAlert {
             [ordered]@{
                 contentType = 'application/vnd.microsoft.card.adaptive'
                 contentUrl  = $null
-                content     = [ordered]@{
-                    '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
-                    type      = 'AdaptiveCard'
-                    version   = '1.2'
-                    body      = @(
-                        [ordered]@{ type = 'TextBlock'; text = "OneDrive $($Result.Status) - $($Result.Computer)"; weight = 'Bolder'; size = 'Medium' },
-                        [ordered]@{ type = 'TextBlock'; text = $Result.Text; wrap = $true }
-                    )
-                }
+                content     = (New-AlertCard -Result $Result -Reason $Reason)
             }
         )
         monitor      = $script:MonitorName
@@ -668,14 +786,12 @@ function Invoke-OneDriveCheck {
             if (-not (Test-Path -LiteralPath $CloudStatePath)) { throw 'Cloud backup state is missing.' }
             $cloudState = Get-Content -LiteralPath $CloudStatePath -Raw | ConvertFrom-Json
             if ($cloudState.LastFailure) { throw ('Cloud backup failed: ' + [string]$cloudState.LastFailure) }
-            $lastSuccess = [DateTime]::MinValue
-            if (-not [DateTime]::TryParse([string]$cloudState.LastSuccessfulCycleUtc, [ref]$lastSuccess) -or
-                ([DateTime]::UtcNow - $lastSuccess.ToUniversalTime()).TotalMinutes -gt 15) {
+            $lastSuccess = ConvertTo-MonitorUtcDateTime $cloudState.LastSuccessfulCycleUtc
+            if ($null -eq $lastSuccess -or ([DateTime]::UtcNow - $lastSuccess).TotalMinutes -gt 15) {
                 throw 'Cloud backup has no recent successful cycle.'
             }
-            $lastCycle = [DateTime]::MinValue
-            if (-not [DateTime]::TryParse([string]$cloudState.LastCycleUtc, [ref]$lastCycle) -or
-                ([DateTime]::UtcNow - $lastCycle.ToUniversalTime()).TotalMinutes -gt 15) {
+            $lastCycle = ConvertTo-MonitorUtcDateTime $cloudState.LastCycleUtc
+            if ($null -eq $lastCycle -or ([DateTime]::UtcNow - $lastCycle).TotalMinutes -gt 15) {
                 throw 'Cloud backup has not completed a monitor cycle in 15 minutes.'
             }
         }
@@ -688,15 +804,31 @@ function Invoke-OneDriveCheck {
     if ($null -ne $multiRun -and $multiRun.OneDriveMultiLibrarySync) {
         try {
             $multiStatus = Get-Content -LiteralPath (Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\status.json') -Raw -ErrorAction Stop | ConvertFrom-Json
-            $lastMulti = [DateTime]::MinValue
-            if (-not [DateTime]::TryParse([string]$multiStatus.CheckedUtc,[ref]$lastMulti) -or ([DateTime]::UtcNow-$lastMulti.ToUniversalTime()).TotalMinutes -gt 15) { throw 'Multi-library supervisor has no recent completed cycle.' }
+            $lastMulti = ConvertTo-MonitorUtcDateTime $multiStatus.CheckedUtc
+            if ($null -eq $lastMulti -or ([DateTime]::UtcNow-$lastMulti).TotalMinutes -gt 15) { throw 'Multi-library supervisor has no recent completed cycle.' }
             foreach ($library in @($multiStatus.Libraries)) {
                 if ($library.Status -notin @('Monitoring','Scanning')) {
                     $issues += New-MonitorIssue -Code ('Library.'+[string]$library.Status) -Severity Warning -Account ([string]$library.Name) -Message ('Library needs attention: '+[string]$library.Status)
                 }
+                # Files the OneDrive app has left unsynced for a long time, with the likely cause.
+                # One issue per library keeps the alert fingerprint stable while the list changes.
+                $stuckFiles = @($library.StuckFiles | Where-Object { $_ -and [int]$_.MinutesUnsynced -ge 30 } | Select-Object -First 3)
+                if ($stuckFiles.Count) {
+                    $stuckText = @($stuckFiles | ForEach-Object { '{0} ({1}; not synced for {2} min)' -f $_.Path, $_.Reason, $_.MinutesUnsynced }) -join '; '
+                    $issues += New-MonitorIssue -Code 'Library.StuckFile' -Severity Warning -Account ([string]$library.Name) -Message ('OneDrive is not syncing: ' + $stuckText)
+                }
             }
         } catch { $issues += New-MonitorIssue -Code 'Library.SupervisorUnavailable' -Severity Warning -Message $_.Exception.Message }
     }
+    # Tell the sync supervisor to sweep faster while OneDrive is stalled, so the files
+    # OneDrive is not syncing are found and handed over (MultiLibrarySync reads this file).
+    try {
+        $stallSignal = Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\onedrive-stall.json'
+        if (@($issues | Where-Object { $_.Code -in @('Sync.Stall','Sync.NoProgress','Sync.ScanStall') }).Count) {
+            Ensure-ParentDirectory $stallSignal
+            @{ DetectedUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stallSignal -Encoding UTF8
+        } elseif (Test-Path -LiteralPath $stallSignal) { Remove-Item -LiteralPath $stallSignal -Force -ErrorAction SilentlyContinue }
+    } catch { Write-MonitorLog "WARN stall signal could not be written: $($_.Exception.Message)" }
     $status = Get-HealthStatus -Issues $issues
     $fingerprint = Get-IssueFingerprint -Issues $issues
     $timestampUtc = [DateTime]::UtcNow.ToString('o')
@@ -736,9 +868,9 @@ function Invoke-OneDriveCheck {
             $reason = if ($status -eq 'Healthy') { 'recovered' } else { 'state-changed' }
         }
         elseif ($status -ne 'Healthy' -and $config.ReminderMinutes -gt 0 -and $state.LastAlertUtc) {
-            $lastAlert = [DateTime]::MinValue
-            if ([DateTime]::TryParse([string]$state.LastAlertUtc, [ref]$lastAlert)) {
-                if (([DateTime]::UtcNow - $lastAlert.ToUniversalTime()).TotalMinutes -ge $config.ReminderMinutes) {
+            $lastAlert = ConvertTo-MonitorUtcDateTime $state.LastAlertUtc
+            if ($null -ne $lastAlert) {
+                if (([DateTime]::UtcNow - $lastAlert).TotalMinutes -ge $config.ReminderMinutes) {
                     $sendAlert = $true
                     $reason = 'reminder'
                 }
@@ -746,9 +878,9 @@ function Invoke-OneDriveCheck {
         }
     }
 
-    $lastAlertUtc = if ($null -ne $state) { [string]$state.LastAlertUtc } else { $null }
+    $lastAlertUtc = if ($null -ne $state) { $priorAlertTime=ConvertTo-MonitorUtcDateTime $state.LastAlertUtc; if($null -ne $priorAlertTime){$priorAlertTime.ToString('o')}else{$null} } else { $null }
     $lastDeliveredFingerprint = if ($null -ne $state) { [string]$state.LastDeliveredFingerprint } else { $null }
-    $lastAttemptUtc = if ($null -ne $state) { [string]$state.LastAttemptUtc } else { $null }
+    $lastAttemptUtc = if ($null -ne $state) { $priorAttemptTime=ConvertTo-MonitorUtcDateTime $state.LastAttemptUtc; if($null -ne $priorAttemptTime){$priorAttemptTime.ToString('o')}else{$null} } else { $null }
     $pendingAlerts = @()
     if ($null -ne $state -and $null -ne $state.PendingAlerts) { $pendingAlerts = @($state.PendingAlerts) }
     # Keep only the latest undelivered state; never replay a backlog of stale incidents.
@@ -764,10 +896,10 @@ function Invoke-OneDriveCheck {
 
     $retryDue = $sendAlert
     if (-not $retryDue -and $pendingAlerts.Count -gt 0) {
-        $lastAttempt = [DateTime]::MinValue
+        $lastAttempt = ConvertTo-MonitorUtcDateTime $lastAttemptUtc
         $retryDue = -not $lastAttemptUtc
-        if (-not $retryDue -and [DateTime]::TryParse($lastAttemptUtc, [ref]$lastAttempt)) {
-            $retryDue = ([DateTime]::UtcNow - $lastAttempt.ToUniversalTime()).TotalMinutes -ge 5
+        if (-not $retryDue -and $null -ne $lastAttempt) {
+            $retryDue = ([DateTime]::UtcNow - $lastAttempt).TotalMinutes -ge 5
         }
     }
     if ($retryDue -and $pendingAlerts.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$config.WebhookUrl)) {
@@ -817,8 +949,14 @@ function Invoke-SafeOneDriveRecovery {
     # Start only. Never reset, unlink, kill OneDrive or touch synchronized files.
     $recoveryPath = Join-Path (Split-Path -Parent $StatePath) 'recovery-state.json'
     if (Test-Path -LiteralPath $recoveryPath) {
-        $prior = Get-Content -LiteralPath $recoveryPath -Raw | ConvertFrom-Json
-        if (([DateTime]::UtcNow - ([DateTime]$prior.LastAttemptUtc).ToUniversalTime()).TotalMinutes -lt 30) { return }
+        $lastRecovery = $null
+        try {
+            $prior = Get-Content -LiteralPath $recoveryPath -Raw | ConvertFrom-Json
+            $lastRecovery = ConvertTo-MonitorUtcDateTime $prior.LastAttemptUtc
+        } catch { Write-MonitorLog "WARN recovery state unreadable: $($_.Exception.Message)" }
+        # An unreadable state is treated as no prior attempt; it is rewritten below,
+        # which re-establishes the 30 minute cooldown.
+        if ($null -ne $lastRecovery -and ([DateTime]::UtcNow - $lastRecovery).TotalMinutes -lt 30) { return }
     }
     $candidates = @((Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe'))
     foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
@@ -838,6 +976,60 @@ function Invoke-SafeOneDriveRecovery {
     Write-MonitorLog 'RECOVERY skipped: no trusted Microsoft-signed OneDrive executable found.'
 }
 
+function Get-TrustedOneDriveExecutable {
+    $candidates = @((Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe'))
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) { if ($base) { $candidates += Join-Path $base 'Microsoft OneDrive\OneDrive.exe' } }
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $signature = Get-AuthenticodeSignature -LiteralPath $candidate
+        if ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)') { return $candidate }
+    }
+    return $null
+}
+
+function Get-StallRestartDecision {
+    param([bool]$Enabled, [bool]$Stalled, $StallSinceUtc, $LastRestartUtc, [int]$Minutes, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    if (-not $Enabled) { return 'Disabled' }
+    if (-not $Stalled) { return 'NotStalled' }
+    if ($null -eq $StallSinceUtc -or ($NowUtc - $StallSinceUtc).TotalMinutes -lt $Minutes) { return 'Waiting' }
+    if ($null -ne $LastRestartUtc -and ($NowUtc - $LastRestartUtc).TotalMinutes -lt 120) { return 'Cooldown' }
+    return 'Restart'
+}
+
+function Invoke-OneDriveStallRecovery {
+    param($Result, $Config)
+    # Opt-in: restart the OneDrive app when it has reported a stall for StallRestartMinutes.
+    # This is what a user would do by hand. It never resets, unlinks or touches files; it can
+    # interrupt an upload, which OneDrive resumes after it starts again. At most once per 2 hours.
+    $path = Join-Path (Split-Path -Parent $StatePath) 'stall-recovery.json'
+    $stalled = @($Result.Issues | Where-Object { $_.Code -in @('Sync.Stall','Sync.NoProgress') }).Count -gt 0
+    $record = $null
+    if (Test-Path -LiteralPath $path) { try { $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { $record = $null } }
+    $since = if ($record) { ConvertTo-MonitorUtcDateTime $record.StallSinceUtc } else { $null }
+    $last = if ($record) { ConvertTo-MonitorUtcDateTime $record.LastRestartUtc } else { $null }
+    if ($stalled -and $null -eq $since) { $since = [DateTime]::UtcNow }
+    if (-not $stalled) { $since = $null }
+    $decision = Get-StallRestartDecision -Enabled ([bool]$Config.StallRestartEnabled) -Stalled $stalled -StallSinceUtc $since -LastRestartUtc $last -Minutes ([int]$Config.StallRestartMinutes)
+    if ($decision -eq 'Restart') {
+        $exe = Get-TrustedOneDriveExecutable
+        if (-not $exe) { Write-MonitorLog 'RECOVERY stall restart skipped: no trusted Microsoft-signed OneDrive executable found.'; $decision = 'NoExecutable' }
+        else {
+            Write-MonitorLog ("RECOVERY OneDrive stalled for {0} min; restarting OneDrive." -f [int]([DateTime]::UtcNow - $since).TotalMinutes)
+            Start-Process -FilePath $exe -ArgumentList '/shutdown' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while ([DateTime]::UtcNow -lt $deadline -and @(Get-Process -Name OneDrive -ErrorAction SilentlyContinue).Count) { Start-Sleep -Seconds 2 }
+            Start-Process -FilePath $exe -ArgumentList '/background' -WindowStyle Hidden -ErrorAction Stop | Out-Null
+            $last = [DateTime]::UtcNow; $since = $null
+        }
+    }
+    try {
+        Ensure-ParentDirectory $path
+        $sinceText = if ($since) { $since.ToString('o') } else { '' }
+        $lastText = if ($last) { $last.ToString('o') } else { '' }
+        @{ StallSinceUtc = $sinceText; LastRestartUtc = $lastText; LastDecision = $decision } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
+    } catch { Write-MonitorLog "WARN stall recovery state could not be saved: $($_.Exception.Message)" }
+}
+
 function Get-MultiLibraryRecoveryDecision {
     param(
         [bool]$SafeRecoveryEnabled,
@@ -854,9 +1046,9 @@ function Get-MultiLibraryRecoveryDecision {
     if ($StopRequested) { return 'Stopping' }
     if ($SupervisorRunning) { return 'Running' }
     if ($LastAttemptUtc) {
-        $last = [DateTime]::MinValue
-        if (-not [DateTime]::TryParse($LastAttemptUtc, [ref]$last)) { return 'InvalidRecoveryState' }
-        if (($NowUtc - $last.ToUniversalTime()).TotalMinutes -lt 5) { return 'Cooldown' }
+        $last = ConvertTo-MonitorUtcDateTime $LastAttemptUtc
+        # An unparseable timestamp is treated as no prior attempt; the next attempt rewrites it.
+        if ($null -ne $last -and ($NowUtc - $last).TotalMinutes -lt 5) { return 'Cooldown' }
     }
     return 'Restart'
 }
@@ -875,7 +1067,11 @@ function Invoke-SafeMultiLibraryRecovery {
     $recoveryPath = Join-Path $DataRoot 'supervisor-recovery.json'
     $lastAttempt = ''
     if (Test-Path -LiteralPath $recoveryPath -PathType Leaf) {
-        try { $lastAttempt = [string](Get-Content -LiteralPath $recoveryPath -Raw -ErrorAction Stop | ConvertFrom-Json).LastAttemptUtc }
+        try {
+            $storedAttempt = (Get-Content -LiteralPath $recoveryPath -Raw -ErrorAction Stop | ConvertFrom-Json).LastAttemptUtc
+            $parsedAttempt = ConvertTo-MonitorUtcDateTime $storedAttempt
+            $lastAttempt = if($null -eq $parsedAttempt){'invalid'}else{$parsedAttempt.ToString('o')}
+        }
         catch { Write-MonitorLog 'WARN multi-library recovery state is unreadable; automatic restart skipped.'; return }
     }
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
@@ -949,6 +1145,7 @@ while ($true) {
         $check = Invoke-OneDriveCheck
         $currentConfig = Get-MonitorConfig
         Invoke-SafeOneDriveRecovery -Result $check -Config $currentConfig
+        Invoke-OneDriveStallRecovery -Result $check -Config $currentConfig
         Invoke-SafeMultiLibraryRecovery -Config $currentConfig
         if (Invoke-SelfUpdateCheck -Config $currentConfig) { break }
     }

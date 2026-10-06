@@ -73,7 +73,11 @@ function ConvertTo-CompanyBackupPath {
             $segment -match '^(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)') { return $null }
     }
     if ($path.Length -le 2 -or $path.Substring(2).Contains('\\')) { return $null }
-    try { return [IO.Path]::GetFullPath($path).TrimEnd('\') } catch { return $null }
+    # Each segment above has already been validated and this is an absolute
+    # DOS path. Avoid GetFullPath here: Windows PowerShell 5.1 can reject a
+    # legitimate OneDrive mount past legacy MAX_PATH before the sync worker
+    # gets the opportunity to use its extended-path handling.
+    return $path
 }
 
 function Read-CompanyBackupRegistryKey {

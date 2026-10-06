@@ -21,7 +21,6 @@ $mappings | Select-Object Name,SourceRoot,LibraryWebUrl,Status | Format-Table -A
 if($PreflightOnly){return}
 $installed=Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor'
 $disableAutoUpdate=Get-MultiLibraryDisableAutoUpdate -InstallPath $installed
-& (Join-Path $PSScriptRoot 'Install-OneDriveSyncMonitor.ps1') -InstallPath $installed -SkipCloudRestart -DisableAutoUpdate:$disableAutoUpdate
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Graph.Authentication.zip') -PathType Leaf){
     if(-not(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Setup-CompanyOneDrive.ps1') -PathType Leaf)){throw 'Dependency initializer is missing.'}
     . (Join-Path $PSScriptRoot 'Setup-CompanyOneDrive.ps1') -LoadFunctionsOnly
@@ -29,5 +28,5 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Graph.Authentication.zip') -
 } else {
     Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 }
-& (Join-Path $installed 'MultiLibrarySync.ps1') -Enable
+& (Join-Path $PSScriptRoot 'Install-OneDriveSyncMonitor.ps1') -InstallPath $installed -EnableMultiLibrary -DisableAutoUpdate:$disableAutoUpdate
 Write-Host 'Discovery is active. Cloud read/write status is reported per library; sign-in and write probes are separate.'
