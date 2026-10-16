@@ -227,6 +227,8 @@ function Test-LibraryReviewRequired {
         'Cloud-only local file has no downloadable cloud version',
         'Local-only file has no verified baseline',
         'Cloud item changed during create-only upload; review required',
+        'OneDrive conflict copy is not uploaded by the supervisor',
+        'Cloud stored the upload under a different name',
         'Cloud file appeared during create-only upload with different content',
         'Cloud file is absent without a verified baseline',
         'Local path is a folder',
@@ -739,8 +741,9 @@ function Invoke-LibraryTransfers {
 # The OneDrive app and this supervisor write to the same cloud items. Uploading a
 # file while OneDrive is also uploading it makes OneDrive keep both versions as
 # "<name>-<COMPUTER>" conflict copies. So OneDrive gets the first turn: the
-# supervisor acts on a file only when OneDrive reports it in sync (safe, nothing
-# left to race) or when OneDrive has had HandoffMinutes and still has not synced it.
+# supervisor acts on a local file only when OneDrive reports it in sync (safe, nothing
+# left to race) or when OneDrive has had HandoffMinutes, still has not synced it, and
+# reports a stall. Conflict copies are never uploaded here.
 
 function Get-LibraryCloudFilesState {
     param([string]$Path)
@@ -879,6 +882,7 @@ function Get-LibraryStuckReason {
     param($Target, [string]$Path, $Decision)
     # Common reasons the OneDrive app stops on one file; the first match is reported.
     if ($Decision.Reason -eq 'open in an application') { return 'open in another application' }
+    if ($Decision.Reason -like '*conflict copy*') { return 'OneDrive conflict copy: compare it with the original and keep one' }
     $leaf = Split-Path -Leaf $Path
     if ($leaf -match '["*:<>?|]' -or $leaf -match '[ .]$' -or $leaf -like '~$*' -or $Path -match '(^|\\)_vti_' -or
         $leaf -in @('.lock','desktop.ini') -or ([IO.Path]::GetFileNameWithoutExtension($leaf)) -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$') {
@@ -954,9 +958,16 @@ function Get-LibraryHandoffDecision {
             if ($sinceMoment.TotalSeconds -ge 0 -and $sinceMoment -lt $elapsed) { $elapsed = $sinceMoment }
         }
         if ($elapsed.TotalMinutes -gt 0) { $decision.UnsyncedMinutes = [int][Math]::Floor($elapsed.TotalMinutes) }
+        # A conflict copy is OneDrive's own file: uploading it here races OneDrive again and makes
+        # "-2", "-3" copies. It is verified only once OneDrive has synced it (above).
+        if (Test-CloudConflictCopyName -RelativePath $Path) { $decision.Reason = 'OneDrive conflict copy (left to OneDrive)'; return $decision }
         if ($elapsed -lt $threshold) { $decision.Reason = 'waiting for OneDrive'; return $decision }
         if (Test-LibraryFileBusy -FullPath $local -Item $item) { $decision.Reason = 'open in an application'; return $decision }
-        $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive did not sync it'; return $decision
+        # OneDrive still owns the upload of this file. Uploading it here as well makes OneDrive find
+        # a different cloud version later and keep both ("<name>-<COMPUTER>"). Rescue it only while
+        # OneDrive reports a stall; otherwise it stays queued and is reported as stuck.
+        if (-not (Test-LibraryOneDriveStall)) { $decision.Reason = 'waiting for OneDrive (not stalled)'; return $decision }
+        $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive stalled and did not sync it'; return $decision
     }
     # No local file (new cloud file or local deletion): OneDrive should bring it down or
     # report it. Give it the same time from the moment this supervisor first saw it.

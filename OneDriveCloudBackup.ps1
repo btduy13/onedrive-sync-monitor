@@ -506,6 +506,36 @@ function Test-RemoteMatchesLocal {
     finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 
+function Test-CloudConflictCopyName {
+    param([string]$RelativePath, [string]$ComputerName = $env:COMPUTERNAME)
+    # The OneDrive app keeps both versions of a conflicting file by renaming the local one to
+    # "<name>-<COMPUTER>.<ext>", then "<name>-<COMPUTER>-2.<ext>" and so on.
+    if ([string]::IsNullOrWhiteSpace($ComputerName) -or [string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
+    $leaf = $RelativePath.Substring($RelativePath.LastIndexOf('\') + 1)
+    $dot = $leaf.LastIndexOf('.')
+    $stem = if ($dot -gt 0) { $leaf.Substring(0, $dot) } else { $leaf }
+    return $stem -imatch ('^.+-' + [regex]::Escape($ComputerName) + '(-\d+)?$')
+}
+
+function Assert-CloudUploadedName {
+    param([string]$DriveId, $Uploaded, [string]$ExpectedName, [string]$ParentId)
+    # Graph can store a new upload under another name ("file 1.ext") instead of failing on a
+    # name conflict. That item is a duplicate made by this call: remove it and send the path to review.
+    if ($null -eq $Uploaded -or -not $Uploaded.id) { return }
+    $name = [string]$Uploaded.name
+    $parent = ''
+    try { $parent = [string]$Uploaded.parentReference.id } catch { }
+    $nameMatches = [string]::IsNullOrEmpty($name) -or $name -ieq $ExpectedName
+    $parentMatches = [string]::IsNullOrEmpty($parent) -or [string]::IsNullOrEmpty($ParentId) -or $parent -eq $ParentId
+    if ($nameMatches -and $parentMatches) { return }
+    $removal = 'removed'
+    try {
+        $null = Invoke-CloudGraph -Method DELETE -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$Uploaded.id))
+    }
+    catch { $removal = "not removed ($($_.Exception.Message))" }
+    throw "Cloud stored the upload under a different name ('$name' instead of '$ExpectedName'); the duplicate was $removal. Manual conflict review required."
+}
+
 function Ensure-RemoteFolder {
     param([string]$DriveId, [string]$RelativeFolder)
     $root = Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/root' -f [Uri]::EscapeDataString($DriveId))
@@ -593,16 +623,20 @@ function Send-CloudFile {
         if (-not $created.id -or $null -eq $created.file -or [long]$created.size -ne 0) {
             throw 'Empty cloud file creation could not be verified.'
         }
+        Assert-CloudUploadedName -DriveId $DriveId -Uploaded $created -ExpectedName $leaf -ParentId $parentId
         return $created
     }
     if ($length -le 250MB -and -not $ForceUploadSession -and -not $CreateOnly) {
         $headers = @{}
         if ($null -ne $RemoteItem) { $headers['If-Match'] = [string]$RemoteItem.eTag }
-        return Invoke-CloudGraph -Method PUT -Uri $contentUri -InputFilePath $LocalPath -Headers $headers
+        $uploaded = Invoke-CloudGraph -Method PUT -Uri $contentUri -InputFilePath $LocalPath -Headers $headers
+        if ($null -eq $RemoteItem) { Assert-CloudUploadedName -DriveId $DriveId -Uploaded $uploaded -ExpectedName $leaf -ParentId $parentId }
+        return $uploaded
     }
 
-    # Graph defaults new upload sessions to conflictBehavior=fail. An empty body also
-    # avoids a SharePoint 400 response observed when specifying uploadable item fields.
+    # An empty body avoids a SharePoint 400 response observed when specifying uploadable
+    # item fields. Without them the conflict behaviour is the service default, so a new
+    # item's stored name is verified after the upload completes.
     $body = $null
     $headers = @{}
     if ($null -ne $RemoteItem) { $headers['If-Match'] = [string]$RemoteItem.eTag }
@@ -626,6 +660,9 @@ function Send-CloudFile {
             $offset += $count
         }
         if (-not $response.id) { throw 'Cloud upload did not return a completed file.' }
+        # The session request sets no conflictBehavior (see above), so a new name is not
+        # guaranteed to fail on a conflict. Check what the service actually stored.
+        if ($null -eq $RemoteItem) { Assert-CloudUploadedName -DriveId $DriveId -Uploaded $response -ExpectedName $leaf -ParentId $parentId }
         return $response
     }
     finally { $file.Dispose() }
@@ -1183,6 +1220,8 @@ function Invoke-CloudPathRepair {
                 $adopted++
             }
             elseif ($null -ne $local -and $AutoCreateIfRemoteMissing) {
+                # OneDrive uploads its own conflict copies; creating one here races it into "-2" copies.
+                if (Test-CloudConflictCopyName -RelativePath $RelativePath) { throw 'OneDrive conflict copy is not uploaded by the supervisor; compare it with the original and keep one.' }
                 $beforeHash=(Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
                 $uploaded=$null; $uploadFailure=$null
                 try {$uploaded=Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $null -CreateOnly}
