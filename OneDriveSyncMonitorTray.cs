@@ -415,6 +415,7 @@ internal sealed partial class DashboardForm : Form
         switch (status)
         {
             case "Monitoring": return "Đang theo dõi";
+            case "InProgress": return "Đang kiểm tra";
             case "Pending": return "Đang xử lý";
             case "Retrying": return "Đang thử lại";
             case "Scanning": return "Đang quét ban đầu";
@@ -439,11 +440,36 @@ internal sealed partial class DashboardForm : Form
     private static string StatusText(IDictionary<string, object> row)
     {
         var status = Value(row, "Status");
+        if (status == "InProgress")
+        {
+            var progress = ParseUtc(Value(row, "LastProgressUtc"));
+            if (progress.HasValue && DateTime.UtcNow - progress.Value > TimeSpan.FromMinutes(5))
+                return "Chưa có tiến triển · " + StageLabel(Value(row, "Stage"));
+            return StageLabel(Value(row, "Stage"));
+        }
         bool scanComplete = string.Equals(Value(row, "InitialScanComplete"), "True", StringComparison.OrdinalIgnoreCase);
         // A problem state always wins; scan progress is shown only for healthy, still-scanning libraries.
         if (status == "Scanning" || (!scanComplete && Count(row, "ScanRemainingFolders") > 0 && (status == "Monitoring" || status == "Pending")))
             return "Đang quét · " + Count(row, "ScanFoldersVisited").ToString("N0") + " thư mục";
         return LabelFor(status);
+    }
+
+    private static string StageLabel(string stage)
+    {
+        switch (stage)
+        {
+            case "ReadingEvents": return "Đang đọc sự kiện thay đổi file";
+            case "LoadingState": return "Đang đọc trạng thái";
+            case "Connecting": return "Đang kết nối Graph";
+            case "CheckingPermission": return "Đang kiểm tra quyền";
+            case "Reviewing": return "Đang kiểm tra xung đột";
+            case "ScanningLocal": return "Đang kiểm tra file trên máy";
+            case "ReadingCloudChanges": return "Đang đọc thay đổi cloud";
+            case "PreparingQueue": return "Đang xét hàng đợi";
+            case "Transferring": return "Đang đối chiếu / chuyển file";
+            case "SavingState": return "Đang lưu kết quả";
+            default: return "Đang kiểm tra";
+        }
     }
 
     private static DateTime? ParseUtc(string text)
@@ -487,6 +513,12 @@ internal sealed partial class DashboardForm : Form
             lines.Add(Value(row, "Name"));
             lines.Add("Máy: " + Value(row, "SourceRoot"));
             lines.Add("Cloud: " + Value(row, "LibraryWebUrl"));
+            if (!string.IsNullOrEmpty(Value(row, "Stage"))) lines.Add("Bước xử lý: " + StageLabel(Value(row, "Stage")));
+            if (!string.IsNullOrEmpty(Value(row, "CurrentItem"))) lines.Add("File đang xét: " + Value(row, "CurrentItem"));
+            var progressUtc = ParseUtc(Value(row, "LastProgressUtc"));
+            if (progressUtc.HasValue) lines.Add("Tiến triển gần nhất: " + progressUtc.Value.ToLocalTime().ToString("dd/MM HH:mm:ss"));
+            if (Value(row, "Status") == "InProgress" && progressUtc.HasValue && DateTime.UtcNow - progressUtc.Value > TimeSpan.FromMinutes(5))
+                lines.Add("Bước này chưa cập nhật hơn 5 phút; chưa thể xác nhận đang tiến triển. Xem log sync.");
             bool scanComplete = string.Equals(Value(row, "InitialScanComplete"), "True", StringComparison.OrdinalIgnoreCase);
             int remaining = Count(row, "ScanRemainingFolders");
             if (scanComplete) lines.Add("Quét ban đầu: hoàn tất.");
@@ -548,7 +580,7 @@ internal sealed partial class DashboardForm : Form
             var selected = SelectedId();
             roots.Clear(); urls.Clear(); rowData.Clear();
             libraries.Rows.Clear();
-            int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, blocked = 0, needsWriteCheck = 0;
+            int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, blocked = 0, needsWriteCheck = 0, inProgress = 0, staleProgress = 0;
             foreach (object item in items)
             {
                 var row = item as IDictionary<string, object>;
@@ -556,6 +588,13 @@ internal sealed partial class DashboardForm : Form
                 var id = Value(row, "Id");
                 var state = Value(row, "Status");
                 var checkedUtc = ParseUtc(Value(row, "CheckedUtc"));
+                if (state == "InProgress")
+                {
+                    inProgress++;
+                    var progress = ParseUtc(Value(row, "LastProgressUtc"));
+                    if (progress.HasValue && DateTime.UtcNow - progress.Value > TimeSpan.FromMinutes(5)) staleProgress++;
+                }
+                else if (state == "Scanning" || state == "WriteVerified" || state == "Discovered") inProgress++;
                 int reviewCount = EffectiveReviewCount(id, Count(row, "ReviewRequired"));
                 if (reviewCount == 0 && state == "NeedsReview") state = "Pending"; // resolved since the last cycle
                 row["ReviewRequired"] = reviewCount;
@@ -587,9 +626,11 @@ internal sealed partial class DashboardForm : Form
             // has not published anything for 15 minutes. A long cycle alone is not a fault.
             if (!syncing && paused) SetHeadline("Đồng bộ đang tạm dừng", Color.FromArgb(255, 208, 140));
             else if (!syncing) SetHeadline("Đồng bộ đã dừng — bấm Tiếp tục đồng bộ", Color.FromArgb(255, 150, 150));
+            else if (staleProgress > 0) SetHeadline(staleProgress + " thư viện chưa có tiến triển hơn 5 phút — xem bước xử lý bên dưới", Color.FromArgb(255, 208, 140));
             else if (age > TimeSpan.FromMinutes(15)) SetHeadline("Đồng bộ chậm, chưa cập nhật " + (int)age.TotalMinutes + " phút", Color.FromArgb(255, 208, 140));
             else if (blocked > 0) SetHeadline(blocked + " thư viện chưa đồng bộ được — xem lỗi bên dưới", Color.FromArgb(255, 150, 150));
             else if (needsWriteCheck > 0) SetHeadline(needsWriteCheck + " thư viện cần kiểm tra quyền ghi — Cài đặt → Kiểm tra quyền ghi", Color.FromArgb(255, 208, 140));
+            else if (inProgress > 0) SetHeadline("Đang kiểm tra / xử lý " + inProgress + " thư viện — chưa hoàn tất chu kỳ", Color.FromArgb(192, 215, 240));
             else if (review > 0) SetHeadline(review + " file cần bạn quyết định", Color.FromArgb(255, 208, 140));
             else if (pending > 0) SetHeadline("Đang xử lý " + pending.ToString("N0") + " file", Color.FromArgb(192, 215, 240));
             else if (!running) SetHeadline("Đồng bộ ổn · Monitor cảnh báo chưa chạy", Color.FromArgb(255, 208, 140));

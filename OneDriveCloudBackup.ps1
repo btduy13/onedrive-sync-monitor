@@ -145,7 +145,10 @@ function Connect-CloudGraph {
                 try {
                     if (-not (Wait-Job -Job $probeJob -Timeout 20)) { throw 'AuthenticationRequired: cached Graph sign-in timed out; run foreground authentication.' }
                     Receive-Job -Job $probeJob -ErrorAction Stop | Out-Null
-                } catch { throw 'AuthenticationRequired: cached Graph sign-in is unavailable; run foreground authentication.' }
+                } catch {
+                    if ([string]$_.Exception.Message -like 'AuthenticationRequired:*') { throw }
+                    throw ('AuthenticationRequired: cached Graph sign-in is unavailable; run foreground authentication. (' + $_.Exception.Message + ')')
+                }
                 finally { Stop-Job -Job $probeJob -ErrorAction SilentlyContinue; Remove-Job -Job $probeJob -Force -ErrorAction SilentlyContinue }
                 $parameters.UseDeviceAuthentication = $true
                 # The cache probe above remains deliberately short. Once it
@@ -177,12 +180,17 @@ function Connect-CloudGraph {
         $probeUri = 'https://graph.microsoft.com/v1.0/sites/{0}:/{1}' -f $libraryUri.Host, $sitePath
     }
     try {
-        $probe = Invoke-MgGraphRequest -Method GET -Uri $probeUri -OutputType PSObject -ErrorAction Stop
+        $probe = Invoke-CloudGraph -Method GET -Uri $probeUri -MaxAttempts 2
         if (-not $probe.id) { throw 'Graph did not return a site or drive ID.' }
     }
     catch {
         $failureType = $_.Exception.GetType().Name
-        throw "Graph read probe failed ($failureType). Cloud uploads cannot be verified; check sign-in, site access, and network with IT."
+        $status = Get-CloudResponseStatus $_.Exception
+        $detail = if (Test-CloudTransientFailure $_.Exception) { 'Temporary Graph connection failure; the next sync cycle will retry automatically.' }
+            elseif ($status -eq 401) { 'AuthenticationRequired: renew the Graph sign-in.' }
+            elseif ($status -eq 403) { 'Graph denied access; verify this account or app has access to the mapped site.' }
+            else { 'Check sign-in, site access, and network with IT.' }
+        throw [InvalidOperationException]::new("Graph read probe failed ($failureType, HTTP $status). $detail", $_.Exception)
     }
 }
 
@@ -264,7 +272,8 @@ function Resolve-SharePointLibraryDrive {
 }
 
 function Invoke-CloudGraph {
-    param([string]$Method, [string]$Uri, $Body = $null, [hashtable]$Headers = @{}, [string]$InputFilePath = '')
+    param([string]$Method, [string]$Uri, $Body = $null, [hashtable]$Headers = @{}, [string]$InputFilePath = '',
+        [ValidateRange(1,5)][int]$MaxAttempts = 5)
     $args = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
     if ($null -ne $Body) { $args.Body = $Body; $args.ContentType = 'application/json' }
     if ($Headers.Count -gt 0) { $args.Headers = $Headers }
@@ -275,8 +284,8 @@ function Invoke-CloudGraph {
         try { return Invoke-MgGraphRequest @args }
         catch {
             $status = Get-CloudResponseStatus $_.Exception
-            $transient = $status -in @(429, 503, 504) -or [string]$_.Exception.Message -match 'Persistence check failed|temporarily unavailable|A task was canceled|timed out'
-            if (-not $transient -or $attempt -ge 5) { throw }
+            $transient = Test-CloudTransientFailure $_.Exception
+            if (-not $transient -or $attempt -ge $MaxAttempts) { throw }
             $delay = [Math]::Min(30, 2 * $attempt * $attempt)
             try { $retryAfter = [int]$_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds; if ($retryAfter -gt 0) { $delay = [Math]::Min(120, $retryAfter) } } catch { }
             Start-Sleep -Seconds $delay
@@ -320,13 +329,26 @@ function Get-CloudResponseStatus {
     return [int]$status
 }
 
+function Test-CloudTransientFailure {
+    param($Exception)
+    if ((Get-CloudResponseStatus $Exception) -in @(408,429,500,502,503,504)) { return $true }
+    for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        if ($errorItem -is [OperationCanceledException] -or $errorItem -is [TimeoutException] -or
+            $errorItem.Message -match 'Persistence check failed|temporarily unavailable|A task was canceled|timed out') { return $true }
+    }
+    return $false
+}
+
 function Find-RemoteChildByListing {
     param([string]$DriveId, [string]$ParentId, [string]$Name)
     # SharePoint sometimes answers 404 to a path lookup for an item that its parent's
     # children listing does show. Confirm a 404 by listing the parent and matching the name.
     $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/children?$select=id,name&$top=999' -f
         [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($ParentId)
-    for ($page = 0; $uri -and $page -lt 20; $page++) {
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($page = 0; $uri; $page++) {
+        # An incomplete listing is not proof of absence. Never POST based on one.
+        if ($page -ge 200 -or -not $visited.Add($uri)) { throw 'Cloud folder listing incomplete; retry required before creating an item.' }
         $result = Invoke-CloudGraph -Method GET -Uri $uri
         $match = @($result.value | Where-Object { [string]::Equals([string]$_.name, $Name, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
         if ($match) {
@@ -505,10 +527,19 @@ function Ensure-RemoteFolder {
         catch {
             # The OneDrive app may create the same folder between the lookup and the POST.
             if ((Get-CloudResponseStatus $_.Exception) -ne 409) { throw }
-            $created = Get-RemoteChildItem -DriveId $DriveId -ParentId $parentId -Name $segment
-            if ($null -eq $created) { throw 'Cloud folder is being created by another client; retry later.' }
-            if ($null -eq $created.folder) { throw "Cloud path is not a folder: $current" }
+            $created = $null
+            for ($lookup = 0; $lookup -lt 3; $lookup++) {
+                if ($lookup -gt 0) { Start-Sleep -Seconds $lookup }
+                # Bypass the path endpoint after a conflict: it can still return
+                # stale 404s. Resolve the exact child name under the same parent ID.
+                $created = Find-RemoteChildByListing -DriveId $DriveId -ParentId $parentId -Name $segment
+                if ($null -ne $created) { break }
+            }
+            if ($null -eq $created) {
+                throw "Cloud folder conflict unresolved: $current. Graph returned 409 but the same parent listing cannot find this name; manual conflict review required."
+            }
         }
+        if ($null -eq $created.folder -or -not $created.id) { throw "Cloud path is not a verified folder: $current; manual conflict review required." }
         $parentId = [string]$created.id
     }
     return $parentId
