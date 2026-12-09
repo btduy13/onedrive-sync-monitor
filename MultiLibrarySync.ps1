@@ -241,6 +241,24 @@ function Test-LibraryReviewRequired {
     return $false
 }
 
+function Select-LibraryMissingReports {
+    param($Prior,$Mappings)
+    # OneDrive gives a library a new id each time it is re-linked. An old id whose folder or
+    # SharePoint library is synced again under a current mapping was replaced, not lost.
+    $current=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach($m in @($Mappings)){
+        if($m.SourceRoot){[void]$current.Add('path:'+([string]$m.SourceRoot).TrimEnd('\'))}
+        if($m.LibraryWebUrl){[void]$current.Add('url:'+[Uri]::UnescapeDataString([string]$m.LibraryWebUrl).TrimEnd('/'))}
+    }
+    foreach($old in @($Prior)){
+        if(-not $old -or $old.Id -in @($Mappings.Id)){continue}
+        if(($old.SourceRoot -and $current.Contains('path:'+([string]$old.SourceRoot).TrimEnd('\'))) -or
+            ($old.LibraryWebUrl -and $current.Contains('url:'+[Uri]::UnescapeDataString([string]$old.LibraryWebUrl).TrimEnd('/')))){continue}
+        [pscustomobject]@{Id=$old.Id;Name=$old.Name;SourceRoot=$old.SourceRoot;LibraryWebUrl=$old.LibraryWebUrl;
+            Status='MappingMissing';CheckedUtc=[DateTime]::UtcNow.ToString('o');FilesTracked=$old.FilesTracked;Pending=$old.Pending;Pushed=0;Pulled=0;Error='Local mapping is no longer reported by OneDrive.'}
+    }
+}
+
 function Clear-LibraryAbandonedReviewPaths {
     param($Target,$State,[int]$MaxPaths=10,[int]$MaxSeconds=15,[scriptblock]$OnProgress)
     # A review item is only safe to remove when neither side contains the file.
@@ -1462,11 +1480,7 @@ try{
         if(-not $VerifyWrite -and (Test-Path -LiteralPath $priorStatus)){
             try{$priorLibraries=@((Get-Content -LiteralPath $priorStatus -Raw | ConvertFrom-Json).Libraries)}catch{$priorLibraries=@()}
         }
-        $missing=@(foreach($old in $priorLibraries){
-            if(-not $old -or $old.Id -in @($mappings.Id)){continue}
-            [pscustomobject]@{Id=$old.Id;Name=$old.Name;SourceRoot=$old.SourceRoot;LibraryWebUrl=$old.LibraryWebUrl;
-                Status='MappingMissing';CheckedUtc=[DateTime]::UtcNow.ToString('o');FilesTracked=$old.FilesTracked;Pending=$old.Pending;Pushed=0;Pulled=0;Error='Local mapping is no longer reported by OneDrive.'}
-        })
+        $missing=@(Select-LibraryMissingReports -Prior $priorLibraries -Mappings $mappings)
         $reports=@()
         foreach($mapping in $mappings){
             $reports+=@(Invoke-LibraryCycle -Mapping $mapping -Root $DataRoot -CheckWrite:($VerifyWrite -and $mapping.Id -eq $LibraryId))

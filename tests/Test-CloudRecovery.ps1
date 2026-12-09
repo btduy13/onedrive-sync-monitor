@@ -127,4 +127,18 @@ function New-HttpFailure([int]$Status) {
     Assert ($changed -eq 1 -and @($state.PendingPaths) -contains $fits -and @($state.ReviewPaths) -notcontains $fits -and -not $state.ReviewReasons.ContainsKey($fits)) 'Falsely flagged path was not requeued.'
     Assert (@($state.ReviewPaths) -contains $long -and @($state.ReviewPaths) -contains 'other.dgn') 'A real review item was dropped.'
 }
-'PASS: 11 cloud recovery regression scenarios (no live data changed).'
+# 12. A library re-linked under a new id (same folder or same SharePoint library) is not reported as a lost mapping.
+& {
+    $mappings = @(
+        [pscustomobject]@{ Id = 'new-design'; SourceRoot = 'D:\Users\u\org\Design - Documents'; LibraryWebUrl = 'https://t.sharepoint.com/sites/Design/Shared%20Documents' },
+        [pscustomobject]@{ Id = 'new-od'; SourceRoot = 'D:\Users\u\OneDrive - org'; LibraryWebUrl = 'https://t-my.sharepoint.com/personal/a/Documents' })
+    $prior = @(
+        [pscustomobject]@{ Id = 'new-design'; Name = 'Design'; SourceRoot = 'D:\Users\u\org\Design - Documents' },
+        [pscustomobject]@{ Id = 'old-design'; Name = 'Design'; SourceRoot = 'D:\Users\u\org\Design - Documents\'; LibraryWebUrl = '' },
+        [pscustomobject]@{ Id = 'wrong-place'; Name = 'Design'; SourceRoot = 'D:\Users\u\org\org\Design - Documents'; LibraryWebUrl = 'https://t.sharepoint.com/sites/design/shared documents/' },
+        [pscustomobject]@{ Id = 'old-od'; Name = 'OneDrive'; SourceRoot = 'D:\Users\u\OneDrive - org'; LibraryWebUrl = 'https://t-my.sharepoint.com/personal/other/Documents' },
+        [pscustomobject]@{ Id = 'gone'; Name = 'Projects'; SourceRoot = 'D:\Users\u\org\Projects - Documents'; LibraryWebUrl = 'https://t.sharepoint.com/sites/Projects/Shared%20Documents' })
+    $missing = @(Select-LibraryMissingReports -Prior $prior -Mappings $mappings)
+    Assert ($missing.Count -eq 1 -and $missing[0].Id -eq 'gone' -and $missing[0].Status -eq 'MappingMissing') ('Replaced mappings still reported as missing: ' + (@($missing.Id) -join ', '))
+}
+'PASS: 12 cloud recovery regression scenarios (no live data changed).'
