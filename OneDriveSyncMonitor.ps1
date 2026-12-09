@@ -777,7 +777,10 @@ function Invoke-OneDriveCheck {
     $config = Get-MonitorConfig
     $state = Read-MonitorState
     $issues = @()
-    $processes = @(Get-Process -Name 'OneDrive' -ErrorAction SilentlyContinue)
+    $processes = @(Get-SessionOneDriveProcess)
+    # Remember which OneDrive.exe this user runs, so a later start uses the same copy.
+    $oneDriveExePath = @($processes | ForEach-Object { $_.Path } | Where-Object { $_ })[0]
+    if (-not $oneDriveExePath -and $state) { $oneDriveExePath = $state.OneDriveExePath }
     $accounts = @(Get-OneDriveAccounts)
     $accountSnapshots = @()
 
@@ -953,6 +956,7 @@ function Invoke-OneDriveCheck {
         Status       = $status
         Fingerprint  = $fingerprint
         Accounts     = $stateAccounts
+        OneDriveExePath = $oneDriveExePath
     })
 
     $summary = if ($issues.Count -eq 0) { 'no issues' } else { (@($issues | ForEach-Object { "$($_.Severity):$($_.Code)" }) -join ', ') }
@@ -962,6 +966,35 @@ function Invoke-OneDriveCheck {
     return $result
 }
 
+function Get-SessionOneDriveProcess {
+    # Only this user's session: OneDrive of other signed-in users is not ours to watch or stop.
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    @(Get-Process -Name 'OneDrive' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
+}
+
+function Wait-SessionOneDrive {
+    param([bool]$Running, [int]$Seconds)
+    # Polls every 2 seconds; returns whether this session's OneDrive reached the wanted state in time.
+    for ($waited = 0; ; $waited += 2) {
+        if ((@(Get-SessionOneDriveProcess).Count -gt 0) -eq $Running) { return $true }
+        if ($waited -ge $Seconds) { return $false }
+        Start-Sleep -Seconds 2
+    }
+}
+
+function Start-SessionOneDrive {
+    param([string]$Path, [int]$Attempts = 1)
+    # A start counts only when OneDrive is still running 10-30 s later: a copy that
+    # handed off to an exiting instance has quit by then.
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        Start-Process -FilePath $Path -ArgumentList '/background' -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        Start-Sleep -Seconds 10
+        if (Wait-SessionOneDrive -Running $true -Seconds 20) { Write-MonitorLog "INFO OneDrive started and running: $Path"; return $true }
+        Write-MonitorLog "WARN OneDrive start attempt $attempt is not running after 30 s: $Path"
+    }
+    return $false
+}
+
 function Invoke-SafeOneDriveRecovery {
     param($Result, $Config)
     if (-not $Config.SafeRecoveryEnabled -or -not (@($Result.Issues.Code) -contains 'Process.Stopped')) { return }
@@ -969,39 +1002,43 @@ function Invoke-SafeOneDriveRecovery {
     $recoveryPath = Join-Path (Split-Path -Parent $StatePath) 'recovery-state.json'
     if (Test-Path -LiteralPath $recoveryPath) {
         $lastRecovery = $null
+        $cooldownMinutes = 30
         try {
             $prior = Get-Content -LiteralPath $recoveryPath -Raw | ConvertFrom-Json
             $lastRecovery = ConvertTo-MonitorUtcDateTime $prior.LastAttemptUtc
+            # A start that did not come up is tried again sooner.
+            if ($prior.Verified -eq $false) { $cooldownMinutes = 5 }
         } catch { Write-MonitorLog "WARN recovery state unreadable: $($_.Exception.Message)" }
-        # An unreadable state is treated as no prior attempt; it is rewritten below,
-        # which re-establishes the 30 minute cooldown.
-        if ($null -ne $lastRecovery -and ([DateTime]::UtcNow - $lastRecovery).TotalMinutes -lt 30) { return }
+        # An unreadable state is treated as no prior attempt; it is rewritten below.
+        if ($null -ne $lastRecovery -and ([DateTime]::UtcNow - $lastRecovery).TotalMinutes -lt $cooldownMinutes) { return }
     }
-    $candidates = @((Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe'))
-    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-        if ($base) { $candidates += Join-Path $base 'Microsoft OneDrive\OneDrive.exe' }
-    }
-    foreach ($candidate in $candidates) {
-        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $signature = Get-AuthenticodeSignature -LiteralPath $candidate
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') { continue }
+    $candidate = Get-TrustedOneDriveExecutable
+    if (-not $candidate) { Write-MonitorLog 'RECOVERY skipped: no trusted Microsoft-signed OneDrive executable found.'; return }
+    $started = $false
+    $startError = ''
+    try { $started = Start-SessionOneDrive -Path $candidate }
+    catch { $startError = " ($($_.Exception.Message))" }
+    finally {
         Ensure-ParentDirectory $recoveryPath
-        @{LastAttemptUtc=[DateTime]::UtcNow.ToString('o');Action='StartOnly';Path=$candidate} |
+        @{LastAttemptUtc=[DateTime]::UtcNow.ToString('o');Action='StartOnly';Path=$candidate;Verified=$started} |
             ConvertTo-Json | Set-Content -LiteralPath $recoveryPath -Encoding UTF8
-        Start-Process -FilePath $candidate -ArgumentList '/background' -WindowStyle Hidden -ErrorAction Stop | Out-Null
-        Write-MonitorLog 'RECOVERY requested OneDrive start; next monitor check must verify health. Cooldown 30 minutes.'
-        return
     }
-    Write-MonitorLog 'RECOVERY skipped: no trusted Microsoft-signed OneDrive executable found.'
+    if ($started) { Write-MonitorLog "RECOVERY started OneDrive and verified it is running: $candidate. Cooldown 30 minutes." }
+    else { Write-MonitorLog "ERROR RECOVERY OneDrive is not running after a start of ${candidate}${startError}. Retrying in 5 minutes." }
 }
 
 function Get-TrustedOneDriveExecutable {
-    $candidates = @((Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe'))
+    # Prefer the copy this user runs, or last ran: with a per-user and a per-machine install
+    # both present, starting the other one would bring up a different, possibly stale OneDrive.
+    $candidates = @(Get-SessionOneDriveProcess | ForEach-Object { $_.Path })
+    $state = Read-MonitorState
+    if ($state) { $candidates += $state.OneDriveExePath }
+    $candidates += Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDrive.exe'
     foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) { if ($base) { $candidates += Join-Path $base 'Microsoft OneDrive\OneDrive.exe' } }
     foreach ($candidate in $candidates) {
-        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        if ([string]::IsNullOrWhiteSpace([string]$candidate) -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
         $signature = Get-AuthenticodeSignature -LiteralPath $candidate
-        if ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)') { return $candidate }
+        if ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)') { return [string]$candidate }
     }
     return $null
 }
@@ -1029,24 +1066,39 @@ function Invoke-OneDriveStallRecovery {
     if ($stalled -and $null -eq $since) { $since = [DateTime]::UtcNow }
     if (-not $stalled) { $since = $null }
     $decision = Get-StallRestartDecision -Enabled ([bool]$Config.StallRestartEnabled) -Stalled $stalled -StallSinceUtc $since -LastRestartUtc $last -Minutes ([int]$Config.StallRestartMinutes)
-    if ($decision -eq 'Restart') {
-        $exe = Get-TrustedOneDriveExecutable
-        if (-not $exe) { Write-MonitorLog 'RECOVERY stall restart skipped: no trusted Microsoft-signed OneDrive executable found.'; $decision = 'NoExecutable' }
-        else {
-            Write-MonitorLog ("RECOVERY OneDrive stalled for {0} min; restarting OneDrive." -f [int]([DateTime]::UtcNow - $since).TotalMinutes)
-            Start-Process -FilePath $exe -ArgumentList '/shutdown' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue | Out-Null
-            $deadline = [DateTime]::UtcNow.AddSeconds(60)
-            while ([DateTime]::UtcNow -lt $deadline -and @(Get-Process -Name OneDrive -ErrorAction SilentlyContinue).Count) { Start-Sleep -Seconds 2 }
-            Start-Process -FilePath $exe -ArgumentList '/background' -WindowStyle Hidden -ErrorAction Stop | Out-Null
-            $last = [DateTime]::UtcNow; $since = $null
+    $exe = $null
+    try {
+        if ($decision -eq 'Restart') { $exe = Get-TrustedOneDriveExecutable }
+        if ($decision -eq 'Restart' -and -not $exe) { Write-MonitorLog 'RECOVERY stall restart skipped: no trusted Microsoft-signed OneDrive executable found.'; $decision = 'NoExecutable' }
+        elseif ($decision -eq 'Restart') {
+            Write-MonitorLog ("RECOVERY OneDrive stalled for {0} min; restarting OneDrive: {1}" -f [int]([DateTime]::UtcNow - $since).TotalMinutes, $exe)
+            # This stall is handled either way. Only a verified restart starts the 2 hour cooldown;
+            # after a failed one, safe recovery starts OneDrive on the next cycle.
+            $since = $null
+            $decision = 'RestartFailed'
+            # A OneDrive.exe started while the old one is still exiting hands off to it and quits,
+            # so start only once every OneDrive process of this session has gone.
+            $launcher = Start-Process -FilePath $exe -ArgumentList '/shutdown' -WindowStyle Hidden -PassThru -ErrorAction SilentlyContinue
+            if ($launcher -and -not $launcher.WaitForExit(30000)) { Write-MonitorLog 'WARN OneDrive /shutdown command still running after 30 s.' }
+            if (-not (Wait-SessionOneDrive -Running $false -Seconds 120)) {
+                Write-MonitorLog 'WARN OneDrive still running 120 s after /shutdown; stopping it.'
+                foreach ($process in @(Get-SessionOneDriveProcess)) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+                if (-not (Wait-SessionOneDrive -Running $false -Seconds 15)) { throw 'OneDrive is still running after it was stopped.' }
+            }
+            Write-MonitorLog 'INFO OneDrive has exited; starting it again.'
+            if (Start-SessionOneDrive -Path $exe -Attempts 2) { $last = [DateTime]::UtcNow; $decision = 'Restart' }
+            else { Write-MonitorLog "ERROR RECOVERY OneDrive restart failed: not running after 2 starts of $exe." }
         }
     }
-    try {
-        Ensure-ParentDirectory $path
-        $sinceText = if ($since) { $since.ToString('o') } else { '' }
-        $lastText = if ($last) { $last.ToString('o') } else { '' }
-        @{ StallSinceUtc = $sinceText; LastRestartUtc = $lastText; LastDecision = $decision } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
-    } catch { Write-MonitorLog "WARN stall recovery state could not be saved: $($_.Exception.Message)" }
+    catch { Write-MonitorLog "ERROR RECOVERY OneDrive restart failed ($exe): $($_.Exception.Message)" }
+    finally {
+        try {
+            Ensure-ParentDirectory $path
+            $sinceText = if ($since) { $since.ToString('o') } else { '' }
+            $lastText = if ($last) { $last.ToString('o') } else { '' }
+            @{ StallSinceUtc = $sinceText; LastRestartUtc = $lastText; LastDecision = $decision } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
+        } catch { Write-MonitorLog "WARN stall recovery state could not be saved: $($_.Exception.Message)" }
+    }
 }
 
 function Get-MultiLibraryRecoveryDecision {

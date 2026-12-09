@@ -62,8 +62,14 @@ function Save-LibraryJson {
     Write-CloudJsonFile -Value $Value -Path $Path -Depth 12
 }
 
+# The summary holds a few KB per library; anything this large is leftover bloat, not data.
+$script:LibrarySummaryMaxBytes=16MB
+
 function Read-LibraryJson {
-    param([string]$Path)
+    param([string]$Path,[long]$MaxBytes=0)
+    # Older versions re-encoded the summary on every write until it reached gigabytes; such a
+    # file takes minutes and gigabytes of memory to read, so a caller can treat it as damaged.
+    if($MaxBytes -gt 0 -and (New-Object IO.FileInfo $Path).Length -gt $MaxBytes){throw "JSON file is larger than $MaxBytes bytes: $Path"}
     # Write-CloudJsonFile writes UTF-8 without a BOM. Get-Content in Windows PowerShell 5.1
     # reads that as Windows-1252, so an en dash or Vietnamese name comes back garbled and
     # grows each time the text is written back. UTF8 decoding also drops a BOM if present.
@@ -107,7 +113,7 @@ function Publish-LibraryReport {
         # A damaged summary is treated as absent: it is rewritten below, and the other
         # libraries publish their own rows again on their next cycle.
         try{
-            $summary=Read-LibraryJson $summaryPath
+            $summary=Read-LibraryJson $summaryPath -MaxBytes $script:LibrarySummaryMaxBytes
             $others=@($summary.Libraries | Where-Object {$_ -and $_.Id -ne $Report.Id})
         }catch{$others=@()}
     }
@@ -1606,7 +1612,7 @@ try{
         $priorStatus=Join-Path $DataRoot 'status.json'
         $priorLibraries=@()
         if(-not $VerifyWrite -and (Test-Path -LiteralPath $priorStatus)){
-            try{$priorLibraries=@((Read-LibraryJson $priorStatus).Libraries)}catch{$priorLibraries=@()}
+            try{$priorLibraries=@((Read-LibraryJson $priorStatus -MaxBytes $script:LibrarySummaryMaxBytes).Libraries)}catch{$priorLibraries=@()}
         }
         $missing=@(Select-LibraryMissingReports -Prior $priorLibraries -Mappings $mappings)
         $reports=@()

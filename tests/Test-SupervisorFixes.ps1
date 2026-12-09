@@ -140,6 +140,17 @@ try {
     Assert ($row.Count -eq 1 -and $row[0].Name -ceq $name -and $row[0].SourceRoot -ceq $other.SourceRoot) ('Name changed after 5 rounds: ' + $row[0].Name)
     [IO.File]::WriteAllText((Join-Path $root 'with-bom.json'), '{"Name":"' + $name + '"}', (New-Object Text.UTF8Encoding($true)))
     Assert ((Read-LibraryJson (Join-Path $root 'with-bom.json')).Name -ceq $name) 'A file with a BOM was misread.'
+    # A summary bloated by older versions (1.28 GB seen) is rewritten, not read and carried forward.
+    $limit = $script:LibrarySummaryMaxBytes
+    try {
+        $script:LibrarySummaryMaxBytes = 4KB
+        $bloated = [pscustomobject]@{ Id = 'other'; Name = 'Other'; Status = 'Monitoring'; StuckFiles = @('x' * 8KB) }
+        Save-LibraryJson ([pscustomobject]@{ CheckedUtc = ''; Libraries = @($bloated) }) (Join-Path $root 'status.json')
+        Publish-LibraryReport -Report $report -Root $root
+        $summary = Get-Item -LiteralPath (Join-Path $root 'status.json')
+        $published = Read-LibraryJson $summary.FullName
+        Assert ($summary.Length -lt 4KB -and @($published.Libraries).Count -eq 1 -and $published.Libraries[0].Id -eq 'main') 'Oversized summary was carried forward.'
+    } finally { $script:LibrarySummaryMaxBytes = $limit }
 }
 # 4. The supervisor checks the stop request before its first cycle (static check: running it
 # for real would touch the live mappings).
