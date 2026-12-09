@@ -374,7 +374,11 @@ function Invoke-SelfUpdateCheck {
         # Any gh problem falls back to the anonymous https path in this same check.
         $ghPath = ''
         try { $ghPath = Get-GhCliPath }
-        catch { Write-MonitorLog "WARN update via gh unavailable; using https: $($_.Exception.Message)" }
+        catch {
+            # Not installing gh is a normal choice; a broken or signed-out gh is worth a warning.
+            $level = if ($_.Exception.Message -eq 'gh is not installed') { 'INFO' } else { 'WARN' }
+            Write-MonitorLog "$level update via gh unavailable; using https: $($_.Exception.Message)"
+        }
         if ($ghPath) {
             try { return Invoke-LatestReleaseUpdate -Config $Config -GhPath $ghPath }
             catch { Write-MonitorLog "WARN update via gh failed; using https: $($_.Exception.Message)" }
