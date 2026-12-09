@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Url')]
 param(
     [Parameter(Mandatory = $true)][string]$Repository,
     [Parameter(Mandatory = $true)][string]$ReleaseTag,
-    [Parameter(Mandatory = $true)][string]$DownloadUrl,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Url')][string]$DownloadUrl,
+    # A zip the monitor already fetched with gh into a staging folder of this install.
+    [Parameter(Mandatory = $true, ParameterSetName = 'Package')][string]$PackagePath,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSha256,
     [Parameter(Mandatory = $true)][string]$InstallPath,
     [int]$MonitorPid = 0,
@@ -40,6 +42,17 @@ function Get-ValidatedDownloadUri {
         throw 'Refusing release download from an unexpected URL.'
     }
     return $parsed
+}
+
+function Get-StagedPackagePath {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$ResolvedInstallPath)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $item.PSIsContainer -or
+        $item.Directory.Parent.FullName.TrimEnd('\') -ne $ResolvedInstallPath.TrimEnd('\') -or
+        $item.Directory.Name -cnotmatch '^\.OneDriveSyncMonitor-update-[0-9a-f]{32}$') {
+        throw "Refusing release package outside the update staging folder: $Path"
+    }
+    return $item.FullName
 }
 
 function Get-Sha256Hex {
@@ -100,13 +113,19 @@ if($LoadFunctionsOnly){return}
 try {
     if (-not (Test-Path -LiteralPath $InstallPath)) { throw "Install folder does not exist: $InstallPath" }
     $resolvedInstallPath = (Resolve-Path -LiteralPath $InstallPath).Path
-    $downloadUri = Get-ValidatedDownloadUri -Uri $DownloadUrl
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-    $stagePath = Join-Path $resolvedInstallPath ('.OneDriveSyncMonitor-update-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $stagePath -Force | Out-Null
-    $zipPath = Join-Path $stagePath 'release.zip'
-    Invoke-WebRequest -Uri $downloadUri -Headers @{ 'User-Agent' = 'OneDriveSyncMonitor updater' } -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+    if ($PackagePath) {
+        $zipPath = Get-StagedPackagePath -Path $PackagePath -ResolvedInstallPath $resolvedInstallPath
+        $stagePath = Split-Path -Parent $zipPath
+    }
+    else {
+        $downloadUri = Get-ValidatedDownloadUri -Uri $DownloadUrl
+        $stagePath = Join-Path $resolvedInstallPath ('.OneDriveSyncMonitor-update-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stagePath -Force | Out-Null
+        $zipPath = Join-Path $stagePath 'release.zip'
+        Invoke-WebRequest -Uri $downloadUri -Headers @{ 'User-Agent' = 'OneDriveSyncMonitor updater' } -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+    }
     $actualHash = Get-Sha256Hex -Path $zipPath
     if ($actualHash -ine $ExpectedSha256) {
         throw "Release checksum mismatch. Expected $ExpectedSha256, received $actualHash."

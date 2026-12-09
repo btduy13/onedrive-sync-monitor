@@ -71,6 +71,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-OneDriveSyncMo
 
 Không đưa GitHub token vào máy cài đặt. Vì vậy repo chứa bản release tự cập nhật phải cho phép máy theo dõi tải asset công khai; secret webhook không nằm trong repo hoặc file ZIP.
 
+### Cập nhật qua GitHub CLI (tùy chọn)
+
+Nếu máy đã cài GitHub CLI (`gh.exe` có chữ ký số hợp lệ của GitHub, Inc.) và user Windows chạy monitor đã đăng nhập bằng `gh auth login`, monitor dùng `gh` để kiểm tra và tải bản phát hành. Kênh này có xác thực nên không bị giới hạn lượt gọi API ẩn danh và vẫn chạy nếu repo chuyển sang private. Không cần thêm cấu hình; kiểm tra SHA-256 và ZIP vẫn giữ nguyên. Nếu `gh` không có, không có chữ ký hợp lệ, chưa đăng nhập, bị lỗi hoặc bị treo (tối đa 30 giây mỗi lệnh, 120 giây khi tải), monitor ghi một dòng `WARN` rồi dùng đường HTTPS ẩn danh như cũ ngay trong lần kiểm tra đó. `monitor.log` ghi `INFO update check via gh` hoặc `INFO update check via https`. Đăng nhập `gh` sẽ lưu GitHub token của user đó trên máy, vì vậy chỉ làm khi IT cho phép. Kiểm tra đăng nhập bằng `gh auth status --hostname github.com` dưới đúng user đó.
+
 ## Thử gửi cảnh báo thật
 
 Sau khi cài và dán URL webhook, chạy:

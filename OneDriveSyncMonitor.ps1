@@ -174,9 +174,67 @@ function ConvertTo-MonitorVersion {
     catch { return $null }
 }
 
+$script:GhTimeoutSeconds = 30
+$script:GhDownloadTimeoutSeconds = 120
+
+function Invoke-GhCli {
+    # Runs gh with no prompts and kills it at the timeout, so a hung gh never blocks the monitor loop.
+    param([Parameter(Mandatory = $true)][string]$GhPath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [int]$TimeoutSeconds = $script:GhTimeoutSeconds)
+    if (@($Arguments | Where-Object { $_ -match '["\r\n]|\\$' }).Count) { throw 'Unsafe gh argument.' }
+    $startInfo = New-Object Diagnostics.ProcessStartInfo $GhPath
+    $startInfo.Arguments = @($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.EnvironmentVariables['GH_PROMPT_DISABLED'] = '1'
+    $startInfo.EnvironmentVariables['GH_NO_UPDATE_NOTIFIER'] = '1'
+    $command = 'gh ' + ($Arguments[0..1] -join ' ')
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errorOutput = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            throw "$command timed out after $TimeoutSeconds s"
+        }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            $reason = @(([string]$errorOutput.Result) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
+            throw "$command exited with code $($process.ExitCode): $reason"
+        }
+        return [string]$output.Result
+    }
+    finally { $process.Dispose() }
+}
+
+function Get-GhCliPath {
+    # Returns gh.exe only when GitHub signed it and it is signed in to github.com; otherwise throws why not.
+    $path = @(@(Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) +
+        (Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe') | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }) | Select-Object -First 1
+    if (-not $path) { throw 'gh is not installed' }
+    $signature = Get-AuthenticodeSignature -LiteralPath $path
+    if ($signature.Status -ne 'Valid' -or [string]$signature.SignerCertificate.Subject -notmatch '(^|,\s*)O="GitHub, Inc\."(\s*,|$)') {
+        throw "gh is not signed by GitHub: $path"
+    }
+    try { Invoke-GhCli -GhPath $path -Arguments @('auth', 'status', '--hostname', 'github.com') | Out-Null }
+    catch { throw "gh is not signed in to github.com: $($_.Exception.Message)" }
+    return $path
+}
+
 function Get-LatestReleaseInfo {
-    param([Parameter(Mandatory = $true)][string]$Repository)
+    param([Parameter(Mandatory = $true)][string]$Repository, [string]$GhPath = '')
     if ($Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Invalid GitHub repository: $Repository" }
+    if ($GhPath) {
+        # Same shape as the REST answer, so the rest of the update code does not care which channel was used.
+        $release = Invoke-GhCli -GhPath $GhPath -Arguments @('release', 'view', '--repo', $Repository, '--json', 'tagName,assets') | ConvertFrom-Json
+        return [pscustomobject]@{
+            tag_name = [string]$release.tagName
+            assets   = @($release.assets | ForEach-Object { [pscustomobject]@{ name = [string]$_.name; browser_download_url = [string]$_.url } })
+        }
+    }
     $uri = "https://api.github.com/repos/$Repository/releases/latest"
     $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = "$script:MonitorName/$script:MonitorVersion" }
     return Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 15
@@ -223,40 +281,82 @@ function Start-ReleaseUpdate {
         [Parameter(Mandatory = $true)]$Release,
         [Parameter(Mandatory = $true)][string]$Repository,
         [Parameter(Mandatory = $true)][Version]$ReleaseVersion,
-        [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard'
+        [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard',
+        [string]$GhPath = ''
     )
     $assets = Get-UpdateReleaseAssets -Release $Release -ReleaseVersion $ReleaseVersion -PackageVariant $PackageVariant
     $asset = $assets.Zip
     $checksumAsset = $assets.Checksum
-
-    $checksumResponse = Invoke-WebRequest -Uri ([string]$checksumAsset.browser_download_url) -Headers @{ 'User-Agent' = $script:MonitorName } -UseBasicParsing -TimeoutSec 15
-    $checksumText = if ($checksumResponse.Content -is [byte[]]) {
-        [Text.Encoding]::UTF8.GetString($checksumResponse.Content)
-    }
-    else {
-        [string]$checksumResponse.Content
-    }
-    $expectedHashMatch = [regex]::Match($checksumText, '(?i)\b[0-9a-f]{64}\b')
-    if (-not $expectedHashMatch.Success) { throw 'Latest release checksum is invalid or missing.' }
 
     $updater = Join-Path $PSScriptRoot 'Update-OneDriveSyncMonitor.ps1'
     if (-not (Test-Path -LiteralPath $updater)) { throw "Updater is missing: $updater" }
     $installPath = Split-Path -Parent $updater
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $tag=[string]$Release.tag_name
-    $url=[string]$asset.browser_download_url
-    $uri=$null
     if($tag -cnotmatch '^v?\d+\.\d+\.\d+$' -or $Repository -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
-       $url -match '[\s"]' -or -not [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -or
-       $uri.Scheme -ne 'https' -or $uri.Host -notin @('github.com','objects.githubusercontent.com') -or $uri.UserInfo -or
        $updater -match '[\r\n"]' -or $installPath -match '[\r\n"]' -or $powershell -match '[\r\n"]'){
         throw 'Release update arguments are unsafe.'
     }
-    $arguments='-NoProfile -ExecutionPolicy Bypass -File "{0}" -Repository "{1}" -ReleaseTag "{2}" -DownloadUrl "{3}" -ExpectedSha256 {4} -InstallPath "{5}" -MonitorPid {6} -PowerShellPath "{7}" -PackageVariant {8}' -f `
-        $updater,$Repository,$tag,$url,$expectedHashMatch.Value,$installPath,$PID,$powershell,$PackageVariant
-    Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
+
+    $stagePath = $null
+    try {
+        if ($GhPath) {
+            # The updater accepts a local package only directly inside a staging folder named like its own,
+            # and removes that folder when it finishes.
+            $stagePath = Join-Path $installPath ('.OneDriveSyncMonitor-update-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $stagePath -Force | Out-Null
+            Invoke-GhCli -GhPath $GhPath -TimeoutSeconds $script:GhDownloadTimeoutSeconds -Arguments @('release', 'download', $tag, '--repo', $Repository,
+                '--pattern', [string]$asset.name, '--pattern', [string]$checksumAsset.name, '--dir', $stagePath) | Out-Null
+            $checksumText = [IO.File]::ReadAllText((Join-Path $stagePath ([string]$checksumAsset.name)))
+            $source = '-PackagePath "{0}"' -f (Join-Path $stagePath ([string]$asset.name))
+        }
+        else {
+            $url=[string]$asset.browser_download_url
+            $uri=$null
+            if($url -match '[\s"]' -or -not [Uri]::TryCreate($url,[UriKind]::Absolute,[ref]$uri) -or
+               $uri.Scheme -ne 'https' -or $uri.Host -notin @('github.com','objects.githubusercontent.com') -or $uri.UserInfo){
+                throw 'Release update arguments are unsafe.'
+            }
+            $checksumResponse = Invoke-WebRequest -Uri ([string]$checksumAsset.browser_download_url) -Headers @{ 'User-Agent' = $script:MonitorName } -UseBasicParsing -TimeoutSec 15
+            $checksumText = if ($checksumResponse.Content -is [byte[]]) {
+                [Text.Encoding]::UTF8.GetString($checksumResponse.Content)
+            }
+            else {
+                [string]$checksumResponse.Content
+            }
+            $source = '-DownloadUrl "{0}"' -f $url
+        }
+        $expectedHashMatch = [regex]::Match($checksumText, '(?i)\b[0-9a-f]{64}\b')
+        if (-not $expectedHashMatch.Success) { throw 'Latest release checksum is invalid or missing.' }
+
+        $arguments='-NoProfile -ExecutionPolicy Bypass -File "{0}" -Repository "{1}" -ReleaseTag "{2}" {3} -ExpectedSha256 {4} -InstallPath "{5}" -MonitorPid {6} -PowerShellPath "{7}" -PackageVariant {8}' -f `
+            $updater,$Repository,$tag,$source,$expectedHashMatch.Value,$installPath,$PID,$powershell,$PackageVariant
+        Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    }
+    catch {
+        if ($stagePath) { Remove-Item -LiteralPath $stagePath -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
     Write-MonitorLog "INFO update started: current=$script:MonitorVersion target=$ReleaseVersion tag=$($Release.tag_name)"
     return $true
+}
+
+function Invoke-LatestReleaseUpdate {
+    param([Parameter(Mandatory = $true)]$Config, [string]$GhPath = '')
+    Write-MonitorLog "INFO update check via $(if ($GhPath) { 'gh' } else { 'https' })"
+    $release = Get-LatestReleaseInfo -Repository ([string]$Config.Repository) -GhPath $GhPath
+    $releaseVersion = ConvertTo-MonitorVersion -Tag ([string]$release.tag_name)
+    $currentVersion = ConvertTo-MonitorVersion -Tag $script:MonitorVersion
+    if ($null -eq $releaseVersion -or $null -eq $currentVersion) {
+        Write-MonitorLog "WARN update skipped: invalid version (current=$script:MonitorVersion, latest=$($release.tag_name))"
+        return $false
+    }
+    if ($releaseVersion -le $currentVersion) {
+        Write-MonitorLog "INFO update check: current=$script:MonitorVersion, latest=$($release.tag_name), no update"
+        return $false
+    }
+    $variant = if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'libraries\status.json') -PathType Leaf) { 'MultiLibrary' } else { 'Standard' }
+    return Start-ReleaseUpdate -Release $release -Repository ([string]$Config.Repository) -ReleaseVersion $releaseVersion -PackageVariant $variant -GhPath $GhPath
 }
 
 function Invoke-SelfUpdateCheck {
@@ -270,19 +370,16 @@ function Invoke-SelfUpdateCheck {
         return $false
     }
     try {
-        $release = Get-LatestReleaseInfo -Repository ([string]$Config.Repository)
-        $releaseVersion = ConvertTo-MonitorVersion -Tag ([string]$release.tag_name)
-        $currentVersion = ConvertTo-MonitorVersion -Tag $script:MonitorVersion
-        if ($null -eq $releaseVersion -or $null -eq $currentVersion) {
-            Write-MonitorLog "WARN update skipped: invalid version (current=$script:MonitorVersion, latest=$($release.tag_name))"
-            return $false
+        # gh gives an authenticated channel (no anonymous rate limit, works for a private repository).
+        # Any gh problem falls back to the anonymous https path in this same check.
+        $ghPath = ''
+        try { $ghPath = Get-GhCliPath }
+        catch { Write-MonitorLog "WARN update via gh unavailable; using https: $($_.Exception.Message)" }
+        if ($ghPath) {
+            try { return Invoke-LatestReleaseUpdate -Config $Config -GhPath $ghPath }
+            catch { Write-MonitorLog "WARN update via gh failed; using https: $($_.Exception.Message)" }
         }
-        if ($releaseVersion -le $currentVersion) {
-            Write-MonitorLog "INFO update check: current=$script:MonitorVersion, latest=$($release.tag_name), no update"
-            return $false
-        }
-        $variant = if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'libraries\status.json') -PathType Leaf) { 'MultiLibrary' } else { 'Standard' }
-        return Start-ReleaseUpdate -Release $release -Repository ([string]$Config.Repository) -ReleaseVersion $releaseVersion -PackageVariant $variant
+        return Invoke-LatestReleaseUpdate -Config $Config
     }
     catch {
         Write-MonitorLog "WARN update check failed: $($_.Exception.Message)"
