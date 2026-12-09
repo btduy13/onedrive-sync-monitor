@@ -236,7 +236,7 @@ function Test-LibraryReviewRequired {
         'Cloud path is a folder',
         'Cloud item is not a downloadable file',
         'Local destination parent is missing',
-        'exceeds Microsoft''s 400-character SharePoint/OneDrive URL-path limit'
+        'exceeds Microsoft''s 400-character SharePoint/OneDrive'
     )){if($ErrorText.Contains($reason)){return $true}}
     return $false
 }
@@ -267,13 +267,24 @@ function Update-LibraryReviewPaths {
     # A review item waits for a person, unless the two copies become identical (OneDrive
     # finished syncing, or someone fixed it by hand). Re-check a few each cycle, in rotation,
     # and record a baseline for the ones that now match. Different copies stay for review.
+    $resolved=0
+    # A path-limit review is re-measured: it goes back to the queue once the path fits
+    # (shortened by hand, or flagged by the old URL-encoded count before 1.7.25).
+    foreach($path in @($State.ReviewPaths)){
+        if($null -ne $State.ReviewReasons -and ([string]$State.ReviewReasons[[string]$path]).Contains('400-character') -and (Test-CloudServerPathSupported -Config $Target -RelativePath $path)){
+            $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
+            $State.ReviewReasons.Remove($path) | Out-Null
+            $State.PendingPaths=@(@($State.PendingPaths)+@($path) | Select-Object -Unique)
+            Write-CloudLog "REVIEW-REQUEUED $path (cloud path is within the 400-character limit)"
+            $resolved++
+        }
+    }
     $paths=@($State.ReviewPaths)
-    if($paths.Count -eq 0){return 0}
+    if($paths.Count -eq 0){return $resolved}
     if($null -eq $script:LibraryReviewCursor){$script:LibraryReviewCursor=@{}}
     $start=[int]$script:LibraryReviewCursor[$Folder]
     $count=[Math]::Min($MaxPaths,$paths.Count)
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $resolved=0
     for($i=0;$i -lt $count;$i++){
         if($timer.Elapsed.TotalSeconds -ge $MaxSeconds){break}
         $script:LibraryReviewCursor[$Folder]=$start+$i+1

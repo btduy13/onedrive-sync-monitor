@@ -300,11 +300,13 @@ function Get-EncodedPath {
 
 function Get-CloudServerPathLength {
     param($Config, [string]$RelativePath)
+    # Microsoft counts the decoded path from "sites/..." (no host, no leading slash):
+    # a space is one character, not "%20".
     if ([string]::IsNullOrWhiteSpace([string]$Config.LibraryWebUrl)) { return -1 }
     try {
-        $basePath = ([Uri][string]$Config.LibraryWebUrl).AbsolutePath.TrimEnd('/')
+        $basePath = [Uri]::UnescapeDataString(([Uri][string]$Config.LibraryWebUrl).AbsolutePath).Trim('/')
         if ([string]::IsNullOrWhiteSpace($basePath)) { return -1 }
-        return ($basePath + '/' + (Get-EncodedPath -RelativePath $RelativePath)).Length
+        return ($basePath + '/' + (($RelativePath -split '\\') -join '/')).Length
     }
     catch { return -1 }
 }
@@ -319,7 +321,8 @@ function Get-CloudServerPathLimitMessage {
     param($Config, [string]$RelativePath)
     $length = Get-CloudServerPathLength -Config $Config -RelativePath $RelativePath
     if ($length -lt 0) { return 'Cloud path could not be measured safely.' }
-    return "Cloud path is $length characters and exceeds Microsoft's 400-character SharePoint/OneDrive URL-path limit; shorten or move the cloud path before retrying."
+    $over = $length - 400
+    return "Cloud path is $length characters and exceeds Microsoft's 400-character SharePoint/OneDrive path limit; shorten a folder or file name in it by at least $over characters."
 }
 
 function Get-CloudResponseStatus {

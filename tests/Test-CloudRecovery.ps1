@@ -100,4 +100,31 @@ function New-HttpFailure([int]$Status) {
         $report.FilesTracked -eq 2 -and $report.PushedToday -eq 3 -and $report.PulledToday -eq 4 -and
         $report.LastTransferAction -eq 'Pushed') 'Graph failure reset saved dashboard counts.'
 }
-'PASS: 9 cloud recovery regression scenarios (no live data changed).'
+# 10. The 400-character limit counts the decoded path, as Microsoft does: a space is one character, not %20.
+& {
+    $config = @{ LibraryWebUrl = 'https://contoso.sharepoint.com/sites/Design/Shared%20Documents' }
+    Assert ((Get-CloudServerPathLength -Config $config -RelativePath ('A B' + [char]0x2013 + 'C\d e.pdf')) -eq ('sites/Design/Shared Documents/A B-C/d e.pdf').Length) 'Path length was not counted decoded.'
+    $base = 'sites/Design/Shared Documents/'.Length
+    $fits = ('x ' * 200).Substring(0, 400 - $base - 4) + '.pdf'
+    Assert (Test-CloudServerPathSupported -Config $config -RelativePath $fits) 'A 400-character decoded path with spaces was refused.'
+    $long = 'y' + $fits
+    Assert (-not (Test-CloudServerPathSupported -Config $config -RelativePath $long)) 'A 401-character path was accepted.'
+    $message = Get-CloudServerPathLimitMessage -Config $config -RelativePath $long
+    Assert ($message -like '*401 characters*at least 1 characters*' -and (Test-LibraryReviewRequired $message)) 'Path-limit message is wrong or no longer needs review.'
+}
+# 11. A review item flagged by the old URL-encoded count goes back to the queue; a really long one stays.
+& {
+    function Write-CloudLog {}
+    function Resolve-CloudLocalFilePath { param($Config, $RelativePath) return 'C:\lib\' + $RelativePath }
+    function Get-CloudLocalFileItemIfPresent { return $null }
+    $config = @{ LibraryWebUrl = 'https://contoso.sharepoint.com/sites/Design/Shared%20Documents' }
+    $fits = 'Projects ' + [char]0x2013 + ' Design\a b c.pdf'
+    $long = ('z' * 380) + '\file.pdf'
+    $oldReason = "Cloud path is 404 characters and exceeds Microsoft's 400-character SharePoint/OneDrive URL-path limit; shorten or move the cloud path before retrying."
+    $state = @{ Files = @{}; PendingPaths = @(); ReviewPaths = @($fits, $long, 'other.dgn')
+        ReviewReasons = @{ $fits = $oldReason; $long = $oldReason; 'other.dgn' = 'Local and cloud versions have no verified common baseline' } }
+    $changed = Update-LibraryReviewPaths -Target $config -State $state -Folder 'f'
+    Assert ($changed -eq 1 -and @($state.PendingPaths) -contains $fits -and @($state.ReviewPaths) -notcontains $fits -and -not $state.ReviewReasons.ContainsKey($fits)) 'Falsely flagged path was not requeued.'
+    Assert (@($state.ReviewPaths) -contains $long -and @($state.ReviewPaths) -contains 'other.dgn') 'A real review item was dropped.'
+}
+'PASS: 11 cloud recovery regression scenarios (no live data changed).'
