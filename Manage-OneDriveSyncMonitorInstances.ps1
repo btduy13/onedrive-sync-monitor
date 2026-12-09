@@ -83,6 +83,7 @@ function Stop-OneDriveMonitorInstances {
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $backupWasEnabled = $false
     $multiWasEnabled = $false
+    $removedStartup = [ordered]@{}
     if (Test-Path -LiteralPath $runKey) {
         $run = Get-ItemProperty -LiteralPath $runKey
         foreach ($entry in @(
@@ -102,6 +103,7 @@ function Stop-OneDriveMonitorInstances {
             if ($entry.Name -eq 'OneDriveCloudBackup') { $backupWasEnabled = $true }
             if ($entry.Name -eq 'OneDriveMultiLibrarySync') { $multiWasEnabled = $true }
             Remove-ItemProperty -LiteralPath $runKey -Name $entry.Name -ErrorAction Stop
+            $removedStartup[$entry.Name] = $value
         }
     }
 
@@ -112,6 +114,7 @@ function Stop-OneDriveMonitorInstances {
     }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $stopped = 0
+    $trayWasRunning = $false
     $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop)
     foreach ($process in $processes) {
         if (-not (Test-MonitorProcessIdentity -CommandLine ([string]$process.CommandLine) -MonitorPath $monitor -BackupPath $backup)) { continue }
@@ -136,9 +139,72 @@ function Stop-OneDriveMonitorInstances {
             if ([IO.Path]::GetFullPath($process.Path) -ieq $tray) {
                 Stop-Process -Id $process.Id -Force -ErrorAction Stop
                 $stopped++
+                $trayWasRunning = $true
             }
         }
         catch { Write-Warning "Could not stop tray process $($process.Id): $($_.Exception.Message)" }
     }
-    return [pscustomobject]@{ StoppedProcesses = $stopped; BackupWasEnabled = $backupWasEnabled; MultiWasEnabled = $multiWasEnabled; RemovedTask = [bool]$task }
+    return [pscustomobject]@{
+        StoppedProcesses = $stopped; BackupWasEnabled = $backupWasEnabled; MultiWasEnabled = $multiWasEnabled; RemovedTask = [bool]$task
+        PreviousTask = $task; RemovedStartup = $removedStartup; TrayWasRunning = $trayWasRunning
+    }
+}
+
+function Restore-OneDriveMonitorInstances {
+    # Best-effort undo of Stop-OneDriveMonitorInstances after a failed install or update,
+    # so a failure does not leave monitoring and sync switched off. Returns what failed.
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallPath,
+        [Parameter(Mandatory = $true)]$Previous,
+        [switch]$SkipCloudRestart
+    )
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $monitor = Join-Path $root 'OneDriveSyncMonitor.ps1'
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $failed = @()
+
+    # Sync first, so the monitor's first check does not report a stopped supervisor.
+    if (-not $SkipCloudRestart) {
+        try {
+            if ($Previous.MultiWasEnabled) { & (Join-Path $root 'MultiLibrarySync.ps1') -Enable | Out-Null }
+            elseif ($Previous.BackupWasEnabled -and (Test-Path -LiteralPath (Join-Path $root 'cloud-backup.json'))) { & (Join-Path $root 'OneDriveCloudBackup.ps1') -Enable | Out-Null }
+        }
+        catch { $failed += "sync restart: $($_.Exception.Message)" }
+    }
+
+    foreach ($name in @('OneDriveSyncMonitor', 'OneDriveSyncMonitorTray')) {
+        if (-not $Previous.RemovedStartup -or -not $Previous.RemovedStartup.Contains($name)) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+            Set-ItemProperty -LiteralPath $runKey -Name $name -Value ([string]$Previous.RemovedStartup[$name]) -ErrorAction Stop
+        }
+        catch { $failed += "startup entry ${name}: $($_.Exception.Message)" }
+    }
+
+    $task = $Previous.PreviousTask
+    try {
+        if ($task) {
+            if (-not (Get-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue)) {
+                Register-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -InputObject $task -ErrorAction Stop | Out-Null
+            }
+            Start-ScheduledTask -TaskName $task.TaskName -ErrorAction Stop
+        }
+        elseif ($Previous.RemovedStartup -and $Previous.RemovedStartup.Contains('OneDriveSyncMonitor')) {
+            $running = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { Test-MonitorScriptCommand -CommandLine ([string]$_.CommandLine) -ScriptPath $monitor })
+            if (-not $running.Count) {
+                $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitor, (Join-Path $root 'config.json')
+                Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -ErrorAction Stop | Out-Null
+            }
+        }
+    }
+    catch { $failed += "monitor restart: $($_.Exception.Message)" }
+
+    $tray = Join-Path $root 'OneDriveSyncMonitorTray.exe'
+    if ($Previous.TrayWasRunning -and (Test-Path -LiteralPath $tray -PathType Leaf) -and -not @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue).Count) {
+        try { Start-Process -FilePath $tray -WindowStyle Hidden -ErrorAction Stop | Out-Null }
+        catch { $failed += "tray restart: $($_.Exception.Message)" }
+    }
+    return $failed
 }

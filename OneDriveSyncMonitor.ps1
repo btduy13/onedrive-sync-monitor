@@ -48,6 +48,24 @@ function Ensure-ParentDirectory {
     }
 }
 
+function Read-MonitorJsonFile {
+    # The supervisor and backup engine write UTF-8 without a BOM, which Get-Content
+    # in Windows PowerShell 5.1 would decode as ANSI. They also swap files in with
+    # File.Replace, so a read can briefly fail while the file is locked.
+    param([Parameter(Mandatory = $true)][string]$Path, [int]$Attempts = 3)
+    for ($attempt = 1; ; $attempt++) {
+        try { return ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json) }
+        catch {
+            if ($attempt -ge $Attempts) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+# Supervisor states that are normal work, not a problem. Stalls are caught by the
+# CheckedUtc age check and by Library.StuckFile instead.
+$script:HealthyLibraryStatuses = @('Monitoring', 'Scanning', 'InProgress', 'Pending', 'Retrying', 'WriteVerified')
+
 function Write-MonitorLog {
     param([Parameter(Mandatory = $true)][string]$Message)
     try {
@@ -744,7 +762,8 @@ function Send-WebhookAlert {
 
     try {
         $json = $payload | ConvertTo-Json -Depth 10
-        Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json' -Body $json -TimeoutSec 15 | Out-Null
+        # Send bytes: PS 5.1 encodes a string body as ISO-8859-1, losing non-ASCII text.
+        Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 15 | Out-Null
         Write-MonitorLog "INFO webhook sent: status=$($Result.Status), reason=$Reason"
         return $true
     }
@@ -784,7 +803,7 @@ function Invoke-OneDriveCheck {
     if ($null -ne $cloudRun -and $cloudRun.OneDriveCloudBackup) {
         try {
             if (-not (Test-Path -LiteralPath $CloudStatePath)) { throw 'Cloud backup state is missing.' }
-            $cloudState = Get-Content -LiteralPath $CloudStatePath -Raw | ConvertFrom-Json
+            $cloudState = Read-MonitorJsonFile -Path $CloudStatePath
             if ($cloudState.LastFailure) { throw ('Cloud backup failed: ' + [string]$cloudState.LastFailure) }
             $lastSuccess = ConvertTo-MonitorUtcDateTime $cloudState.LastSuccessfulCycleUtc
             if ($null -eq $lastSuccess -or ([DateTime]::UtcNow - $lastSuccess).TotalMinutes -gt 15) {
@@ -803,11 +822,11 @@ function Invoke-OneDriveCheck {
     $multiRun = Get-ItemProperty -Path $cloudRunKey -Name 'OneDriveMultiLibrarySync' -ErrorAction SilentlyContinue
     if ($null -ne $multiRun -and $multiRun.OneDriveMultiLibrarySync) {
         try {
-            $multiStatus = Get-Content -LiteralPath (Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\status.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+            $multiStatus = Read-MonitorJsonFile -Path (Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\status.json')
             $lastMulti = ConvertTo-MonitorUtcDateTime $multiStatus.CheckedUtc
             if ($null -eq $lastMulti -or ([DateTime]::UtcNow-$lastMulti).TotalMinutes -gt 15) { throw 'Multi-library supervisor has no recent completed cycle.' }
             foreach ($library in @($multiStatus.Libraries)) {
-                if ($library.Status -notin @('Monitoring','Scanning')) {
+                if ([string]$library.Status -notin $script:HealthyLibraryStatuses) {
                     $issues += New-MonitorIssue -Code ('Library.'+[string]$library.Status) -Severity Warning -Account ([string]$library.Name) -Message ('Library needs attention: '+[string]$library.Status)
                 }
                 # Files the OneDrive app has left unsynced for a long time, with the likely cause.

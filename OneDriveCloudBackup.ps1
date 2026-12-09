@@ -327,9 +327,15 @@ function Get-CloudServerPathLimitMessage {
 
 function Get-CloudResponseStatus {
     param($Exception)
-    $status = $Exception.ResponseStatusCode
-    if ($null -eq $status -and $Exception.Response) { $status = $Exception.Response.StatusCode }
-    return [int]$status
+    # .NET calls made from PowerShell (HttpWebRequest.GetResponse) arrive wrapped:
+    # MethodInvocationException -> WebException. Use the first status in the chain.
+    for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        $status = $null
+        try { $status = $errorItem.ResponseStatusCode } catch { }
+        if ($null -eq $status) { try { if ($errorItem.Response) { $status = $errorItem.Response.StatusCode } } catch { } }
+        if ($null -ne $status -and [int]$status -ne 0) { return [int]$status }
+    }
+    return 0
 }
 
 function Test-CloudTransientFailure {
@@ -340,6 +346,18 @@ function Test-CloudTransientFailure {
             $errorItem.Message -match 'Persistence check failed|temporarily unavailable|A task was canceled|timed out') { return $true }
     }
     return $false
+}
+
+function Test-CloudChunkRetryable {
+    param($Exception)
+    # Upload-session chunks: retry only a server error or a timeout.
+    $status = Get-CloudResponseStatus $Exception
+    if ($status -ge 500 -and $status -le 599) { return $true }
+    if ($status -ne 0 -and $status -ne 408) { return $false }
+    for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        if ($errorItem -is [Net.WebException] -and $errorItem.Status -eq [Net.WebExceptionStatus]::Timeout) { return $true }
+    }
+    return ($status -eq 408 -or (Test-CloudTransientFailure $Exception))
 }
 
 function Find-RemoteChildByListing {
@@ -602,15 +620,16 @@ function Send-CloudFile {
     param([string]$DriveId, [string]$RelativePath, [string]$LocalPath, $RemoteItem, [switch]$ForceUploadSession, [switch]$CreateOnly)
     if($CreateOnly -and $null -ne $RemoteItem){throw 'Create-only upload cannot replace a cloud item.'}
     $parent = Split-Path -Parent $RelativePath
-    $parentId = Ensure-RemoteFolder -DriveId $DriveId -RelativeFolder $parent
+    # Only a new item is addressed through its parent folder. An update goes to the
+    # existing item ID, so it does not need one Graph lookup per folder level.
+    $parentId = if ($null -eq $RemoteItem) { Ensure-RemoteFolder -DriveId $DriveId -RelativeFolder $parent } else { '' }
     $leaf = Split-Path -Leaf $RelativePath
     $contentUri = if ($null -ne $RemoteItem) {
         'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
     }
     else {
-        'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}:/{2}:/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId), [Uri]::EscapeDataString($leaf)
         # A file created in the cloud since the remote lookup must not be silently replaced.
-        $contentUri += '?@microsoft.graph.conflictBehavior=fail'
+        'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}:/{2}:/content?@microsoft.graph.conflictBehavior=fail' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId), [Uri]::EscapeDataString($leaf)
     }
     $localItem = Get-CloudLocalFileItemIfPresent -LiteralPath $LocalPath
     if ($null -eq $localItem) { throw 'Local file disappeared before upload; retry required.' }
@@ -659,7 +678,19 @@ function Send-CloudFile {
         while ($offset -lt $length) {
             $count = $file.Read($buffer, 0, [int][Math]::Min($buffer.Length, $length - $offset))
             if ($count -le 0) { throw 'Unexpected end of local file during upload.' }
-            $response = Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
+            # A 5xx or timeout on one chunk is retried at the same byte range (3 tries in all);
+            # anything else, such as the 409 "OneDrive is uploading it" case, fails at once.
+            for ($chunkAttempt = 1; ; $chunkAttempt++) {
+                try {
+                    $response = Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
+                    break
+                }
+                catch {
+                    if ($chunkAttempt -ge 3 -or -not (Test-CloudChunkRetryable $_.Exception)) { throw }
+                    Write-CloudLog "WARN upload chunk at byte $offset of $RelativePath failed (attempt $chunkAttempt of 3); retrying: $($_.Exception.Message)"
+                    Start-Sleep -Seconds (5 * $chunkAttempt)
+                }
+            }
             $offset += $count
         }
         if (-not $response.id) { throw 'Cloud upload did not return a completed file.' }
@@ -682,6 +713,29 @@ function Get-CloudJsonSerializer {
     return $script:CloudJsonSerializer
 }
 
+function Read-CloudStateDocument {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # File.Replace makes state publication atomic, but Windows can briefly hold
+    # the destination exclusively during replacement. A short retry prevents a
+    # reader (dashboard, watcher, or repair loop) from treating that as failure.
+    $text = $null
+    $lastReadError = $null
+    for($attempt = 0; $attempt -lt 8; $attempt++) {
+        try { $text = [IO.File]::ReadAllText($Path); break }
+        catch [IO.IOException] {
+            $lastReadError = $_.Exception
+            Start-Sleep -Milliseconds (40 * ($attempt + 1))
+        }
+    }
+    if ($null -eq $text) { throw $lastReadError }
+    # JavaScriptSerializer gives plain dictionaries: for a 30,000-file state about half
+    # the memory of ConvertFrom-Json objects and three times faster to load. Entries
+    # keep dot access ($entry.ETag) because PowerShell reads dictionary keys as members.
+    $raw = (Get-CloudJsonSerializer).DeserializeObject($text)
+    if ($raw -isnot [Collections.IDictionary]) { throw [FormatException]::new("State file is not a JSON object: $Path") }
+    return $raw
+}
+
 function Read-CloudState {
     param([string]$Path = $StatePath)
     # Keep Hashtable's JSON object shape, but make path comparisons ordinal.
@@ -693,25 +747,26 @@ function Read-CloudState {
     $unsyncedSince = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $state = @{ Files = $files; HandoffSince = $handoffSince; UnsyncedSince = $unsyncedSince; PendingPaths = @(); ReviewPaths = @(); ReviewReasons = $reviewReasons; WatcherOverflow = $false; Initialized = $false; LastCycleUtc = ''; LastSuccessfulCycleUtc = ''; LastFailure = ''; LastDeliveredFailure = ''; LastTransferUtc = ''; LastTransferAction = ''; LastTransferPath = ''; LastEveningSweepUtc = ''; TransferDay = ''; PushedToday = 0; PulledToday = 0; RemoteDeltaLink = ''; RemoteDeltaNextLink = ''; SkippedStateEntries = 0 }
     if (-not (Test-Path -LiteralPath $Path)) { return $state }
-    # File.Replace makes state publication atomic, but Windows can briefly hold
-    # the destination exclusively during replacement. A short retry prevents a
-    # reader (dashboard, watcher, or repair loop) from treating that as failure.
     $raw = $null
-    $lastReadError = $null
-    for($attempt = 0; $attempt -lt 8; $attempt++) {
+    try { $raw = Read-CloudStateDocument -Path $Path }
+    catch [IO.IOException] { throw }
+    catch [UnauthorizedAccessException] { throw }
+    catch {
+        # The file was read but is not a JSON object (for example zero-filled after a
+        # power cut). Use the copy Write-CloudJsonFile kept before its last replace;
+        # a file that cannot be read at all is not replaced by an older copy.
+        $parseFailure = $_
+        $lastGood = $Path + '.last-good'
+        if (-not (Test-Path -LiteralPath $lastGood -PathType Leaf)) { throw }
+        try { $raw = Read-CloudStateDocument -Path $lastGood } catch { throw $parseFailure }
+        Write-CloudLog "WARN state file $Path is unreadable ($($parseFailure.Exception.Message)); loaded the previous copy $lastGood instead."
+        # Put the good copy back now, so the next save does not turn the damaged file into
+        # the only fallback. The damaged file is kept as <name>.corrupt for diagnosis.
         try {
-            # JavaScriptSerializer gives plain dictionaries: for a 30,000-file state about half
-            # the memory of ConvertFrom-Json objects and three times faster to load. Entries
-            # keep dot access ($entry.ETag) because PowerShell reads dictionary keys as members.
-            $raw = (Get-CloudJsonSerializer).DeserializeObject([IO.File]::ReadAllText($Path))
-            break
-        }
-        catch [IO.IOException] {
-            $lastReadError = $_.Exception
-            Start-Sleep -Milliseconds (40 * ($attempt + 1))
-        }
+            Copy-Item -LiteralPath $Path -Destination ($Path + '.corrupt') -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $lastGood -Destination $Path -Force -ErrorAction Stop
+        } catch { Write-CloudLog "WARN could not restore $Path from ${lastGood}: $($_.Exception.Message)" }
     }
-    if ($null -eq $raw) { throw $lastReadError }
     if ($raw.Files) {
         foreach ($property in $raw.Files.GetEnumerator()) {
             # A state key longer than the Windows extended-path ceiling cannot
@@ -771,6 +826,10 @@ public static class OdsmJsonWriter {
         using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
         using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), 65536)) {
             Write(writer, value, depth);
+            // Reach the disk before the file replaces the live state: after a power cut an
+            // unflushed file can survive as zeros under the state file's name.
+            writer.Flush();
+            stream.Flush(true);
         }
     }
     static void Write(TextWriter w, object value, int depth) {
@@ -866,15 +925,23 @@ function Write-CloudJsonFile {
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
     $temporary = Join-Path $parent ('.' + [IO.Path]::GetFileName($Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
     # Windows PowerShell/.NET Framework requires a non-empty backup path for
-    # File.Replace, unlike newer runtimes which accept $null.
-    $backup = $temporary + '.bak'
+    # File.Replace, unlike newer runtimes which accept $null. The replaced file is
+    # kept as <name>.last-good: Read-CloudState falls back to it if a power cut
+    # leaves the live file unreadable.
+    $backup = $Path + '.last-good'
     # Compact JSON: PowerShell 5.1 indentation made a 29,000-file state 35 MB (71% spaces);
     # compact output is about 10 MB and serializes twice as fast.
     # -Stream writes straight to the file (large state files); other files keep ConvertTo-Json.
     if ($Stream) { Initialize-CloudJsonWriter; $payload = $null } else { $payload = $Value | ConvertTo-Json -Depth $Depth -Compress }
     try {
         if ($Stream) { [OdsmJsonWriter]::WriteFile($temporary, $Value, $Depth) }
-        else { [IO.File]::WriteAllText($temporary, $payload, (New-Object Text.UTF8Encoding($false))) }
+        else {
+            # Flush to disk before the replace; an unflushed file can survive a power cut as zeros.
+            $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes([string]$payload)
+            $file = New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $file.Write($bytes, 0, $bytes.Length); $file.Flush($true) }
+            finally { $file.Dispose() }
+        }
         for($attempt = 0; $attempt -lt 5; $attempt++) {
             if([IO.File]::Exists($Path)) {
                 try {
@@ -900,7 +967,6 @@ function Write-CloudJsonFile {
         [IO.File]::Copy($temporary, $Path, $true)
     } finally {
         Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -1073,8 +1139,28 @@ function Save-CloudRemoteContent {
     }
 }
 
+function Save-CloudPrePullBackup {
+    param([Parameter(Mandatory = $true)][string]$BackupPath, [Parameter(Mandatory = $true)][string]$RelativePath)
+    # A manual "keep cloud" overwrites a local file that may hold unsynced work. Move the
+    # previous copy to a dated recovery folder; if that fails, leave it beside the file.
+    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) { return }
+    $recoveryPath = ''
+    try {
+        $recoveryRoot = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\recovery'
+        $recoveryPath = ConvertTo-CloudExtendedPath ($recoveryRoot + '\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '\' + $RelativePath.Replace('/', '\'))
+        [void][IO.Directory]::CreateDirectory($recoveryPath.Substring(0, $recoveryPath.LastIndexOf('\')))
+        [IO.File]::Move($BackupPath, $recoveryPath)
+        Write-CloudLog "RECOVERY previous local copy of $RelativePath saved to $(ConvertFrom-CloudExtendedPath $recoveryPath)"
+    }
+    catch {
+        Write-CloudLog "WARN could not move the previous local copy of $RelativePath to $(if ($recoveryPath) { ConvertFrom-CloudExtendedPath $recoveryPath } else { 'the recovery folder' }); it was left at $(ConvertFrom-CloudExtendedPath $BackupPath): $($_.Exception.Message)"
+    }
+}
+
 function Invoke-CloudPullFile {
-    param($Config, [string]$RelativePath, $RemoteItem, [string]$ExpectedSignature = '', [switch]$ReplaceCloudOnly)
+    param($Config, [string]$RelativePath, $RemoteItem, [string]$ExpectedSignature = '', [switch]$ReplaceCloudOnly,
+        # Manual "keep cloud": keep the replaced local file in the recovery folder instead of deleting it.
+        [switch]$KeepLocalBackup)
     if ($null -eq $RemoteItem -or $null -eq $RemoteItem.file) { throw 'Cloud item is not a downloadable file.' }
     $fullPath = Resolve-CloudLocalFilePath -Config $Config -RelativePath $RelativePath
     Confirm-CloudLocalParentPath -Config $Config -FullPath $fullPath -Create
@@ -1092,7 +1178,9 @@ function Invoke-CloudPullFile {
     }
     # Split-Path/Join-Path treat the extended-length \\?\ prefix as a PSDrive
     # and fail with a null "drive" for company paths beyond MAX_PATH.
-    $parentPath = $fullPath.Substring(0, $fullPath.LastIndexOf('\'))
+    # The work files add about 64 characters to the parent path, so they always use the
+    # extended-length form: a 196-247 character parent would otherwise pass MAX_PATH.
+    $parentPath = ConvertTo-CloudExtendedPath ($fullPath.Substring(0, $fullPath.LastIndexOf('\')))
     $temporary = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial'
     $backup = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.prepull-backup'
     try {
@@ -1118,7 +1206,10 @@ function Invoke-CloudPullFile {
                     throw 'Local file changed while the cloud download was in progress.'
                 }
                 [IO.File]::Replace($temporary, $fullPath, $backup)
-                if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
+                # An automatic pull only replaces a local file whose content hash equals the
+                # verified baseline, so its previous copy is already in the cloud history.
+                if ($KeepLocalBackup) { Save-CloudPrePullBackup -BackupPath $backup -RelativePath $RelativePath }
+                elseif (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
             }
         }
         else {
@@ -1208,7 +1299,7 @@ function Invoke-CloudPathRepair {
         elseif ($ResolveWith -eq 'Cloud') {
             if ($null -eq $RemoteItem) { throw 'Manual cloud resolution requires a downloadable cloud file.' }
             $expectedSignature = if ($null -ne $local) { Get-CloudLocalSignature -Item $local } else { '' }
-            $downloaded = Invoke-CloudPullFile -Config $Config -RelativePath $RelativePath -RemoteItem $RemoteItem -ExpectedSignature $expectedSignature
+            $downloaded = Invoke-CloudPullFile -Config $Config -RelativePath $RelativePath -RemoteItem $RemoteItem -ExpectedSignature $expectedSignature -KeepLocalBackup
             $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $downloaded) -RemoteItem $RemoteItem -ContentHash ((Get-CloudFileHash -LiteralPath $downloaded.FullName -Algorithm SHA256).Hash)
             $pulled++
             Write-CloudLog "MANUAL-PULLED $RelativePath"
@@ -1342,7 +1433,8 @@ function Test-CloudBidirectionalRepairEnabled {
 }
 
 function Get-CloudDeltaRelativePath {
-    param($Config, $State, $Item)
+    # IdIndex: a hashtable the caller keeps for one delta pass; the RemoteId index is built in it on first use.
+    param($Config, $State, $Item, [hashtable]$IdIndex = $null)
     $parentPath = [Uri]::UnescapeDataString([string]$Item.parentReference.path)
     $marker = $parentPath.IndexOf('root:', [StringComparison]::OrdinalIgnoreCase)
     if ($marker -ge 0 -and $Item.name) {
@@ -1351,6 +1443,22 @@ function Get-CloudDeltaRelativePath {
         try { [void](Resolve-CloudLocalFilePath -Config $Config -RelativePath $relative); return $relative } catch { Write-CloudLog "WARN ignored unsafe Graph delta path: $relative"; return '' }
     }
     if ($Item.id) {
+        if ($null -ne $IdIndex) {
+            # Graph delta items carry no parentReference.path, so nearly every item lands
+            # here. Index the state by RemoteId once per delta pass instead of scanning it
+            # per item. The first path in key order wins, as the scan below does.
+            if ($null -eq $IdIndex.ById) {
+                $byId = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($path in @($State.Files.Keys)) {
+                    $remoteId = [string]$State.Files[$path].RemoteId
+                    if ($remoteId -and -not $byId.ContainsKey($remoteId)) { $byId[$remoteId] = [string]$path }
+                }
+                $IdIndex.ById = $byId
+            }
+            $found = $null
+            if ($IdIndex.ById.TryGetValue([string]$Item.id, [ref]$found)) { return $found }
+            return ''
+        }
         foreach ($path in @($State.Files.Keys)) {
             if ([string]$State.Files[$path].RemoteId -eq [string]$Item.id) { return [string]$path }
         }
@@ -1362,17 +1470,33 @@ function Get-CloudRemoteChangedPaths {
     param($Config, [int]$MaxPages = 10, $State = $null)
     # A caller that already holds the state passes it in, so a large state is not loaded twice.
     $state = if ($null -ne $State) { $State } else { Read-CloudState }
-    $next = if ($state.RemoteDeltaNextLink) { [string]$state.RemoteDeltaNextLink } elseif ($state.RemoteDeltaLink) { [string]$state.RemoteDeltaLink } else {
-        ('https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,parentReference,lastModifiedDateTime' -f [Uri]::EscapeDataString([string]$Config.DriveId))
-    }
+    $freshDelta = 'https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,parentReference,lastModifiedDateTime' -f [Uri]::EscapeDataString([string]$Config.DriveId)
+    $fromSavedLink = [bool]($state.RemoteDeltaNextLink -or $state.RemoteDeltaLink)
+    $next = if ($state.RemoteDeltaNextLink) { [string]$state.RemoteDeltaNextLink } elseif ($state.RemoteDeltaLink) { [string]$state.RemoteDeltaLink } else { $freshDelta }
     $changed = [ordered]@{}
+    $idIndex = @{}
     for ($pageNumber = 0; $next -and $pageNumber -lt $MaxPages; $pageNumber++) {
-        $page = Invoke-CloudGraph -Method GET -Uri $next
+        try { $page = Invoke-CloudGraph -Method GET -Uri $next }
+        catch {
+            # An expired saved delta link answers 410 Gone (resyncRequired) forever. Drop the
+            # saved links and start once from a fresh delta; that pass only queues files whose
+            # eTag differs from the verified baseline. A failing fresh request still throws.
+            $status = Get-CloudResponseStatus $_.Exception
+            if (-not $fromSavedLink -or -not ($status -in @(400, 404, 410) -or
+                ("$($_.Exception.Message) $($_.ErrorDetails)" -match 'resyncRequired|Gone'))) { throw }
+            Write-CloudLog "WARN saved cloud delta link was rejected (HTTP $status); restarting the cloud change scan from a fresh delta: $($_.Exception.Message)"
+            $fromSavedLink = $false
+            $state.RemoteDeltaNextLink = ''
+            $state.RemoteDeltaLink = ''
+            $next = $freshDelta
+            $page = Invoke-CloudGraph -Method GET -Uri $next
+        }
+        $fromSavedLink = $false
         foreach ($item in @($page.value)) {
             # Ignore folders and only process known paths. Initial delta must never hydrate or bulk-copy a library.
             $isDeleted = $null -ne $item.PSObject.Properties['deleted']
             if ($null -eq $item.file -and -not $isDeleted) { continue }
-            $relative = Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item
+            $relative = Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item -IdIndex $idIndex
             if (-not $relative -or -not $state.Files.ContainsKey($relative)) { continue }
             # The first delta pass lists every file in the drive. Queue only real changes: a
             # deletion, or a cloud version (eTag) different from the verified baseline.

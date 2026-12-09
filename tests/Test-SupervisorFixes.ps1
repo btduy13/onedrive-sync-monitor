@@ -1,0 +1,212 @@
+param([string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
+$ErrorActionPreference = 'Stop'
+$testSourceRoot = $SourceRoot
+. (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+$testRoot = Join-Path $env:TEMP ('OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+
+try {
+# 1. A file path of 248+ characters carries the \\?\ prefix; the busy check must not throw on it.
+& {
+    $long = '\\?\' + $testRoot
+    foreach ($segment in 1..4) { $long += '\' + ('segment' + $segment + '-' + ('x' * 60)) }
+    [void][IO.Directory]::CreateDirectory($long)
+    $file = $long + '\drawing.dwg'
+    [IO.File]::WriteAllText($file, 'content')
+    Assert ($file.Length -ge 300) 'Test path is not long enough.'
+    $item = [pscustomobject]@{ Name = 'drawing.dwg' }
+    Assert (-not (Test-LibraryFileBusy -FullPath $file -Item $item)) 'Closed long-path file reported busy.'
+    [IO.File]::WriteAllText($long + '\~$drawing.dwg', 'owner')
+    Assert (Test-LibraryFileBusy -FullPath $file -Item $item) 'Owner file beside a long-path file was missed.'
+    [IO.File]::Delete($long + '\~$drawing.dwg')
+    $lock = [IO.File]::Open($long + '\drawing.dwl', [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { Assert (Test-LibraryFileBusy -FullPath $file -Item $item) 'Held AutoCAD lock beside a long-path file was missed.' }
+    finally { $lock.Dispose() }
+    Assert (-not (Test-LibraryFileBusy -FullPath $file -Item $item)) 'Released AutoCAD lock still reported busy.'
+}
+# 2. Requeueing 2,000 path-limit reviews against 20,000 queued files is fast and keeps order.
+& {
+    function Write-CloudLog {}
+    function Test-CloudServerPathSupported { return $true }
+    function Resolve-CloudLocalFilePath { param($Config, $RelativePath) return 'C:\nowhere\' + $RelativePath }
+    function Get-CloudLocalFileItemIfPresent { return $null }
+    $reason = "Cloud path is 404 characters and exceeds Microsoft's 400-character SharePoint/OneDrive URL-path limit; shorten or move the cloud path before retrying."
+    $pending = @(1..20000 | ForEach-Object { "queue\file$_.pdf" })
+    $reviews = New-Object 'System.Collections.Generic.List[string]'
+    $reasons = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($i in 1..2000) { $path = "review\long$i.pdf"; $reviews.Add($path); $reasons[$path] = $reason }
+    foreach ($i in 1..5) { $path = "review\other$i.dgn"; $reviews.Add($path); $reasons[$path] = 'Local and cloud versions have no verified common baseline' }
+    # One requeued path is already queued (different case): it keeps its place, no duplicate.
+    $pending += 'REVIEW\LONG7.pdf'
+    $state = @{ Files = @{}; PendingPaths = $pending; ReviewPaths = $reviews.ToArray(); ReviewReasons = $reasons }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $changed = Update-LibraryReviewPaths -Target @{} -State $state -Folder 'perf' -MaxPaths 0
+    $seconds = $timer.Elapsed.TotalSeconds
+    Assert ($seconds -lt 5) ("Requeue took $seconds seconds.")
+    Assert ($changed -eq 2000) "Requeued $changed reviews, expected 2000."
+    $expectedPending = @($pending) + @(1..2000 | Where-Object { $_ -ne 7 } | ForEach-Object { "review\long$_.pdf" })
+    Assert (@($state.PendingPaths).Count -eq $expectedPending.Count) 'Queue length differs from the old result.'
+    Assert ((@($state.PendingPaths) -join '|') -ceq ($expectedPending -join '|')) 'Queue order differs from the old result.'
+    Assert ((@($state.ReviewPaths) -join '|') -ceq ((1..5 | ForEach-Object { "review\other$_.dgn" }) -join '|')) 'Remaining review items differ.'
+    Assert ($state.ReviewReasons.Count -eq 5) 'Requeued review reasons were kept.'
+}
+# 2b. The shared list helpers and the batched gone-path removal match the old list filters.
+& {
+    $set = New-LibraryPathSet @('B', 'd')
+    Assert (((Remove-LibraryListPaths @('a', 'b', 'c', 'D', 'b') $set) -join ',') -ceq 'a,c') 'Remove helper result differs.'
+    Assert (((Add-LibraryListPaths @('a', 'b', 'a') @('B', 'c', 'c')) -join ',') -ceq 'a,b,c') 'Add helper result differs.'
+    Assert ((Remove-LibraryListPaths $null $set).Count -eq 0 -and (Add-LibraryListPaths $null @('x')).Count -eq 1) 'Helpers fail on an empty list.'
+    function Get-RemoteItem { return $null }
+    function Resolve-CloudLocalFilePath { param($Config, $RelativePath) return 'C:\odsm-test-nowhere\' + $RelativePath }
+    $state = @{ Files = @{ 'gone.dwg' = @{} }; PendingPaths = @('keep.dwg', 'gone.dwg'); ReviewPaths = @('gone.dwg', 'r.dwg'); ReviewReasons = @{ 'gone.dwg' = 'x' } }
+    $leaving = New-LibraryPathSet
+    Assert (Clear-LibraryGonePath -Target @{} -State $state -Path 'gone.dwg' -PendingRemovals $leaving) 'Gone path was not cleared.'
+    Assert ($leaving.Contains('gone.dwg') -and @($state.PendingPaths).Count -eq 2) 'Batched removal changed the queue early.'
+    Assert ((@($state.ReviewPaths) -join ',') -eq 'r.dwg' -and -not $state.Files.ContainsKey('gone.dwg') -and -not $state.ReviewReasons.ContainsKey('gone.dwg')) 'Gone path left review state behind.'
+    [void](Clear-LibraryGonePath -Target @{} -State @{ Files = @{}; PendingPaths = @('a', 'b'); ReviewPaths = @(); ReviewReasons = @{} } -Path 'a')
+}
+# 5. A lingering registry entry for an old mount point does not block the live mapping of the same library.
+& {
+    function Test-CompanyBackupSafePath { param([string]$Path, [string[]]$AccountRoots) return $Path -notlike '*Old*' }
+    $tenant = '11111111-2222-3333-4444-555555555555'
+    $url = 'https://contoso.sharepoint.com/sites/Design/Shared Documents'
+    $live = 'D:\Users\u\contoso\Design - Documents'
+    $evidence = [pscustomobject]@{
+        Accounts = @([pscustomobject]@{ UserFolder = 'D:\Users\u\OneDrive - contoso'; TenantId = $tenant; Account = 'a@contoso.com'; Scopes = @{ live = $live } })
+        Providers = @(
+            [pscustomobject]@{ UrlNamespace = $url; MountPoint = $live; ScopeId = 'live'; TenantIds = @($tenant) },
+            [pscustomobject]@{ UrlNamespace = $url; MountPoint = 'D:\Users\u\Old\Design - Documents'; ScopeId = 'old'; TenantIds = @($tenant) },
+            [pscustomobject]@{ UrlNamespace = $url; MountPoint = 'D:\Users\u\contoso\Design - Documents 1'; ScopeId = 'stale'; TenantIds = @($tenant) })
+    }
+    $rows = @(Get-SyncMappings -Evidence $evidence)
+    $liveRow = @($rows | Where-Object { $_.SourceRoot -eq $live })
+    Assert ($rows.Count -eq 3 -and $liveRow.Count -eq 1) 'Mappings were not all reported.'
+    Assert ($liveRow[0].Status -eq 'Discovered') ('Live mapping is ' + $liveRow[0].Status + ' because of a stale entry.')
+    # Two verified mappings of one library still block each other.
+    $evidence.Accounts[0].Scopes['stale'] = 'D:\Users\u\contoso\Design - Documents 1'
+    $rows = @(Get-SyncMappings -Evidence $evidence)
+    Assert (@($rows | Where-Object { $_.SourceRoot -notlike '*Old*' -and $_.Status -eq 'MappingConflict' }).Count -eq 2) 'Two verified mappings of one library were not both blocked.'
+}
+# 6. Abandoned-review checks rotate through the whole review list.
+& {
+    $script:LibraryAbandonedCursor = @{}
+    $script:seen = New-Object 'System.Collections.Generic.List[string]'
+    function Resolve-CloudLocalFilePath { param($Config, $RelativePath) return 'C:\odsm-test-nowhere\' + $RelativePath }
+    function Clear-LibraryGonePath { return $false }
+    $state = @{ ReviewPaths = @('a', 'b', 'c', 'd', 'e') }
+    $progress = { param($path) $script:seen.Add($path) }
+    foreach ($round in 1..3) { [void](Clear-LibraryAbandonedReviewPaths -Target @{} -State $state -Folder 'lib' -MaxPaths 2 -OnProgress $progress) }
+    Assert (($script:seen -join ',') -eq 'a,b,c,d,e,a') ('Abandoned check order: ' + ($script:seen -join ','))
+    [void](Clear-LibraryAbandonedReviewPaths -Target @{} -State $state -Folder 'other' -MaxPaths 1 -OnProgress $progress)
+    Assert ($script:seen[$script:seen.Count - 1] -eq 'a') 'Libraries share one abandoned-review cursor.'
+}
+# 7. Past the 2,000-file budget the queue is examined from a rotating start; priority files stay first.
+& {
+    $script:LibraryQueueCursor = @{}
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($i in 1..100) { $paths.Add("p$i.dwg") }
+    foreach ($i in 1..4900) { $paths.Add("n$i.txt") }
+    $examined = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($cycle in 1..3) {
+        $order = Get-LibraryExamineOrder -Paths $paths -PriorityCount 100 -Budget 2000 -Folder 'lib'
+        Assert ($order.Count -eq 2000) "Cycle $cycle examined $($order.Count) files."
+        Assert ((@($order[0..99]) -join ',') -eq ((1..100 | ForEach-Object { "p$_.dwg" }) -join ',')) "Cycle $cycle did not start with the priority files."
+        foreach ($path in $order) { [void]$examined.Add($path) }
+    }
+    Assert ($examined.Count -eq 5000) "Only $($examined.Count) of 5000 queued files were examined in 3 cycles."
+    $small = Get-LibraryExamineOrder -Paths @('x', 'y', 'z') -PriorityCount 1 -Budget 2000 -Folder 'lib'
+    Assert (($small -join ',') -eq 'x,y,z') 'A short queue was reordered.'
+    $script:LibraryQueueCursor = @{}
+    $first = Get-LibraryExamineOrder -Paths $paths -PriorityCount 100 -Budget 60 -Folder 'many'
+    $second = Get-LibraryExamineOrder -Paths $paths -PriorityCount 100 -Budget 60 -Folder 'many'
+    Assert ($first[0] -eq 'p1.dwg' -and $second[0] -eq 'p61.dwg' -and $second[39] -eq 'p100.dwg' -and $second[40] -eq 'p1.dwg') 'More priority files than the budget did not rotate.'
+}
+# 8 and 9. Damaged summary is treated as absent; non-ASCII names survive repeated publishing.
+& {
+    $root = Join-Path $testRoot 'status'
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $root 'status.json'), '{"Libraries":[{"Id":"other"', (New-Object Text.UTF8Encoding($false)))
+    $report = [ordered]@{ Id = 'main'; Name = 'Main'; Status = 'Monitoring'; Stage = ''; CurrentItem = ''; CheckedUtc = ''; LastProgressUtc = '' }
+    Publish-LibraryReport -Report $report -Root $root
+    $published = Read-LibraryJson (Join-Path $root 'status.json')
+    Assert (@($published.Libraries).Count -eq 1 -and $published.Libraries[0].Id -eq 'main') 'Damaged summary was not replaced.'
+    $name = 'Projects ' + [char]0x2013 + ' Design'
+    $other = [pscustomobject]@{ Id = 'other'; Name = $name; SourceRoot = 'D:\Users\u\contoso\' + $name; Status = 'Monitoring' }
+    Save-LibraryJson ([pscustomobject]@{ CheckedUtc = ''; Libraries = @($other) }) (Join-Path $root 'status.json')
+    foreach ($round in 1..5) { Publish-LibraryProgress -Report $report -Root $root -Stage 'Reviewing' -Item ('item' + $round) }
+    $published = Read-LibraryJson (Join-Path $root 'status.json')
+    $row = @($published.Libraries | Where-Object Id -eq 'other')
+    Assert ($row.Count -eq 1 -and $row[0].Name -ceq $name -and $row[0].SourceRoot -ceq $other.SourceRoot) ('Name changed after 5 rounds: ' + $row[0].Name)
+    [IO.File]::WriteAllText((Join-Path $root 'with-bom.json'), '{"Name":"' + $name + '"}', (New-Object Text.UTF8Encoding($true)))
+    Assert ((Read-LibraryJson (Join-Path $root 'with-bom.json')).Name -ceq $name) 'A file with a BOM was misread.'
+}
+# 4. The supervisor checks the stop request before its first cycle (static check: running it
+# for real would touch the live mappings).
+& {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $testSourceRoot 'MultiLibrarySync.ps1'), [ref]$tokens, [ref]$errors)
+    $loops = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] } |
+        ForEach-Object { $_.Body.Statements } | Where-Object { $_ -is [Management.Automation.Language.LoopStatementAst] })
+    Assert ($loops.Count -eq 1 -and $loops[0] -is [Management.Automation.Language.WhileStatementAst]) 'Supervisor loop is not a pre-checked while loop.'
+    Assert ($loops[0].Condition.Extent.Text -match 'Test-Path -LiteralPath \$stop' -and $loops[0].Condition.Extent.Text -match '\$Once -or \$VerifyWrite') 'Supervisor loop does not check the stop file first.'
+}
+# 3, 4 and 11. Manual actions: review-only resolve, supervisor mutex held for the whole action,
+# and -KeepSyncPaused leaves sync paused for the next file of a batch.
+& {
+    $tokens = $null; $errors = $null
+    $ui = [Management.Automation.Language.Parser]::ParseFile((Join-Path $testSourceRoot 'Manage-OneDriveSyncMonitorUi.ps1'), [ref]$tokens, [ref]$errors)
+    Assert ($errors.Count -eq 0) 'Manage-OneDriveSyncMonitorUi.ps1 does not parse.'
+    Assert ($ui.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'KeepSyncPaused') 'KeepSyncPaused parameter is missing.'
+    foreach ($function in $ui.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+        if ($function.Name -in @('Suspend-SyncForInteractiveAction', 'Resume-SyncAfterInteractiveAction', 'Assert-InteractiveReviewPath')) {
+            . ([scriptblock]::Create($function.Extent.Text))
+        }
+    }
+    # 3. Only review items can be resolved by hand.
+    $state = @{ PendingPaths = @('changed.dwg'); ReviewPaths = @('Folder\Review.dwg') }
+    Assert-InteractiveReviewPath -State $state -Path 'folder\review.dwg'
+    $failure = ''
+    try { Assert-InteractiveReviewPath -State $state -Path 'changed.dwg' } catch { $failure = $_.Exception.Message }
+    Assert ($failure -like 'File is no longer waiting for review*refresh and check it again.') 'A queued (changed) file was accepted for a manual overwrite.'
+
+    function Write-Host {}
+    function Test-MutexFree([string]$Name) {
+        $shell = [powershell]::Create()
+        [void]$shell.AddScript({
+            param($n)
+            $m = New-Object Threading.Mutex($false, $n); $got = $false
+            try { try { $got = $m.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }; if ($got) { $m.ReleaseMutex() }; $got }
+            finally { $m.Dispose() }
+        }).AddArgument($Name)
+        # BeginInvoke runs on another thread: a mutex is reentrant on the thread that holds it.
+        try { return [bool](@($shell.EndInvoke($shell.BeginInvoke()))[0]) } finally { $shell.Dispose() }
+    }
+    $script:calls = New-Object 'System.Collections.Generic.List[string]'
+    $script:registered = 'powershell.exe -File MultiLibrarySync.ps1'
+    function Get-ItemProperty { if ($script:registered) { return [pscustomobject]@{ OneDriveMultiLibrarySync = $script:registered } } }
+    $sync = { param([switch]$Disable, [switch]$Enable) if ($Disable) { $script:calls.Add('Disable'); $script:registered = '' }; if ($Enable) { $script:calls.Add('Enable' + $(if (-not (Test-MutexFree $interactiveMutexName)) { '-while-mutex-held' })); $script:registered = 'x' } }
+    $interactiveMutexName = 'Local\OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N')
+
+    # Sync running, -KeepSyncPaused: the mutex is held during the action, and the finally
+    # releases it without restarting sync.
+    Suspend-SyncForInteractiveAction
+    Assert (-not (Test-MutexFree $interactiveMutexName)) 'Supervisor mutex was released before the manual action ran.'
+    Resume-SyncAfterInteractiveAction -KeepPaused $true
+    Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released after the action.'
+    Assert (($script:calls -join ',') -eq 'Disable') ('KeepSyncPaused still restarted sync: ' + ($script:calls -join ','))
+    # Sync running, no switch: released, then sync is restarted.
+    $script:calls.Clear(); $script:registered = 'x'
+    Suspend-SyncForInteractiveAction
+    Resume-SyncAfterInteractiveAction -KeepPaused $false
+    Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released before sync restarted.'
+    Assert (($script:calls -join ',') -eq 'Disable,Enable') ('Sync was not restarted: ' + ($script:calls -join ','))
+    # Sync already paused before the action: unchanged with or without the switch.
+    $script:calls.Clear(); $script:registered = ''
+    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $true
+    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $false
+    Assert (($script:calls -join ',') -eq 'Disable,Disable') 'A paused sync was restarted by a manual action.'
+}
+}
+finally { try { [IO.Directory]::Delete('\\?\' + $testRoot, $true) } catch { } }
+'PASS: supervisor fixes (long-path busy check, batched review/queue lists, stale mapping entries, review and queue rotation, damaged and UTF-8 status files, manual action mutex/review/KeepSyncPaused).'

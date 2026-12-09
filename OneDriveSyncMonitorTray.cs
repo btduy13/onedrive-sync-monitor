@@ -78,7 +78,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         notifyIcon.DoubleClick += (s, e) => ShowDashboard();
 
         timer = new Timer { Interval = 10000 };
-        timer.Tick += (s, e) => { RefreshStatus(status); if (dashboard != null && !dashboard.IsDisposed) dashboard.RefreshData(); };
+        // A dashboard hidden while a bulk action finishes is refreshed when it is shown again.
+        timer.Tick += (s, e) => { RefreshStatus(status); if (dashboard != null && !dashboard.IsDisposed && dashboard.Visible) dashboard.RefreshData(); };
         timer.Start();
         StartMonitor();
         RefreshStatus(status);
@@ -566,6 +567,14 @@ internal sealed partial class DashboardForm : Form
             bool syncing = supervisorRunning();
             bool paused = File.Exists(Path.Combine(installPath, "libraries", "supervisor.stop"));
             pauseButton.Text = syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
+            var oversize = OversizeJsonWarning(statusPath);
+            if (oversize != null)
+            {
+                // Never parse it on the UI thread: keep the last rows and say why they are not updating.
+                SetHeadline(oversize, Color.FromArgb(255, 208, 140));
+                RefreshOperationsData();
+                return;
+            }
             var document = ReadJson(statusPath);
             object rawLibraries;
             var items = document != null && document.TryGetValue("Libraries", out rawLibraries) ? rawLibraries as IEnumerable : null;
@@ -597,7 +606,10 @@ internal sealed partial class DashboardForm : Form
                     if (progress.HasValue && DateTime.UtcNow - progress.Value > TimeSpan.FromMinutes(5)) staleProgress++;
                 }
                 else if (state == "Scanning" || state == "WriteVerified" || state == "Discovered") inProgress++;
-                int reviewCount = EffectiveReviewCount(id, Count(row, "ReviewRequired"));
+                // Parsing state.json (tens of MB) for every library froze the UI: only the selected
+                // library (or the first row, selected by default) gets the up-to-date count.
+                bool isSelected = selected != null ? string.Equals(id, selected, StringComparison.Ordinal) : total == 0;
+                int reviewCount = isSelected ? EffectiveReviewCount(id, Count(row, "ReviewRequired")) : Count(row, "ReviewRequired");
                 if (reviewCount == 0 && state == "NeedsReview") state = "Pending"; // resolved since the last cycle
                 row["ReviewRequired"] = reviewCount;
                 row["Status"] = state;

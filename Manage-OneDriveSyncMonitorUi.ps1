@@ -5,7 +5,10 @@ param(
     [string]$Value='',
     [string]$LibraryId='',
     [string]$RelativePath='',
-    [ValidateSet('LocalToCloud','CloudToLocal','KeepBoth')][string]$ConfirmDirection='LocalToCloud'
+    [ValidateSet('LocalToCloud','CloudToLocal','KeepBoth')][string]$ConfirmDirection='LocalToCloud',
+    # Set by the dashboard on every file of a bulk batch except the last: sync stays paused
+    # after this action, so the supervisor does not restart (and run a cycle) between files.
+    [switch]$KeepSyncPaused
 )
 $ErrorActionPreference='Stop'
 # The dashboard reads redirected output as UTF-8 (cloud display names can be Vietnamese).
@@ -15,6 +18,15 @@ $configPath=Join-Path $app 'config.json'
 $sync=Join-Path $app 'MultiLibrarySync.ps1'
 $monitor=Join-Path $app 'OneDriveSyncMonitor.ps1'
 $libraries=Join-Path $app 'libraries'
+$interactiveMutexName='Local\OneDriveMultiLibrarySync-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$requestedKeepPaused=[bool]$KeepSyncPaused
+
+function Read-LibraryJson {
+    param([string]$Path)
+    # Same as MultiLibrarySync.ps1: JSON files are UTF-8, often without a BOM, which
+    # Get-Content in Windows PowerShell 5.1 would read as Windows-1252.
+    return ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
 
 function Save-Preference {
     param($Config)
@@ -39,20 +51,41 @@ function Suspend-SyncForInteractiveAction {
     $run=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue
     $script:resumeSync=[bool]$run.OneDriveMultiLibrarySync
     & $sync -Disable
-    $mutexName='Local\OneDriveMultiLibrarySync-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $mutex=New-Object Threading.Mutex($false,$mutexName)
+    $mutex=New-Object Threading.Mutex($false,$interactiveMutexName)
+    $acquired=$false
     try {
-        $acquired=$false
         Write-Host 'Waiting for the current sync cycle to finish safely (up to 3 minutes)...'
         try{$acquired=$mutex.WaitOne(180000)}catch [Threading.AbandonedMutexException]{$acquired=$true}
         if(-not $acquired){throw 'The sync supervisor did not stop within 3 minutes. No manual transfer was started.'}
-        $mutex.ReleaseMutex()
-    } finally {$mutex.Dispose()}
+    } finally {if(-not $acquired){$mutex.Dispose()}}
+    # Held for the whole action and released by Resume-SyncAfterInteractiveAction on this same
+    # thread (a mutex belongs to the thread that took it). A supervisor started meanwhile (at
+    # logon or by monitor recovery) then cannot run a cycle and save state.json over this action.
+    $script:interactiveMutex=$mutex
+}
+
+function Resume-SyncAfterInteractiveAction {
+    param([bool]$KeepPaused)
+    if($script:interactiveMutex){
+        try{$script:interactiveMutex.ReleaseMutex()}catch{}
+        $script:interactiveMutex.Dispose(); $script:interactiveMutex=$null
+    }
+    # -KeepSyncPaused: the dashboard runs more files of a batch and turns sync back on itself
+    # after the last one (it read the sync state before the first file).
+    if($script:resumeSync -and -not $KeepPaused){& $sync -Enable}
+}
+
+function Assert-InteractiveReviewPath {
+    param($State,[string]$Path)
+    # Only a file still waiting for review may be resolved by hand. A file that left review
+    # because someone saved a new version (it went back to the queue) must not be overwritten
+    # by a choice made against the version shown earlier.
+    if(@($State.ReviewPaths) -notcontains $Path){throw 'File is no longer waiting for review (it changed since the list was shown); refresh and check it again.'}
 }
 
 if($Action -in @('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions')){
     if(-not(Test-Path -LiteralPath $configPath -PathType Leaf)){throw 'Monitor configuration is missing.'}
-    $config=Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+    $config=Read-LibraryJson $configPath
     if($Action -eq 'SetSyncOptions'){
         # Sync tuning from the dashboard, sent as JSON on stdin (patterns contain $ and ~).
         $options=[Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -115,7 +148,7 @@ if($Action -in @('IgnorePath','UnignorePath')){
     # enumerate it with foreach instead of wrapping it in @().
     $list=New-Object 'System.Collections.Generic.List[string]'
     if(Test-Path -LiteralPath $ignoredPath -PathType Leaf){
-        foreach($entry in (ConvertFrom-Json -InputObject (Get-Content -LiteralPath $ignoredPath -Raw))){
+        foreach($entry in (Read-LibraryJson $ignoredPath)){
             if($entry -is [string] -and $entry -and -not($list -icontains $entry)){$list.Add($entry)}
         }
     }
@@ -136,7 +169,7 @@ if($Action -eq 'CloudInfo'){
     if([string]::IsNullOrWhiteSpace($RelativePath)){throw 'Select one file.'}
     . $sync -LoadFunctionsOnly
     . (Join-Path $app 'OneDriveCloudBackup.ps1') -LoadFunctionsOnly -StatePath (Join-Path $folder 'state.json')
-    $target=Get-Content -LiteralPath (Join-Path $folder 'config.json') -Raw | ConvertFrom-Json
+    $target=Read-LibraryJson (Join-Path $folder 'config.json')
     Connect-CloudGraph -Config $target -UseCachedAuthentication
     $item=Get-RemoteItem -DriveId $target.DriveId -RelativePath $RelativePath
     if($null -eq $item){[pscustomobject]@{Exists=$false} | ConvertTo-Json -Compress; return}
@@ -168,15 +201,13 @@ if($Action -in @('SignIn','VerifyWrite','ResolveLocal','ResolveCloud','ResolveBo
         . (Join-Path $app 'OneDriveCloudBackup.ps1') -LoadFunctionsOnly -StatePath (Join-Path $folder 'state.json')
         $mapping=@(Get-SyncMappings | Where-Object { $_.Id -eq $requestedLibraryId -and $_.Status -eq 'Discovered' })
         if($mapping.Count -ne 1){throw 'The local/cloud library mapping is no longer verified.'}
-        $target=Get-Content -LiteralPath (Join-Path $folder 'config.json') -Raw | ConvertFrom-Json
+        $target=Read-LibraryJson (Join-Path $folder 'config.json')
         $resolved=Resolve-SyncLibrary $mapping[0]
         if($target.DriveId -ne $resolved.DriveId -or $target.SourceRoot -ine $resolved.SourceRoot){throw 'Configured target no longer matches the discovered library.'}
-        $permission=Get-Content -LiteralPath (Join-Path $folder 'permission.json') -Raw | ConvertFrom-Json
+        $permission=Read-LibraryJson (Join-Path $folder 'permission.json')
         if($permission.DriveId -ne $target.DriveId -or $permission.Account -ine $target.Account){throw 'Write permission for this library has not been verified.'}
         $state=Read-CloudState
-        if($requestedRelativePath -notin @($state.PendingPaths) -and $requestedRelativePath -notin @($state.ReviewPaths)){
-            throw 'The file is no longer pending or awaiting review. Refresh the dashboard.'
-        }
+        Assert-InteractiveReviewPath -State $state -Path $requestedRelativePath
         $full=Resolve-CloudLocalFilePath -Config $target -RelativePath $requestedRelativePath
         Confirm-CloudLocalParentPath -Config $target -FullPath $full
         Connect-CloudGraph -Config $target -UseCachedAuthentication
@@ -224,7 +255,8 @@ if($Action -in @('SignIn','VerifyWrite','ResolveLocal','ResolveCloud','ResolveBo
         if($result.Failed){throw ($result.Errors -join '; ')}
         Write-Host ('Manual action completed: '+$direction+' for '+$requestedRelativePath)
     } finally {
-        if($script:resumeSync){& $sync -Enable}
+        # Release the supervisor mutex first, then restart sync (unless the batch continues).
+        Resume-SyncAfterInteractiveAction -KeepPaused $requestedKeepPaused
     }
     return
 }

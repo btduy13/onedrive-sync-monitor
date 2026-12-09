@@ -1,4 +1,4 @@
-param([string]$SourceRoot=(Split-Path -Parent $PSScriptRoot))
+param([string]$SourceRoot=(Split-Path -Parent $PSScriptRoot),[string]$TrayExePath='')
 $ErrorActionPreference='Stop'
 $testSourceRoot=$SourceRoot
 . (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
@@ -45,7 +45,13 @@ $testRoot=Join-Path $env:TEMP ('OdsmProgressTest-'+[guid]::NewGuid().ToString('N
     Assert ($script:seen.Count -eq 2 -and $script:LibraryReviewCursor.test -eq 2) 'Review budget did not yield before next item.'
 }
 if($PSVersionTable.PSEdition -eq 'Desktop'){
-    $assembly=[Reflection.Assembly]::LoadFile((Join-Path $testSourceRoot 'OneDriveSyncMonitorTray.exe'))
+    # Test the current sources, not the committed exe: build to the temp folder unless an exe is given.
+    if(-not $TrayExePath){
+        New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
+        $TrayExePath=Join-Path $testRoot 'OneDriveSyncMonitorTray.exe'
+        & (Join-Path $testSourceRoot 'Build-TrayApp.ps1') -OutputPath $TrayExePath 6>$null | Out-Null
+    }
+    $assembly=[Reflection.Assembly]::LoadFile($TrayExePath)
     $type=$assembly.GetType('DashboardForm',$true)
     $method=$type.GetMethod('StatusText',[Reflection.BindingFlags]'NonPublic,Static')
     $row=[Collections.Generic.Dictionary[string,object]]::new()
@@ -105,15 +111,64 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
         $requests=New-Object Collections.Generic.List[string]
         $recorder=[Func[string,string,string]]{param($action,$extra) $requests.Add($action+$extra);if($extra -like '*file13*'){'khong hop le'}else{$null}}
         $type.GetField('reviewRequest',$instance).SetValue($form,$recorder)
+        # Sync probe: never read this machine's real Run key from a test.
+        $probeField=$type.GetField('syncEnabledProbe',$instance)
+        $probeField.SetValue($form,[Func[bool]]{$false})
+        $inFlight=$type.GetField('inFlightReviews',[Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
         $batch=[Collections.Generic.List[string]]::new()
         foreach($path in 'dir\file11.dwg','dir\file13.dwg','dir\file31.dwg'){$batch.Add($path)}
         $runBatch={param($action) $type.GetMethod('RunReviewRequests',$instance).Invoke($form,[object[]]@($action,'lib1',$batch,0,[Action[int]]{param($done)}))}
+        [void]$inFlight.Add('lib1|dir\file11.dwg')
         $summary=& $runBatch 'ResolveCloud'
-        Assert ($requests.Count -eq 3 -and @($requests | Where-Object {$_ -like 'ResolveCloud*-ConfirmDirection CloudToLocal'}).Count -eq 3) 'Bulk resolve did not send one request per file.'
+        Assert ($requests.Count -eq 3 -and @($requests | Where-Object {$_ -like 'ResolveCloud*-ConfirmDirection CloudToLocal*'}).Count -eq 3) 'Bulk resolve did not send one request per file.'
+        Assert ($requests[0] -like '* -KeepSyncPaused' -and $requests[1] -like '* -KeepSyncPaused' -and $requests[2] -notlike '*KeepSyncPaused*') "KeepSyncPaused must go with every file of a batch but the last: $($requests -join ' | ')"
         Assert ($summary -match '^.{1,12} 2 file; 1 file .+: khong hop le.$') "Unexpected bulk summary: $summary"
+        Assert ($inFlight.Count -eq 0) 'A finished batch left files marked as in progress.'
         $requests.Clear()
         [void](& $runBatch 'IgnorePath')
-        Assert ($requests.Count -eq 3 -and @($requests | Where-Object {$_ -like '*ConfirmDirection*'}).Count -eq 0) 'Bulk ignore requests were wrong.'
+        Assert ($requests.Count -eq 3 -and @($requests | Where-Object {$_ -like '*ConfirmDirection*' -or $_ -like '*KeepSyncPaused*'}).Count -eq 0) 'Bulk ignore requests were wrong.'
+
+        # Sync was on before the batch and the helpers left it off: the batch turns it on once.
+        $script:probeCalls=0
+        $probeField.SetValue($form,[Func[bool]]{$script:probeCalls++;$script:probeCalls -eq 1})
+        $requests.Clear()
+        [void](& $runBatch 'ResolveBoth')
+        Assert ($requests.Count -eq 4 -and $requests[3] -eq 'StartSync') "Sync was not turned back on after the batch: $($requests -join ' | ')"
+        $probeField.SetValue($form,[Func[bool]]{$false})
+
+        # A file whose helper is still running cannot be picked for another action.
+        $grid.ClearSelection();$grid.Rows[0].Selected=$true;$grid.Rows[1].Selected=$true
+        $busyPath=[string]$grid.Rows[0].Tag
+        [void]$inFlight.Add('lib1|'+$busyPath)
+        try {
+            $selection=@(& $selectedPaths)
+            Assert ($selection.Count -eq 1 -and $selection[0] -eq $grid.Rows[1].Tag) "An in-progress file was offered for another action: $($selection -join ',')"
+        } finally { [void]$inFlight.Remove('lib1|'+$busyPath) }
+
+        # Selected files that disappear on refresh are not replaced by a neighbour.
+        $gone=[string]$grid.Rows[3].Tag
+        $remaining=@($grid.Rows | ForEach-Object {[string]$_.Tag} | Where-Object {$_ -ne $gone})
+        $grid.ClearSelection();$grid.Rows[3].Selected=$true
+        Write-UiState $remaining
+        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        Assert ($grid.Rows.Count -eq $remaining.Count -and $grid.SelectedRows.Count -eq 0) 'Refresh selected another file after the selected one was resolved.'
+
+        # An oversized status.json is skipped with a warning instead of being parsed.
+        $statusPath=Join-Path $uiRoot 'libraries\status.json'
+        $statusText=[IO.File]::ReadAllText($statusPath)
+        $stream=[IO.File]::Open($statusPath,'Create');$stream.SetLength(51MB);$stream.Close()
+        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        $headline=$type.GetField('headline',$instance).GetValue($form)
+        Assert ($headline.Text -like 'status.json*51 MB*' -and $grid.Rows.Count -gt 0) "Oversized status.json was not skipped: $($headline.Text)"
+        [IO.File]::WriteAllText($statusPath,$statusText)
+
+        # A hung helper is killed at its timeout and reported as an error.
+        Set-Content -LiteralPath (Join-Path $uiRoot 'Manage-OneDriveSyncMonitorUi.ps1') -Value 'Start-Sleep -Seconds 60'
+        $type.GetField('reviewTimeoutMs',$instance).SetValue($form,2000)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $timeoutError=$type.GetMethod('ExecuteReviewRequest',$instance).Invoke($form,[object[]]@('ResolveCloud',' -LibraryId "lib1"'))
+        $watch.Stop()
+        Assert ($timeoutError -like '*helper*' -and $watch.Elapsed.TotalSeconds -lt 20) "Hung helper not stopped at the timeout ($([int]$watch.Elapsed.TotalSeconds) s): $timeoutError"
     } finally { $form.Dispose() }
 }
-'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions (Desktop).'
+'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions, KeepSyncPaused/sync resume, in-flight exclusion, no neighbour reselection, oversized status.json, helper timeout (Desktop).'

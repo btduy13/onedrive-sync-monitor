@@ -86,6 +86,10 @@ function Start-InstalledMonitor {
     $monitorPath=Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
     $configPath=Join-Path $InstallPath 'config.json'
     if(-not(Test-Path -LiteralPath $monitorPath -PathType Leaf) -or -not(Test-Path -LiteralPath $configPath -PathType Leaf)){return}
+    # A failed install restores the previous scheduled task itself; do not start a second monitor.
+    $running=@(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { ([string]$_.CommandLine).IndexOf($monitorPath,[StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if($running.Count){Write-UpdaterLog 'monitor already running after failed update; not starting another'; return}
     if([string]::IsNullOrWhiteSpace($PowerShellPath)){$PowerShellPath=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'}
     $restartArguments='-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitorPath,$configPath
     Start-Process -FilePath $PowerShellPath -ArgumentList $restartArguments -WorkingDirectory $InstallPath -WindowStyle Hidden | Out-Null

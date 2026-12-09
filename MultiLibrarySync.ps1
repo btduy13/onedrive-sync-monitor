@@ -41,8 +41,14 @@ function Get-SyncMappings {
             Account=($owners | Select-Object -First 1).Account; Kind=$kind; Status=$status }
     }
     $all = @($rows.Values)
-    foreach ($row in $all) {
-        foreach ($other in $all) {
+    # Only a verified mapping can block another one. A lingering registry entry for an old
+    # mount point (left after OneDrive is re-linked) is SourceUnavailable or MappingUnverified;
+    # counting it would mark the live mapping for the same URL as a conflict and never sync it.
+    # Taken before the loop, because the loop itself changes Status. A stale row keeps its own
+    # status rather than becoming a conflict.
+    $verified = @($all | Where-Object { $_.Status -eq 'Discovered' })
+    foreach ($row in $verified) {
+        foreach ($other in $verified) {
             if ($row.Id -eq $other.Id) { continue }
             if ($row.SourceRoot -ieq $other.SourceRoot -or $row.SourceRoot.StartsWith($other.SourceRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or
                 ($row.LibraryWebUrl -eq $other.LibraryWebUrl -and $row.SourceRoot -ine $other.SourceRoot)) { $row.Status='MappingConflict' }
@@ -56,6 +62,40 @@ function Save-LibraryJson {
     Write-CloudJsonFile -Value $Value -Path $Path -Depth 12
 }
 
+function Read-LibraryJson {
+    param([string]$Path)
+    # Write-CloudJsonFile writes UTF-8 without a BOM. Get-Content in Windows PowerShell 5.1
+    # reads that as Windows-1252, so an en dash or Vietnamese name comes back garbled and
+    # grows each time the text is written back. UTF8 decoding also drops a BOM if present.
+    return ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+
+function New-LibraryPathSet {
+    param([object[]]$Paths=@())
+    # Paths compare without case, like the PowerShell list operators (-ne, -contains) did.
+    $set=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach($path in $Paths){if($null -ne $path){[void]$set.Add([string]$path)}}
+    return ,$set
+}
+
+function Remove-LibraryListPaths {
+    param([object[]]$List,$Remove)
+    # One pass with a set lookup. Filtering the whole list once per removed path
+    # (@($list) -ne $path) is quadratic on a queue of tens of thousands of files.
+    $kept=New-Object 'System.Collections.Generic.List[string]'
+    foreach($path in $List){if($null -ne $path -and -not $Remove.Contains([string]$path)){$kept.Add([string]$path)}}
+    return ,$kept.ToArray()
+}
+
+function Add-LibraryListPaths {
+    param([object[]]$List,[object[]]$Add)
+    # Same result as (@($list)+@($add) | Select-Object -Unique): order kept, first copy wins.
+    $seen=New-LibraryPathSet
+    $out=New-Object 'System.Collections.Generic.List[string]'
+    foreach($path in @($List)+@($Add)){if($null -ne $path -and $seen.Add([string]$path)){$out.Add([string]$path)}}
+    return ,$out.ToArray()
+}
+
 function Publish-LibraryReport {
     param($Report,[string]$Root)
     # Called under the supervisor mutex, including foreground write verification.
@@ -64,8 +104,12 @@ function Publish-LibraryReport {
     $summaryPath=Join-Path $Root 'status.json'
     $others=@()
     if(Test-Path -LiteralPath $summaryPath){
-        $summary=Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
-        $others=@($summary.Libraries | Where-Object {$_.Id -ne $Report.Id})
+        # A damaged summary is treated as absent: it is rewritten below, and the other
+        # libraries publish their own rows again on their next cycle.
+        try{
+            $summary=Read-LibraryJson $summaryPath
+            $others=@($summary.Libraries | Where-Object {$_ -and $_.Id -ne $Report.Id})
+        }catch{$others=@()}
     }
     Save-LibraryJson ([pscustomobject]@{CheckedUtc=[DateTime]::UtcNow.ToString('o');Libraries=@($others)+@([pscustomobject]$Report)}) $summaryPath
 }
@@ -178,7 +222,7 @@ function Get-LibraryUserIgnored {
     $file=Join-Path $Folder 'ignored.json'
     if(Test-Path -LiteralPath $file -PathType Leaf){
         # Enumerate the parsed array directly: PowerShell 5.1 emits it as one pipeline object.
-        try{foreach($path in (ConvertFrom-Json -InputObject (Get-Content -LiteralPath $file -Raw -ErrorAction Stop))){if($path -is [string] -and $path){[void]$set.Add($path)}}}
+        try{foreach($path in (Read-LibraryJson $file)){if($path -is [string] -and $path){[void]$set.Add($path)}}}
         catch{}
     }
     return ,$set
@@ -260,14 +304,23 @@ function Select-LibraryMissingReports {
 }
 
 function Clear-LibraryAbandonedReviewPaths {
-    param($Target,$State,[int]$MaxPaths=10,[int]$MaxSeconds=15,[scriptblock]$OnProgress)
+    param($Target,$State,[string]$Folder='',[int]$MaxPaths=10,[int]$MaxSeconds=15,[scriptblock]$OnProgress)
     # A review item is only safe to remove when neither side contains the file.
     # This handles a short-lived test/temporary folder that was deleted by both
     # the local client and Graph after it was observed by the watcher or delta.
+    # A few are checked per cycle from a rotating start (own cursor per library), so every
+    # review item is eventually re-checked, not only the first few in the list.
     $removed=0
+    $paths=@($State.ReviewPaths)
+    if($paths.Count -eq 0){return $removed}
+    if($null -eq $script:LibraryAbandonedCursor){$script:LibraryAbandonedCursor=@{}}
+    $start=[int]$script:LibraryAbandonedCursor[$Folder] % $paths.Count
+    $count=[Math]::Min($MaxPaths,$paths.Count)
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    foreach($path in @($State.ReviewPaths | Select-Object -First $MaxPaths)){
+    for($i=0;$i -lt $count;$i++){
         if($timer.Elapsed.TotalSeconds -ge $MaxSeconds){break}
+        $script:LibraryAbandonedCursor[$Folder]=($start+$i+1) % $paths.Count
+        $path=[string]$paths[($start+$i) % $paths.Count]
         if($OnProgress){& $OnProgress $path}
         try{
             $local=Resolve-CloudLocalFilePath $Target $path
@@ -288,20 +341,30 @@ function Update-LibraryReviewPaths {
     $resolved=0
     # A path-limit review is re-measured: it goes back to the queue once the path fits
     # (shortened by hand, or flagged by the old URL-encoded count before 1.7.25).
-    foreach($path in @($State.ReviewPaths)){
-        if($null -ne $State.ReviewReasons -and ([string]$State.ReviewReasons[[string]$path]).Contains('400-character') -and (Test-CloudServerPathSupported -Config $Target -RelativePath $path)){
-            $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
-            $State.ReviewReasons.Remove($path) | Out-Null
-            $State.PendingPaths=@(@($State.PendingPaths)+@($path) | Select-Object -Unique)
-            Write-CloudLog "REVIEW-REQUEUED $path (cloud path is within the 400-character limit)"
-            $resolved++
+    # The lists are rebuilt once at the end, not once per path: thousands of requeued
+    # reviews against a long queue made that quadratic.
+    $requeued=New-Object 'System.Collections.Generic.List[string]'
+    $requeuedSet=New-LibraryPathSet
+    if($null -ne $State.ReviewReasons){
+        foreach($path in @($State.ReviewPaths)){
+            if(([string]$State.ReviewReasons[[string]$path]).Contains('400-character') -and (Test-CloudServerPathSupported -Config $Target -RelativePath $path)){
+                if($requeuedSet.Add([string]$path)){$requeued.Add([string]$path)}
+                $State.ReviewReasons.Remove($path) | Out-Null
+                Write-CloudLog "REVIEW-REQUEUED $path (cloud path is within the 400-character limit)"
+                $resolved++
+            }
         }
+    }
+    if($requeued.Count){
+        $State.ReviewPaths=Remove-LibraryListPaths $State.ReviewPaths $requeuedSet
+        $State.PendingPaths=Add-LibraryListPaths $State.PendingPaths $requeued.ToArray()
     }
     $paths=@($State.ReviewPaths)
     if($paths.Count -eq 0){return $resolved}
     if($null -eq $script:LibraryReviewCursor){$script:LibraryReviewCursor=@{}}
     $start=[int]$script:LibraryReviewCursor[$Folder]
     $count=[Math]::Min($MaxPaths,$paths.Count)
+    $cleared=New-LibraryPathSet
     $timer=[Diagnostics.Stopwatch]::StartNew()
     for($i=0;$i -lt $count;$i++){
         if($timer.Elapsed.TotalSeconds -ge $MaxSeconds){break}
@@ -320,20 +383,24 @@ function Update-LibraryReviewPaths {
             $after=Get-CloudLocalFileItemIfPresent -LiteralPath $local
             if($null -eq $after -or (Get-CloudLocalSignature $after) -ne (Get-CloudLocalSignature $item)){continue}
             $State.Files[$path]=New-CloudFileStateEntry -Signature (Get-CloudLocalSignature $item) -RemoteItem $remote -ContentHash ((Get-CloudFileHash -LiteralPath $local).Hash)
-            $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
+            [void]$cleared.Add($path)
             $State.ReviewReasons.Remove($path) | Out-Null
-            $State.PendingPaths=@(@($State.PendingPaths) -ne $path)
             Write-CloudLog "REVIEW-CLEARED $path (local and cloud copies are identical)"
             $resolved++
         }catch{
             # A Graph or file error leaves the item for the next pass.
         }
     }
+    if($cleared.Count){
+        $State.ReviewPaths=Remove-LibraryListPaths $State.ReviewPaths $cleared
+        $State.PendingPaths=Remove-LibraryListPaths $State.PendingPaths $cleared
+    }
     return $resolved
 }
 
 function Clear-LibraryGonePath {
-    param($Target,$State,[string]$Path)
+    param($Target,$State,[string]$Path,$PendingRemovals)
+    # A caller clearing many paths passes a set as PendingRemovals and filters the queue once.
     $local=Resolve-CloudLocalFilePath $Target $Path
     if(Test-Path -LiteralPath $local -PathType Leaf){return $false}
     $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $Path
@@ -342,17 +409,11 @@ function Clear-LibraryGonePath {
     # that structural event as a file leads to a permanent “Cloud path is a
     # folder” retry. Leave folder synchronization to OneDrive and discard only
     # this non-file work item.
-    if($remote -and $remote.folder){
-        $State.Files.Remove($Path) | Out-Null
-        $State.PendingPaths=@(@($State.PendingPaths) -ne $Path)
-        $State.ReviewPaths=@(@($State.ReviewPaths) -ne $Path)
-        $State.ReviewReasons.Remove($Path) | Out-Null
-        return $true
-    }
-    if($remote){return $false}
+    if($remote -and -not $remote.folder){return $false}
     $State.Files.Remove($Path) | Out-Null
-    $State.PendingPaths=@(@($State.PendingPaths) -ne $Path)
-    $State.ReviewPaths=@(@($State.ReviewPaths) -ne $Path)
+    if($null -ne $PendingRemovals){[void]$PendingRemovals.Add($Path)}
+    else{$State.PendingPaths=Remove-LibraryListPaths $State.PendingPaths (New-LibraryPathSet @($Path))}
+    if(@($State.ReviewPaths) -contains $Path){$State.ReviewPaths=Remove-LibraryListPaths $State.ReviewPaths (New-LibraryPathSet @($Path))}
     $State.ReviewReasons.Remove($Path) | Out-Null
     return $true
 }
@@ -365,13 +426,17 @@ function Clear-LibraryIgnoredPaths {
     $fingerprint=(@(if($script:LibraryUserIgnored){$script:LibraryUserIgnored | Sort-Object}) -join '|')+'#'+(@(if($script:LibrarySyncOptions){$script:LibrarySyncOptions.ExcludedPatterns}) -join '|')
     if($null -eq $script:LibraryIgnoreFingerprint){$script:LibraryIgnoreFingerprint=@{}}
     $candidates=if(-not $Folder -or $script:LibraryIgnoreFingerprint[$Folder] -cne $fingerprint){@($State.Files.Keys)+@($State.PendingPaths)+@($State.ReviewPaths)}else{@($State.PendingPaths)+@($State.ReviewPaths)}
-    $ignored=@($candidates | Where-Object {Test-LibraryIgnoredPath ([string]$_)} | Select-Object -Unique)
+    $ignoredPaths=@($candidates | Where-Object {Test-LibraryIgnoredPath ([string]$_)})
+    $ignored=New-LibraryPathSet $ignoredPaths
     if($Folder){$script:LibraryIgnoreFingerprint[$Folder]=$fingerprint}
-    foreach($path in $ignored){
-        $State.Files.Remove([string]$path) | Out-Null
-        $State.PendingPaths=@(@($State.PendingPaths) -ne $path)
-        $State.ReviewPaths=@(@($State.ReviewPaths) -ne $path)
-        $State.ReviewReasons.Remove([string]$path) | Out-Null
+    if($ignored.Count){
+        # Ignoring a folder can match thousands of queued files: filter each list once.
+        foreach($path in $ignoredPaths){
+            $State.Files.Remove([string]$path) | Out-Null
+            $State.ReviewReasons.Remove([string]$path) | Out-Null
+        }
+        $State.PendingPaths=Remove-LibraryListPaths $State.PendingPaths $ignored
+        $State.ReviewPaths=Remove-LibraryListPaths $State.ReviewPaths $ignored
     }
     return $ignored.Count
 }
@@ -443,7 +508,7 @@ function Read-LibraryScanState {
 
 function Test-LibraryInitialScanComplete {
     param([string]$Folder)
-    try { return [bool]((Get-Content -LiteralPath (Join-Path $Folder 'scan.json') -Raw -ErrorAction Stop | ConvertFrom-Json).InitialCompleted) } catch { return $false }
+    try { return [bool]((Read-LibraryJson (Join-Path $Folder 'scan.json')).InitialCompleted) } catch { return $false }
 }
 
 function Get-LibraryLocalChangedPaths {
@@ -644,7 +709,7 @@ function Get-LibrarySyncOptions {
     }
     $configPath = Join-Path (Split-Path -Parent $DataRoot) 'config.json'
     try {
-        $raw = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $raw = Read-LibraryJson $configPath
         if ($null -ne $raw.HandoffMinutes) { $options.HandoffMinutes = [Math]::Min(240, [Math]::Max(1, [int]$raw.HandoffMinutes)) }
         if ($null -ne $raw.TransferThreads) { $options.TransferThreads = [Math]::Min(8, [Math]::Max(1, [int]$raw.TransferThreads)) }
         if ($null -ne $raw.EndOfDayHour) { $options.EndOfDayHour = [Math]::Min(23, [Math]::Max(0, [int]$raw.EndOfDayHour)) }
@@ -703,6 +768,32 @@ function Get-LibraryQueueOrder {
     return $ordered.ToArray()
 }
 
+function Get-LibraryExamineOrder {
+    param($Paths, [int]$PriorityCount, [int]$Budget = 2000, [string]$Folder = '')
+    # Files still waiting for OneDrive keep their queue position, so a fixed window of the
+    # first $Budget files would examine the same files every cycle and never reach the rest.
+    # Priority files (the first $PriorityCount) still come first; whatever does not fit in
+    # the budget is visited from a rotating start, kept per library and per segment.
+    $total = [int]$Paths.Count
+    $order = New-Object 'System.Collections.Generic.List[string]'
+    if ($total -le $Budget) { foreach ($path in $Paths) { $order.Add([string]$path) }; return ,$order.ToArray() }
+    if ($null -eq $script:LibraryQueueCursor) { $script:LibraryQueueCursor = @{} }
+    $PriorityCount = [Math]::Max(0, [Math]::Min($PriorityCount, $total))
+    foreach ($segment in @(@{ Key = 'Priority'; Offset = 0; Length = $PriorityCount }, @{ Key = 'Other'; Offset = $PriorityCount; Length = $total - $PriorityCount })) {
+        $room = $Budget - $order.Count
+        if ($room -le 0 -or $segment.Length -le 0) { continue }
+        if ($segment.Length -le $room) {
+            for ($i = 0; $i -lt $segment.Length; $i++) { $order.Add([string]$Paths[$segment.Offset + $i]) }
+            continue
+        }
+        $key = $Folder + '|' + $segment.Key
+        $start = [int]$script:LibraryQueueCursor[$key] % $segment.Length
+        for ($i = 0; $i -lt $room; $i++) { $order.Add([string]$Paths[$segment.Offset + (($start + $i) % $segment.Length)]) }
+        $script:LibraryQueueCursor[$key] = ($start + $room) % $segment.Length
+    }
+    return ,$order.ToArray()
+}
+
 $script:LibraryTransferPool = $null
 $script:LibraryTransferPoolSize = 0
 
@@ -747,7 +838,7 @@ function Invoke-LibraryTransfers {
             $item = $Work[$next]; $next++
             $shell = [powershell]::Create(); $shell.RunspacePool = $pool
             [void]$shell.AddScript($worker).AddArgument($Target).AddArgument($item.Path).AddArgument($item.KnownEntry).AddArgument([bool]$item.DeferDownload)
-            [void]$running.Add([pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke(); Path = $item.Path })
+            [void]$running.Add([pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke(); Path = $item.Path; KnownEntry = $item.KnownEntry })
         }
         if ([DateTime]::UtcNow -ge $deadline) { $next = $Work.Count }
         foreach ($job in $running.ToArray()) {
@@ -755,10 +846,12 @@ function Invoke-LibraryTransfers {
             try {
                 $output = @($job.Shell.EndInvoke($job.Handle))
                 $result = $output | Where-Object { $_ -and $_.PSObject.Properties['Failed'] } | Select-Object -Last 1
-                if (-not $result) { $result = [pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): transfer worker returned no result"); Path = $job.Path; FileTracked = $false; FileEntry = $null } }
+                # A worker that failed without a result changed nothing: keep the verified
+                # baseline (FileTracked=$false would make the apply loop drop it).
+                if (-not $result) { $result = [pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): transfer worker returned no result"); Path = $job.Path; FileTracked = ($null -ne $job.KnownEntry); FileEntry = $job.KnownEntry } }
                 $results.Add($result)
             } catch {
-                $results.Add([pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): $($_.Exception.Message)"); Path = $job.Path; FileTracked = $false; FileEntry = $null })
+                $results.Add([pscustomobject]@{ Pushed = 0; Pulled = 0; Adopted = 0; Deferred = 0; Failed = 1; Errors = @("$($job.Path): $($_.Exception.Message)"); Path = $job.Path; FileTracked = ($null -ne $job.KnownEntry); FileEntry = $job.KnownEntry })
             } finally { $job.Shell.Dispose(); $running.Remove($job) }
         }
         if ($running.Count) { Start-Sleep -Milliseconds 150 }
@@ -875,18 +968,22 @@ function Test-LibraryLinkEntry {
 
 function Test-LibraryFileBusy {
     param([string]$FullPath, $Item)
+    # FullPath can carry the \\?\ long-path prefix (paths of 248+ characters). Join-Path and
+    # Test-Path cannot handle that prefix in Windows PowerShell 5.1 (Join-Path throws), so
+    # build sibling paths as strings and test them with .NET, which accepts the prefix.
+    $cut = $FullPath.LastIndexOf('\')
+    $directory = if ($cut -ge 0) { $FullPath.Substring(0, $cut) } else { '.' }
     # An Office document being edited has a "~$" owner file beside it.
-    $directory = Split-Path -Parent $FullPath
     $name = [string]$Item.Name
     foreach ($owner in @(('~$' + $name), $(if ($name.Length -gt 2) { '~$' + $name.Substring(2) }))) {
-        if ($owner -and (Test-Path -LiteralPath (Join-Path $directory $owner) -PathType Leaf)) { return $true }
+        if ($owner -and [IO.File]::Exists($directory + '\' + $owner)) { return $true }
     }
     # AutoCAD keeps a .dwl/.dwl2 lock file open beside a drawing while it is open. A lock file
     # left behind by a crash can be opened freely, so only a held lock counts.
     $base = [IO.Path]::GetFileNameWithoutExtension($name)
     foreach ($lock in @(($base + '.dwl'), ($base + '.dwl2'))) {
-        $lockPath = Join-Path $directory $lock
-        if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { continue }
+        $lockPath = $directory + '\' + $lock
+        if (-not [IO.File]::Exists($lockPath)) { continue }
         try { $stream = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $stream.Dispose() }
         catch [IO.IOException] { return $true }
         catch { }
@@ -1112,7 +1209,9 @@ function Invoke-LibraryCycle {
         # Preserve last-known counters while the potentially large state is loading.
         $previousPath=Join-Path $folder 'status.json'
         if(Test-Path -LiteralPath $previousPath){
-            $previous=Get-Content -LiteralPath $previousPath -Raw | ConvertFrom-Json
+            # A damaged status file only loses the last-known counters shown while loading.
+            $previous=$null
+            try{$previous=Read-LibraryJson $previousPath}catch{}
             foreach($field in @('FilesTracked','Pending','ReviewRequired','ScanRemainingFolders','ScanFoldersVisited','ScanEntriesVisited','InitialScanComplete','LastTransferUtc','LastTransferAction','LastTransferPath')){
                 if($null -ne $previous.$field){$report[$field]=$previous.$field}
             }
@@ -1133,7 +1232,7 @@ function Invoke-LibraryCycle {
         New-Item -ItemType Directory -Path $folder -Force | Out-Null
         $configFile=Join-Path $folder 'config.json'
         if(Test-Path $configFile){
-            $old=Get-Content $configFile -Raw | ConvertFrom-Json
+            $old=Read-LibraryJson $configFile
             if($old.DriveId -ne $target.DriveId -or $old.TenantId -ne $target.TenantId){throw 'Resolved target changed; previous state retained for review.'}
         }
         Save-LibraryJson $target $configFile
@@ -1144,7 +1243,7 @@ function Invoke-LibraryCycle {
             Save-LibraryJson (Test-LibraryWriteAccess $target $folder) $permissionFile
             $report.Status='WriteVerified'; return [pscustomobject]$report
         }
-        $permission=if(Test-Path $permissionFile){Get-Content $permissionFile -Raw | ConvertFrom-Json}else{$null}
+        $permission=if(Test-Path $permissionFile){Read-LibraryJson $permissionFile}else{$null}
         if(-not $permission -or $permission.DriveId -ne $target.DriveId -or $permission.Account -ne $target.Account -or $permission.TenantId -ne $target.TenantId){
             $report.Status='ReadVerified_WriteNotVerified'; return [pscustomobject]$report
         }
@@ -1154,7 +1253,7 @@ function Invoke-LibraryCycle {
         Publish-LibraryProgress $report $Root 'Reviewing'
         if((Clear-LibraryIgnoredPaths -State $state -Folder $folder) -gt 0){Save-CloudState $state}
         $reviewProgress={param($path) Publish-LibraryProgress $report $Root 'Reviewing' $path}
-        if((Clear-LibraryAbandonedReviewPaths -Target $target -State $state -OnProgress $reviewProgress) -gt 0){Save-CloudState $state}
+        if((Clear-LibraryAbandonedReviewPaths -Target $target -State $state -Folder $folder -OnProgress $reviewProgress) -gt 0){Save-CloudState $state}
         if((Update-LibraryReviewPaths -Target $target -State $state -Folder $folder -OnProgress $reviewProgress) -gt 0){Save-CloudState $state}
         Publish-LibraryProgress $report $Root 'ScanningLocal'
         # Discover local files for equality-only baseline acquisition; different copies stay conflicts.
@@ -1169,17 +1268,20 @@ function Invoke-LibraryCycle {
         # A library still on its first pass with little queued work gets a longer sweep, so a big
         # mostly online-only library is mapped in hours instead of most of a day.
         $firstPassIdle=@($state.PendingPaths).Count -lt 100 -and -not (Test-LibraryInitialScanComplete -Folder $folder)
+        # Files waiting for review are not queued again by the scan (a set: one lookup per path).
+        $reviewSet=New-LibraryPathSet $state.ReviewPaths
         $scanSeconds=if($stallBoost){30}elseif($firstPassIdle){25}else{8}
         if($firstPassIdle -and -not $stallBoost){$scanInitial=10000}
         if($script:LibraryScanAsync){
             # Collect what the last background scan of this library found, then start the next
             # one; it runs while this cycle transfers and the other libraries are processed.
-            $paths=@(Receive-LibraryBackgroundScan -Folder $folder | Where-Object {$_ -notin @($state.ReviewPaths)})
+            $paths=@(Receive-LibraryBackgroundScan -Folder $folder | Where-Object {-not $reviewSet.Contains([string]$_)})
             Start-LibraryBackgroundScan -Target $target -Folder $folder -State $state -Seconds $(if($stallBoost){60}else{120})
         }
         else{
-            $paths=@(Get-LibraryLocalChangedPaths -Target $target -Folder $folder -State $state -MaxEntries $scanEntries -MaxInitialEntries $scanInitial -MaxSeconds $scanSeconds | Where-Object {$_ -notin @($state.ReviewPaths)})
+            $paths=@(Get-LibraryLocalChangedPaths -Target $target -Folder $folder -State $state -MaxEntries $scanEntries -MaxInitialEntries $scanInitial -MaxSeconds $scanSeconds | Where-Object {-not $reviewSet.Contains([string]$_)})
         }
+        $reviewSet=$null
         # The delta check updates and saves this same state object, so no reload is needed.
         Publish-LibraryProgress $report $Root 'ReadingCloudChanges'
         $paths+=@(Get-CloudRemoteChangedPaths -Config $target -MaxPages 1 -State $state)
@@ -1229,6 +1331,7 @@ function Invoke-LibraryCycle {
                 default{$normalPaths.Add($candidate)}
             }
         }
+        $priorityCount=$priorityPaths.Count
         $priorityPaths.AddRange($normalPaths); $priorityPaths.AddRange($excludedPaths)
         $otherPaths=$priorityPaths; $normalPaths=$null; $excludedPaths=$null
         $evaluate={
@@ -1260,9 +1363,10 @@ function Invoke-LibraryCycle {
             if($endOfDayReady -eq 0){$state.LastEveningSweepUtc=[DateTime]::UtcNow.ToString('o')}
         }
         else{$waiting+=$endOfDayPaths.Count}
-        # Drawings and native files first, then everything else in arrival order.
-        foreach($candidate in $otherPaths){
-            if($examined -ge 2000){break}
+        # Drawings and native files first, then everything else in arrival order. At most 2000
+        # per cycle; past that the queue is visited from a rotating start, so files behind a
+        # long run of waiting files are still examined (see Get-LibraryExamineOrder).
+        foreach($candidate in (Get-LibraryExamineOrder -Paths $otherPaths -PriorityCount $priorityCount -Budget 2000 -Folder $folder)){
             $examined++
             if((& $evaluate ([string]$candidate) $false) -eq 'Wait'){$waiting++}
         }
@@ -1279,10 +1383,12 @@ function Invoke-LibraryCycle {
         # Paths whose local file is gone need one cloud lookup before any transfer; do those
         # here, then hand the rest to the parallel transfer workers.
         $work=New-Object 'System.Collections.Generic.List[object]'
+        # Paths leaving the queue here are collected and filtered out once below.
+        $leaving=New-LibraryPathSet
         foreach($path in @($ready)){
             if(([DateTime]::UtcNow-[DateTime]::Parse($report.LastProgressUtc).ToUniversalTime()).TotalSeconds -ge 5){Publish-LibraryProgress $report $Root 'PreparingQueue' $path}
-            if(-not(Test-LibraryAddressablePath $path) -or (Test-LibraryIgnoredPath $path)){$state.PendingPaths=@(@($state.PendingPaths) -ne $path);continue}
-            try{if(Clear-LibraryGonePath -Target $target -State $state -Path $path){continue}}
+            if(-not(Test-LibraryAddressablePath $path) -or (Test-LibraryIgnoredPath $path)){[void]$leaving.Add($path);continue}
+            try{if(Clear-LibraryGonePath -Target $target -State $state -Path $path -PendingRemovals $leaving){continue}}
             catch{$errors.Add("$path`: $($_.Exception.Message)");continue}
             # A file open in CAD, Office or Plant 3D is still changing; comparing it now would
             # report a false conflict. It stays queued until the application closes it.
@@ -1294,6 +1400,8 @@ function Invoke-LibraryCycle {
             $known=if($state.Files.ContainsKey($path)){$state.Files[$path]}else{$null}
             $work.Add([pscustomobject]@{Path=$path;KnownEntry=$known;DeferDownload=[bool]$deferDownload[$path]})
         }
+        if($leaving.Count){$state.PendingPaths=Remove-LibraryListPaths $state.PendingPaths $leaving}
+        $leaving=$null
         Save-CloudState $state
         Publish-LibraryProgress $report $Root 'Transferring'
         $results=Invoke-LibraryTransfers -Target $target -Work $work.ToArray() -Threads ([int]$options.TransferThreads) -BudgetSeconds 90
@@ -1305,6 +1413,10 @@ function Invoke-LibraryCycle {
         # is not a conflict goes to the back so one bad file cannot starve the queue.
         $finished=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         $requeue=New-Object 'System.Collections.Generic.List[string]'
+        # Review list changes are also collected and applied once after the loop.
+        $reviewSet=New-LibraryPathSet $state.ReviewPaths
+        $reviewLeaving=New-LibraryPathSet
+        $reviewJoining=New-Object 'System.Collections.Generic.List[string]'
         foreach($r in @($results | Where-Object {$null -ne $_})){
             $path=[string]$r.Path
             if($r.PSObject.Properties['FileTracked']){
@@ -1321,7 +1433,10 @@ function Invoke-LibraryCycle {
             if(-not $r.Failed){
                 [void]$finished.Add($path)
                 $state.HandoffSince.Remove($path) | Out-Null
-                if($state.ReviewPaths -contains $path){$state.ReviewPaths=@(@($state.ReviewPaths) -ne $path); $state.ReviewReasons.Remove($path) | Out-Null}
+                if($reviewSet.Remove($path)){
+                    if(-not $reviewJoining.Remove($path)){[void]$reviewLeaving.Add($path)}
+                    $state.ReviewReasons.Remove($path) | Out-Null
+                }
                 if($r.Pushed -gt 0 -or $r.Pulled -gt 0){
                     $state.LastTransferUtc=[DateTime]::UtcNow.ToString('o')
                     $state.LastTransferAction=if($r.Pushed -gt 0){'Pushed'}else{'Pulled'}
@@ -1337,11 +1452,14 @@ function Invoke-LibraryCycle {
             foreach($e in @($r.Errors)){$errors.Add([string]$e); if(Test-LibraryReviewRequired ([string]$e)){$reviewError=[string]$e}}
             [void]$finished.Add($path)
             if($reviewError){
-                $state.ReviewPaths=@(@($state.ReviewPaths)+@($path) | Select-Object -Unique)
+                # Already listed: keeps its place. Listed and leaving earlier in this loop: stays.
+                if($reviewSet.Add($path)){if(-not $reviewLeaving.Remove($path)){$reviewJoining.Add($path)}}
                 $state.ReviewReasons[$path]=$reviewError
             }
             else{$requeue.Add($path)}
         }
+        if($reviewLeaving.Count -or $reviewJoining.Count){$state.ReviewPaths=Add-LibraryListPaths (Remove-LibraryListPaths $state.ReviewPaths $reviewLeaving) $reviewJoining.ToArray()}
+        $reviewSet=$null; $reviewLeaving=$null; $reviewJoining=$null
         if($finished.Count){$state.PendingPaths=@(@(@($state.PendingPaths) | Where-Object {-not $finished.Contains([string]$_)})+$requeue.ToArray())}
         $finished=$null; $requeue=$null; $results=$null
         $state.LastCycleUtc=[DateTime]::UtcNow.ToString('o'); $state.LastFailure=($errors -join '; ')
@@ -1352,11 +1470,16 @@ function Invoke-LibraryCycle {
         $report.LastTransferUtc=[string]$state.LastTransferUtc; $report.LastTransferAction=[string]$state.LastTransferAction; $report.LastTransferPath=[string]$state.LastTransferPath
         $scanFile=Join-Path $folder 'scan.json'
         if(Test-Path -LiteralPath $scanFile -PathType Leaf){
-            $scan=Get-Content -LiteralPath $scanFile -Raw | ConvertFrom-Json
-            $report.InitialScanComplete=[bool]$scan.InitialCompleted
-            $report.ScanFoldersVisited=[long]$scan.InitialFoldersVisited
-            $report.ScanEntriesVisited=[long]$scan.InitialEntriesVisited
-            $report.ScanRemainingFolders=if($report.InitialScanComplete){0}else{@($scan.Queue).Count}
+            # Display counters only: a damaged scan file (the scanner recovers it) must not
+            # block the cycle after its transfers were saved.
+            $scan=$null
+            try{$scan=Read-LibraryJson $scanFile}catch{}
+            if($null -ne $scan){
+                $report.InitialScanComplete=[bool]$scan.InitialCompleted
+                $report.ScanFoldersVisited=[long]$scan.InitialFoldersVisited
+                $report.ScanEntriesVisited=[long]$scan.InitialEntriesVisited
+                $report.ScanRemainingFolders=if($report.InitialScanComplete){0}else{@($scan.Queue).Count}
+            }
         }
         $report.Error=if($state.LastFailure){$state.LastFailure}elseif($report.ReviewRequired){[string]$state.ReviewReasons[[string]$state.ReviewPaths[0]]}else{''}
         $report.Status=Get-LibraryWorkStatus -ErrorCount $errors.Count -Pending $report.Pending `
@@ -1391,7 +1514,7 @@ if($Authenticate){
     if($accounts.Count -ne 1 -or $tenants.Count -ne 1){throw 'Multiple Graph accounts or tenants need separate interactive sessions.'}
     # Use the same bundled Graph runtime as the background supervisor.
     $runtimePointer=Join-Path $PSScriptRoot 'graph-runtime.json'
-    if(Test-Path -LiteralPath $runtimePointer -PathType Leaf){Import-Module ([string](Get-Content -LiteralPath $runtimePointer -Raw | ConvertFrom-Json).ManifestPath) -ErrorAction Stop}
+    if(Test-Path -LiteralPath $runtimePointer -PathType Leaf){Import-Module ([string](Read-LibraryJson $runtimePointer).ManifestPath) -ErrorAction Stop}
     else{Import-Module Microsoft.Graph.Authentication -ErrorAction Stop}
     Connect-MgGraph -TenantId $tenants[0] -Scopes 'Files.ReadWrite.All','Sites.Read.All','Files.ReadWrite' -UseDeviceAuthentication -ContextScope CurrentUser -NoWelcome -ErrorAction Stop
     $signedIn=[string](Get-MgContext).Account
@@ -1454,7 +1577,10 @@ $watchers=@{}
 # Continuous mode scans in the background; one-shot checks stay synchronous and repeatable.
 $script:LibraryScanAsync=(-not $Once -and -not $VerifyWrite)
 try{
-    do{
+    # Check the stop request before the first cycle too: a supervisor started while a manual
+    # action holds sync paused must not run a cycle and save a stale state over that action.
+    # A one-shot check (-Once, -VerifyWrite) is that manual action, so it always runs once.
+    while($Once -or $VerifyWrite -or -not(Test-Path -LiteralPath $stop)){
         $mappings=@(Get-SyncMappings)
         if($LibraryId -and $LibraryId -notin @($mappings.Id)){throw 'Requested library is not currently mapped.'}
         if($VerifyWrite){$mappings=@($mappings | Where-Object Id -eq $LibraryId)}
@@ -1465,8 +1591,10 @@ try{
                 $eventReport=[ordered]@{Id=$mapping.Id;Name=$mapping.Name;SourceRoot=$mapping.SourceRoot;LibraryWebUrl=$mapping.LibraryWebUrl;Error=''}
                 $eventStatus=Join-Path (Join-Path $DataRoot $mapping.Id) 'status.json'
                 if(Test-Path -LiteralPath $eventStatus){
-                    $eventPrevious=Get-Content -LiteralPath $eventStatus -Raw | ConvertFrom-Json
-                    foreach($property in $eventPrevious.PSObject.Properties){$eventReport[$property.Name]=$property.Value}
+                    # A damaged status file is treated as absent; it must not stop the supervisor.
+                    $eventPrevious=$null
+                    try{$eventPrevious=Read-LibraryJson $eventStatus}catch{}
+                    if($null -ne $eventPrevious){foreach($property in $eventPrevious.PSObject.Properties){$eventReport[$property.Name]=$property.Value}}
                 }
                 $eventReport.Error=''
                 Publish-LibraryProgress $eventReport $DataRoot 'ReadingEvents'
@@ -1478,7 +1606,7 @@ try{
         $priorStatus=Join-Path $DataRoot 'status.json'
         $priorLibraries=@()
         if(-not $VerifyWrite -and (Test-Path -LiteralPath $priorStatus)){
-            try{$priorLibraries=@((Get-Content -LiteralPath $priorStatus -Raw | ConvertFrom-Json).Libraries)}catch{$priorLibraries=@()}
+            try{$priorLibraries=@((Read-LibraryJson $priorStatus).Libraries)}catch{$priorLibraries=@()}
         }
         $missing=@(Select-LibraryMissingReports -Prior $priorLibraries -Mappings $mappings)
         $reports=@()
@@ -1497,8 +1625,8 @@ try{
         if($Once -or $VerifyWrite){$reports; break}
         Clear-LibraryMemory
         $cyclePause=if(@($reports | Where-Object {$_.Status -in @('Scanning','Pending','Retrying','NeedsReview')}).Count -gt 0){15}else{30}
-        for($i=0;$i -lt $cyclePause -and -not(Test-Path $stop);$i++){Start-Sleep -Seconds 1}
-    }while(-not(Test-Path $stop))
+        for($i=0;$i -lt $cyclePause -and -not(Test-Path -LiteralPath $stop);$i++){Start-Sleep -Seconds 1}
+    }
 } catch {
     # A hidden background PowerShell window otherwise loses its terminating
     # exception. Persist a compact fault record so the monitor can report the

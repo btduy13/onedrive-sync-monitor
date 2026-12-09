@@ -20,8 +20,15 @@ internal sealed partial class DashboardForm
     private Button keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal;
     private string reviewLibraryId;
     private bool reviewRestoring, reviewBusy;
+    // Test hooks: replace the helper call and the "is sync enabled" probe.
     private Func<string, string, string> reviewRequest = null;
+    private Func<bool> syncEnabledProbe = null;
+    private int reviewTimeoutMs = 30 * 60 * 1000;
     private readonly Dictionary<string, string> cloudInfo = new Dictionary<string, string>();
+    // Files with a helper still running ("libraryId|path"). Static so a dashboard reopened
+    // while a batch or a PowerShell window is still working cannot submit the same file again.
+    private static readonly HashSet<string> inFlightReviews = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<Process> visibleHelpers = new List<Process>();
 
     // Queue tab.
     private TabPage queueTab, logTab, settingsTab;
@@ -239,12 +246,36 @@ internal sealed partial class DashboardForm
 
     // ---- JSON and path helpers -------------------------------------------------
 
+    // A runaway writer once produced a 1.28 GB status.json; parsing that on the UI thread every
+    // 10 seconds froze the window and ran out of memory. Oversized files are skipped instead.
+    private const long JsonSizeLimit = 50L * 1024 * 1024;
+    private const long StateJsonSizeLimit = 400L * 1024 * 1024;
+
+    // Returns a short warning when the file is too large to read safely, otherwise null.
+    private static string OversizeJsonWarning(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return null;
+            long limit = string.Equals(info.Name, "state.json", StringComparison.OrdinalIgnoreCase) ? StateJsonSizeLimit : JsonSizeLimit;
+            if (info.Length <= limit) return null;
+            return info.Name + " quá lớn (" + (info.Length / (1024 * 1024)).ToString("N0") + " MB) — đang chờ supervisor ghi lại.";
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (NotSupportedException) { return null; }
+    }
+
     private object ReadJsonValue(string path)
     {
         if (!File.Exists(path)) return null;
+        if (OversizeJsonWarning(path) != null) return null;
         // PowerShell rewrites these files while the UI polls them: a torn file or sharing
         // violation must read as "no data this tick", not crash the tray on a UI click.
         try { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(path)); }
+        catch (OutOfMemoryException) { return null; }
         catch (IOException) { return null; }
         catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
@@ -279,12 +310,15 @@ internal sealed partial class DashboardForm
             state = ReadJson(path);
         }
         if (state == null) return hasCached ? cached.Value : null;
+        // state.json can be tens of MB: keep only the library being looked at in memory.
+        if (!stateCache.ContainsKey(id)) stateCache.Clear();
         stateCache[id] = new KeyValuePair<DateTime, IDictionary<string, object>>(stamp, state);
         return state;
     }
 
     // status.json is only rewritten when a library finishes its cycle, which can take minutes.
     // A manual resolve or ignore changes state.json/ignored.json immediately, so count from those.
+    // Only called for the selected library: parsing every library's state.json froze the UI.
     private int EffectiveReviewCount(string id, int reported)
     {
         if (reported <= 0) return reported;
@@ -466,10 +500,9 @@ internal sealed partial class DashboardForm
         if (reviewGrid == null) return;
         var id = SelectedId();
         bool sameLibrary = id != null && id == reviewLibraryId;
-        var keepSelected = new HashSet<string>(sameLibrary ? SelectedReviewPaths() : new List<string>(), StringComparer.Ordinal);
+        var keepSelected = new HashSet<string>(sameLibrary ? SelectedRowPaths() : new List<string>(), StringComparer.Ordinal);
         var currentRow = sameLibrary ? reviewGrid.CurrentRow : null;
         var keepCurrent = currentRow == null ? null : currentRow.Tag as string;
-        int currentIndex = currentRow == null ? 0 : currentRow.Index;
         int firstIndex = sameLibrary && reviewGrid.Rows.Count > 0 ? reviewGrid.FirstDisplayedScrollingRowIndex : -1;
         var keepFirst = firstIndex >= 0 && firstIndex < reviewGrid.Rows.Count ? reviewGrid.Rows[firstIndex].Tag as string : null;
         reviewRestoring = true;
@@ -487,11 +520,15 @@ internal sealed partial class DashboardForm
             {
                 object reason = null;
                 if (reasons != null) reasons.TryGetValue(path, out reason);
-                int index = reviewGrid.Rows.Add(Leaf(path), Folder(path), FriendlyReason(Convert.ToString(reason)));
+                bool busy = IsInFlight(id, path);
+                int index = reviewGrid.Rows.Add(Leaf(path), Folder(path), busy ? "Đang xử lý…" : FriendlyReason(Convert.ToString(reason)));
                 reviewGrid.Rows[index].Tag = path;
                 reviewGrid.Rows[index].Cells[2].ToolTipText = Convert.ToString(reason);
+                if (busy) reviewGrid.Rows[index].DefaultCellStyle.ForeColor = Color.Gray;
             }
-            reviewTitle.Text = reviewGrid.Rows.Count == 0 ? "Không có file cần xử lý" : "File cần xử lý (" + reviewGrid.Rows.Count + ")";
+            var stateWarning = state == null ? OversizeJsonWarning(Path.Combine(installPath, "libraries", id, "state.json")) : null;
+            reviewTitle.Text = stateWarning != null ? stateWarning :
+                reviewGrid.Rows.Count == 0 ? "Không có file cần xử lý" : "File cần xử lý (" + reviewGrid.Rows.Count + ")";
             // Rows were rebuilt, so put back what the operator had: same files selected, same current row, same first visible row.
             DataGridViewRow current = null, first = null;
             foreach (DataGridViewRow row in reviewGrid.Rows)
@@ -503,8 +540,10 @@ internal sealed partial class DashboardForm
             reviewGrid.ClearSelection();
             foreach (DataGridViewRow row in reviewGrid.Rows)
                 if (keepSelected.Contains(row.Tag as string)) row.Selected = true;
-            if (reviewGrid.SelectedRows.Count == 0 && reviewGrid.Rows.Count > 0 && (!sameLibrary || keepSelected.Count > 0))
-                reviewGrid.Rows[sameLibrary ? Math.Min(currentIndex, reviewGrid.Rows.Count - 1) : 0].Selected = true;
+            // Only a newly shown library gets a default selection. If the selected files were
+            // resolved meanwhile, select nothing rather than a neighbour the user never chose.
+            if (reviewGrid.SelectedRows.Count == 0 && reviewGrid.Rows.Count > 0 && !sameLibrary)
+                reviewGrid.Rows[0].Selected = true;
             int scrollTo = first != null ? first.Index : Math.Min(firstIndex, reviewGrid.Rows.Count - 1);
             if (scrollTo >= 0) try { reviewGrid.FirstDisplayedScrollingRowIndex = scrollTo; } catch (InvalidOperationException) { }
         }
@@ -513,9 +552,47 @@ internal sealed partial class DashboardForm
         ShowComparison();
     }
 
-    private List<string> SelectedReviewPaths()
+    private List<string> SelectedRowPaths()
     {
         return reviewGrid.Rows.Cast<DataGridViewRow>().Where(r => r.Selected).Select(r => r.Tag as string).Where(p => p != null).ToList();
+    }
+
+    // Selected files the user can act on: files whose helper is still running are left out.
+    private List<string> SelectedReviewPaths()
+    {
+        var id = reviewLibraryId;
+        return SelectedRowPaths().Where(p => id == null || !IsInFlight(id, p)).ToList();
+    }
+
+    private static string InFlightKey(string id, string path) { return id + "|" + path; }
+
+    private static bool IsInFlight(string id, string path)
+    {
+        lock (inFlightReviews) return inFlightReviews.Contains(InFlightKey(id, path));
+    }
+
+    private static int InFlightCount()
+    {
+        lock (inFlightReviews) return inFlightReviews.Count;
+    }
+
+    private static void MarkInFlight(string id, IEnumerable<string> paths)
+    {
+        lock (inFlightReviews) foreach (var path in paths) inFlightReviews.Add(InFlightKey(id, path));
+    }
+
+    private static void ClearInFlight(string id, string path)
+    {
+        lock (inFlightReviews) inFlightReviews.Remove(InFlightKey(id, path));
+    }
+
+    // Marshal work from a helper thread back to the form. The form may have been closed and
+    // disposed meanwhile (the batch keeps running): then the update is simply dropped.
+    private void PostToUi(Action action)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        try { BeginInvoke(action); }
+        catch (InvalidOperationException) { } // includes ObjectDisposedException
     }
 
     private void ShowComparison()
@@ -527,6 +604,7 @@ internal sealed partial class DashboardForm
         foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton }) b.Enabled = any;
         cloudInfoButton.Enabled = openReviewLocal.Enabled = any && paths.Count == 1;
         if (reviewBusy) return;
+        if (paths.Count == 0 && id != null && reviewGrid.SelectedRows.Count > 0) { compareText.Text = "File đã chọn đang được xử lý. Chờ xong rồi bấm Làm mới."; return; }
         if (paths.Count == 0) { compareText.Text = "Chọn một file để so sánh bản máy và bản cloud."; return; }
         if (paths.Count > 1) { compareText.Text = "Đã chọn " + paths.Count + " file. Nút bên dưới áp dụng cho tất cả file đã chọn."; return; }
         var path = paths[0];
@@ -551,6 +629,8 @@ internal sealed partial class DashboardForm
         try
         {
             var state = LibraryState(id);
+            var stateWarning = state == null ? OversizeJsonWarning(Path.Combine(installPath, "libraries", id, "state.json")) : null;
+            if (stateWarning != null) { queueSummary.Text = stateWarning; return; }
             object pendingRaw, reviewRaw, filesRaw;
             var pending = state != null && state.TryGetValue("PendingPaths", out pendingRaw) ? StringList(pendingRaw) : new List<string>();
             var review = new HashSet<string>(state != null && state.TryGetValue("ReviewPaths", out reviewRaw) ? StringList(reviewRaw) : new List<string>(), StringComparer.OrdinalIgnoreCase);
@@ -614,7 +694,7 @@ internal sealed partial class DashboardForm
         var id = SelectedId(); var paths = SelectedReviewPaths();
         if (id == null || paths.Count == 0 || reviewBusy) { MessageBox.Show("Chọn một file cần xử lý trước."); return; }
         bool many = paths.Count > 1;
-        var subject = many ? paths.Count + " file đã chọn" : paths[0];
+        var subject = many ? paths.Count + " file đã chọn:\n" + FileListText(paths) : paths[0];
         string message;
         if (action == "ResolveBoth")
             message = "Giữ cả hai bản của:\n" + subject + "\n\nBản trên máy được đổi tên thành \"" +
@@ -635,7 +715,7 @@ internal sealed partial class DashboardForm
         var id = SelectedId(); var paths = SelectedReviewPaths();
         if (id == null || paths.Count == 0 || reviewBusy) return;
         bool many = paths.Count > 1;
-        if (MessageBox.Show((many ? "Bỏ qua " + paths.Count + " file đã chọn?" : "Bỏ qua file này?\n" + paths[0]) +
+        if (MessageBox.Show((many ? "Bỏ qua " + paths.Count + " file đã chọn?\n" + FileListText(paths) : "Bỏ qua file này?\n" + paths[0]) +
             "\n\nApp sẽ không đồng bộ " + (many ? "các file này" : "file này") + " nữa (cả hai bản giữ nguyên). Có thể đồng bộ lại trong Cài đặt → Danh sách bỏ qua.",
             "Bỏ qua file", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if (many) RunReviewBatch("IgnorePath", id, paths);
@@ -649,20 +729,65 @@ internal sealed partial class DashboardForm
 
     private static string ReviewRequestArgs(string action, string id, string path)
     {
-        return " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path) + (action == "IgnorePath" ? "" : " -ConfirmDirection " + ConfirmDirectionFor(action));
+        return ReviewRequestArgs(action, id, path, false);
+    }
+
+    private static string ReviewRequestArgs(string action, string id, string path, bool keepSyncPaused)
+    {
+        return " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path) + (action == "IgnorePath" ? "" : " -ConfirmDirection " + ConfirmDirectionFor(action)) +
+            (keepSyncPaused ? " -KeepSyncPaused" : "");
+    }
+
+    // Resolve actions stop the supervisor for the transfer and turn it back on when done.
+    private static bool PausesSync(string action)
+    {
+        return action == "ResolveLocal" || action == "ResolveCloud" || action == "ResolveBoth";
+    }
+
+    // Same test the helper uses to decide whether to turn sync back on: the per-user Run entry.
+    private bool SyncEnabled()
+    {
+        if (syncEnabledProbe != null) return syncEnabledProbe();
+        try
+        {
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                return key != null && key.GetValue("OneDriveMultiLibrarySync") != null;
+        }
+        catch (System.Security.SecurityException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (IOException) { return false; }
+    }
+
+    private static string FileListText(List<string> paths)
+    {
+        var text = string.Join("\n", paths.Take(10).Select(p => "  • " + Leaf(p)));
+        return paths.Count > 10 ? text + "\n  +" + (paths.Count - 10) + " file khác" : text;
+    }
+
+    // Closing the window mid-batch must not strand the batch: hide instead, so it finishes and reports.
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing && reviewBusy)
+        {
+            e.Cancel = true;
+            if (MessageBox.Show("Đang xử lý " + InFlightCount() + " file. Đóng cửa sổ vẫn tiếp tục chạy nền?", "OneDrive Sync Monitor",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) Hide();
+        }
+        base.OnFormClosing(e);
     }
 
     // One helper process per selected file, run hidden one after another so a failure on one file never stops the rest.
     private void RunReviewBatch(string action, string id, List<string> paths)
     {
         var needsLocal = action == "ResolveLocal" || action == "ResolveBoth";
-        var todo = needsLocal ? paths.Where(p => LocalFile(id, p) != null).ToList() : paths;
+        var todo = needsLocal ? paths.Where(p => LocalFile(id, p) != null).ToList() : paths.ToList();
         int skipped = paths.Count - todo.Count;
+        MarkInFlight(id, todo);
         reviewBusy = true;
         ShowComparison();
         compareText.Text = "Đang xử lý " + todo.Count + " file…";
-        Action<int> progress = done => BeginInvoke(new Action(() => { if (reviewBusy) compareText.Text = "Đang xử lý " + done + "/" + todo.Count + " file…"; }));
-        Task.Factory.StartNew(() => RunReviewRequests(action, id, todo, skipped, progress))
+        Action<int> progress = done => PostToUi(() => { if (reviewBusy) compareText.Text = "Đang xử lý " + done + "/" + todo.Count + " file…"; });
+        Task.Factory.StartNew(() => RunReviewRequests(action, id, todo, skipped, progress), TaskCreationOptions.LongRunning)
             .ContinueWith(t =>
             {
                 reviewBusy = false;
@@ -676,22 +801,46 @@ internal sealed partial class DashboardForm
     private string RunReviewRequests(string action, string id, List<string> paths, int skipped, Action<int> progress)
     {
         var run = reviewRequest ?? ExecuteReviewRequest;
+        bool pausesSync = PausesSync(action);
+        // Read before the first helper turns sync off: later helpers find it off and would not turn it back on.
+        bool resumeSync = pausesSync && SyncEnabled();
         int ok = 0, failed = skipped;
         var reasons = new List<string>();
         if (skipped > 0) reasons.Add("không có bản trên máy");
-        foreach (var path in paths)
+        string syncNote = "";
+        try
         {
-            var error = run(action, ReviewRequestArgs(action, id, path));
-            if (string.IsNullOrEmpty(error)) ok++; else { failed++; if (!reasons.Contains(error)) reasons.Add(error); }
-            progress(ok + failed - skipped);
+            for (int i = 0; i < paths.Count; i++)
+            {
+                var path = paths[i];
+                string error;
+                // Every helper but the last leaves sync paused, so the supervisor is not restarted
+                // (and waited for, up to 3 minutes) between two files of the same batch.
+                try { error = run(action, ReviewRequestArgs(action, id, path, pausesSync && i < paths.Count - 1)); }
+                finally { ClearInFlight(id, path); }
+                if (string.IsNullOrEmpty(error)) ok++; else { failed++; if (!reasons.Contains(error)) reasons.Add(error); }
+                try { progress(ok + failed - skipped); }
+                catch (InvalidOperationException) { }
+            }
+        }
+        finally
+        {
+            foreach (var path in paths) ClearInFlight(id, path);
+            // A batch that stopped early, or a helper killed on timeout (its cleanup never ran),
+            // leaves sync off: turn it back on once if it was on before the batch.
+            if (resumeSync && !SyncEnabled())
+            {
+                var error = run("StartSync", "");
+                if (!string.IsNullOrEmpty(error)) syncNote = " Đồng bộ vẫn đang tạm dừng (" + error + ") — bấm Tiếp tục đồng bộ.";
+            }
         }
         return "Đã xử lý " + ok + " file" +
-            (failed > 0 ? "; " + failed + " file không áp dụng được: " + string.Join("; ", reasons.Take(3)) : "") + ".";
+            (failed > 0 ? "; " + failed + " file không áp dụng được: " + string.Join("; ", reasons.Take(3)) : "") + "." + syncNote;
     }
 
     private string ExecuteReviewRequest(string action, string extra)
     {
-        try { RunCapture(action, extra, 30 * 60 * 1000); return null; }
+        try { RunCapture(action, extra, action == "StartSync" ? 60000 : reviewTimeoutMs); return null; }
         catch (Exception ex)
         {
             var reason = Regex.Replace(ex.Message.Trim().Split('\n')[0].Trim(), @"^.*\.ps1\s*:\s*", "");
@@ -760,17 +909,29 @@ internal sealed partial class DashboardForm
               StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
     }
 
-    // Runs a helper action off the UI thread's message pump concerns: output is read before
-    // waiting so a chatty child cannot fill its pipe and deadlock.
+    // Runs a helper action (call it off the UI thread). Both pipes are drained asynchronously so a
+    // chatty child cannot fill one and deadlock, and so the timeout really applies: a synchronous
+    // ReadToEnd would block until the helper exits, however long that takes.
     private string RunCapture(string action, string extra, int timeoutMs = 60000)
     {
         var start = ActionProcess(action, extra);
         using (var process = Process.Start(start))
         {
             var errorTask = process.StandardError.ReadToEndAsync();
-            var output = process.StandardOutput.ReadToEnd();
-            if (!process.WaitForExit(timeoutMs)) { try { process.Kill(); } catch { } throw new TimeoutException("Quá " + (timeoutMs / 60000 > 1 ? timeoutMs / 60000 + " phút." : timeoutMs / 1000 + " giây.")); }
-            if (process.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(errorTask.Result) ? output : errorTask.Result);
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(timeoutMs))
+            {
+                try { process.Kill(); }
+                catch (InvalidOperationException) { } // already exited
+                catch (System.ComponentModel.Win32Exception) { }
+                try { process.WaitForExit(5000); } catch (SystemException) { }
+                throw new TimeoutException("Quá " + (timeoutMs / 60000 > 1 ? timeoutMs / 60000 + " phút" : timeoutMs / 1000 + " giây") +
+                    ": helper không phản hồi nên đã bị dừng.");
+            }
+            // A child the helper started (e.g. the supervisor) may keep the pipes open: bounded wait.
+            Task.WaitAll(new Task[] { outputTask, errorTask }, 30000);
+            var output = outputTask.IsCompleted ? outputTask.Result : ""; var error = errorTask.IsCompleted ? errorTask.Result : "";
+            if (process.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(error) ? output : error);
             return output;
         }
     }
@@ -809,7 +970,30 @@ internal sealed partial class DashboardForm
             start.CreateNoWindow = false;
             start.RedirectStandardOutput = false; start.RedirectStandardError = false;
             start.StandardOutputEncoding = null; start.StandardErrorEncoding = null;
-            using (Process.Start(start)) { }
+            if (id == null || path == null) { using (Process.Start(start)) { } }
+            else
+            {
+                // The file counts as in progress until its PowerShell window is closed, so a second
+                // click or a batch that includes it cannot start a second helper on the same file.
+                MarkInFlight(id, new[] { path });
+                Process process;
+                try { process = Process.Start(start); }
+                catch { ClearInFlight(id, path); throw; }
+                if (process == null) ClearInFlight(id, path);
+                else
+                {
+                    lock (inFlightReviews) visibleHelpers.Add(process);
+                    process.Exited += (s, e) =>
+                    {
+                        ClearInFlight(id, path);
+                        lock (inFlightReviews) visibleHelpers.Remove(process);
+                        process.Dispose();
+                        PostToUi(() => { stateCache.Remove(id); RefreshData(); });
+                    };
+                    process.EnableRaisingEvents = true;
+                }
+                RefreshReview();
+            }
             MessageBox.Show("Đã mở cửa sổ PowerShell để thực hiện. Xem kết quả trong cửa sổ đó, rồi bấm Làm mới.", "OneDrive Sync Monitor");
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "Không mở được thao tác", MessageBoxButtons.OK, MessageBoxIcon.Error); }
