@@ -18,7 +18,9 @@ internal sealed partial class DashboardForm
     private DataGridView reviewGrid;
     private Label compareText;
     private Button keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal;
-    private string selectedReviewPath;
+    private string reviewLibraryId;
+    private bool reviewRestoring, reviewBusy;
+    private Func<string, string, string> reviewRequest = null;
     private readonly Dictionary<string, string> cloudInfo = new Dictionary<string, string>();
 
     // Queue tab.
@@ -90,15 +92,12 @@ internal sealed partial class DashboardForm
         var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6) };
         reviewTitle = new Label { Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), ForeColor = Color.FromArgb(29, 55, 84), Text = "File cần xử lý" };
         reviewGrid = NewGrid();
+        reviewGrid.MultiSelect = true;
         reviewGrid.Columns.Add("File", "File");
         reviewGrid.Columns.Add("Folder", "Thư mục");
         reviewGrid.Columns.Add("Reason", "Lý do");
         reviewGrid.Columns[0].FillWeight = 150; reviewGrid.Columns[1].FillWeight = 150; reviewGrid.Columns[2].FillWeight = 230;
-        reviewGrid.SelectionChanged += (s, e) =>
-        {
-            selectedReviewPath = reviewGrid.SelectedRows.Count > 0 ? reviewGrid.SelectedRows[0].Tag as string : null;
-            ShowComparison();
-        };
+        reviewGrid.SelectionChanged += (s, e) => { if (!reviewRestoring) ShowComparison(); };
         compareText = new Label { Dock = DockStyle.Bottom, Height = 46, ForeColor = Color.FromArgb(32, 55, 79), Padding = new Padding(0, 4, 0, 0) };
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 76, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
         keepBothButton = ActionButton("Giữ cả hai", (s, e) => ResolveSelected("ResolveBoth"), 110);
@@ -107,7 +106,7 @@ internal sealed partial class DashboardForm
         keepCloudButton = ActionButton("Giữ bản cloud", (s, e) => ResolveSelected("ResolveCloud"), 115);
         ignoreButton = ActionButton("Bỏ qua file", (s, e) => IgnoreSelected(), 100);
         cloudInfoButton = ActionButton("Xem bản cloud", (s, e) => FetchCloudInfo(), 115);
-        openReviewLocal = ActionButton("Mở trên máy", (s, e) => OpenLibraryFile(selectedReviewPath), 105);
+        openReviewLocal = ActionButton("Mở trên máy", (s, e) => OpenLibraryFile(SelectedReviewPaths().FirstOrDefault()), 105);
         foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal }) buttons.Controls.Add(b);
         panel.Controls.Add(reviewGrid);
         panel.Controls.Add(reviewTitle);
@@ -466,10 +465,17 @@ internal sealed partial class DashboardForm
     {
         if (reviewGrid == null) return;
         var id = SelectedId();
-        var oldPath = selectedReviewPath;
+        bool sameLibrary = id != null && id == reviewLibraryId;
+        var keepSelected = new HashSet<string>(sameLibrary ? SelectedReviewPaths() : new List<string>(), StringComparer.Ordinal);
+        var currentRow = sameLibrary ? reviewGrid.CurrentRow : null;
+        var keepCurrent = currentRow == null ? null : currentRow.Tag as string;
+        int currentIndex = currentRow == null ? 0 : currentRow.Index;
+        int firstIndex = sameLibrary && reviewGrid.Rows.Count > 0 ? reviewGrid.FirstDisplayedScrollingRowIndex : -1;
+        var keepFirst = firstIndex >= 0 && firstIndex < reviewGrid.Rows.Count ? reviewGrid.Rows[firstIndex].Tag as string : null;
+        reviewRestoring = true;
         reviewGrid.Rows.Clear();
-        selectedReviewPath = null;
-        if (id == null) { reviewTitle.Text = "File cần xử lý"; ShowComparison(); return; }
+        reviewLibraryId = id;
+        if (id == null) { reviewRestoring = false; reviewTitle.Text = "File cần xử lý"; ShowComparison(); return; }
         try
         {
             var state = LibraryState(id);
@@ -486,24 +492,44 @@ internal sealed partial class DashboardForm
                 reviewGrid.Rows[index].Cells[2].ToolTipText = Convert.ToString(reason);
             }
             reviewTitle.Text = reviewGrid.Rows.Count == 0 ? "Không có file cần xử lý" : "File cần xử lý (" + reviewGrid.Rows.Count + ")";
+            // Rows were rebuilt, so put back what the operator had: same files selected, same current row, same first visible row.
+            DataGridViewRow current = null, first = null;
+            foreach (DataGridViewRow row in reviewGrid.Rows)
+            {
+                if (keepCurrent != null && string.Equals(row.Tag as string, keepCurrent, StringComparison.Ordinal)) current = row;
+                if (keepFirst != null && string.Equals(row.Tag as string, keepFirst, StringComparison.Ordinal)) first = row;
+            }
+            if (current != null) reviewGrid.CurrentCell = current.Cells[0];
             reviewGrid.ClearSelection();
             foreach (DataGridViewRow row in reviewGrid.Rows)
-                if (string.Equals(row.Tag as string, oldPath, StringComparison.Ordinal)) { row.Selected = true; break; }
-            if (reviewGrid.SelectedRows.Count == 0 && reviewGrid.Rows.Count > 0) reviewGrid.Rows[0].Selected = true;
-            selectedReviewPath = reviewGrid.SelectedRows.Count > 0 ? reviewGrid.SelectedRows[0].Tag as string : null;
+                if (keepSelected.Contains(row.Tag as string)) row.Selected = true;
+            if (reviewGrid.SelectedRows.Count == 0 && reviewGrid.Rows.Count > 0 && (!sameLibrary || keepSelected.Count > 0))
+                reviewGrid.Rows[sameLibrary ? Math.Min(currentIndex, reviewGrid.Rows.Count - 1) : 0].Selected = true;
+            int scrollTo = first != null ? first.Index : Math.Min(firstIndex, reviewGrid.Rows.Count - 1);
+            if (scrollTo >= 0) try { reviewGrid.FirstDisplayedScrollingRowIndex = scrollTo; } catch (InvalidOperationException) { }
         }
         catch (Exception ex) { reviewTitle.Text = "Không đọc được danh sách: " + ex.Message; }
+        reviewRestoring = false;
         ShowComparison();
+    }
+
+    private List<string> SelectedReviewPaths()
+    {
+        return reviewGrid.Rows.Cast<DataGridViewRow>().Where(r => r.Selected).Select(r => r.Tag as string).Where(p => p != null).ToList();
     }
 
     private void ShowComparison()
     {
         if (compareText == null) return;
         var id = SelectedId();
-        var path = selectedReviewPath;
-        bool any = id != null && path != null;
-        foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal }) b.Enabled = any;
-        if (!any) { compareText.Text = "Chọn một file để so sánh bản máy và bản cloud."; return; }
+        var paths = id == null ? new List<string>() : SelectedReviewPaths();
+        bool any = paths.Count > 0 && !reviewBusy;
+        foreach (var b in new[] { keepBothButton, keepLocalButton, keepCloudButton, ignoreButton }) b.Enabled = any;
+        cloudInfoButton.Enabled = openReviewLocal.Enabled = any && paths.Count == 1;
+        if (reviewBusy) return;
+        if (paths.Count == 0) { compareText.Text = "Chọn một file để so sánh bản máy và bản cloud."; return; }
+        if (paths.Count > 1) { compareText.Text = "Đã chọn " + paths.Count + " file. Nút bên dưới áp dụng cho tất cả file đã chọn."; return; }
+        var path = paths[0];
         var local = LocalFile(id, path);
         keepLocalButton.Enabled = local != null;
         keepBothButton.Enabled = local != null;
@@ -585,29 +611,92 @@ internal sealed partial class DashboardForm
 
     private void ResolveSelected(string action)
     {
-        var id = SelectedId(); var path = selectedReviewPath;
-        if (id == null || string.IsNullOrWhiteSpace(path)) { MessageBox.Show("Chọn một file cần xử lý trước."); return; }
+        var id = SelectedId(); var paths = SelectedReviewPaths();
+        if (id == null || paths.Count == 0 || reviewBusy) { MessageBox.Show("Chọn một file cần xử lý trước."); return; }
+        bool many = paths.Count > 1;
+        var subject = many ? paths.Count + " file đã chọn" : paths[0];
         string message;
         if (action == "ResolveBoth")
-            message = "Giữ cả hai bản của:\n" + path + "\n\nBản trên máy được đổi tên thành \"" + Path.GetFileNameWithoutExtension(Leaf(path)) +
-                " (bản máy <ngày giờ>)" + Path.GetExtension(path) + "\" và tải lên như file mới.\nBản cloud được tải về đúng tên cũ.\nKhông bản nào bị mất.";
+            message = "Giữ cả hai bản của:\n" + subject + "\n\nBản trên máy được đổi tên thành \"" +
+                (many ? "<tên file>" : Path.GetFileNameWithoutExtension(Leaf(paths[0]))) + " (bản máy <ngày giờ>)" + (many ? "<đuôi file>" : Path.GetExtension(paths[0])) +
+                "\" và tải lên như file mới.\nBản cloud được tải về đúng tên cũ.\nKhông bản nào bị mất.";
         else if (action == "ResolveLocal")
-            message = "Giữ bản MÁY cho:\n" + path + "\n\nBản trên cloud sẽ bị THAY THẾ bằng bản trên máy.\n(OneDrive/SharePoint vẫn giữ lịch sử phiên bản trên web.)";
+            message = "Giữ bản MÁY cho:\n" + subject + "\n\nBản trên cloud sẽ bị THAY THẾ bằng bản trên máy.\n(OneDrive/SharePoint vẫn giữ lịch sử phiên bản trên web.)";
         else
-            message = "Giữ bản CLOUD cho:\n" + path + "\n\nBản trên máy sẽ bị THAY THẾ bằng bản trên cloud.";
+            message = "Giữ bản CLOUD cho:\n" + subject + "\n\nBản trên máy sẽ bị THAY THẾ bằng bản trên cloud.";
         var icon = action == "ResolveBoth" ? MessageBoxIcon.Question : MessageBoxIcon.Warning;
         var defaultButton = action == "ResolveBoth" ? MessageBoxDefaultButton.Button1 : MessageBoxDefaultButton.Button2;
         if (MessageBox.Show(message, "Xác nhận xử lý file", MessageBoxButtons.YesNo, icon, defaultButton) != DialogResult.Yes) return;
-        RunVisibleAction(action, id, path);
+        if (many) RunReviewBatch(action, id, paths); else RunVisibleAction(action, id, paths[0]);
     }
 
     private void IgnoreSelected()
     {
-        var id = SelectedId(); var path = selectedReviewPath;
-        if (id == null || string.IsNullOrWhiteSpace(path)) return;
-        if (MessageBox.Show("Bỏ qua file này?\n" + path + "\n\nApp sẽ không đồng bộ file này nữa (cả hai bản giữ nguyên). Có thể đồng bộ lại trong Cài đặt → Danh sách bỏ qua.",
+        var id = SelectedId(); var paths = SelectedReviewPaths();
+        if (id == null || paths.Count == 0 || reviewBusy) return;
+        bool many = paths.Count > 1;
+        if (MessageBox.Show((many ? "Bỏ qua " + paths.Count + " file đã chọn?" : "Bỏ qua file này?\n" + paths[0]) +
+            "\n\nApp sẽ không đồng bộ " + (many ? "các file này" : "file này") + " nữa (cả hai bản giữ nguyên). Có thể đồng bộ lại trong Cài đặt → Danh sách bỏ qua.",
             "Bỏ qua file", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        if (RunAction("IgnorePath", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path), null, false)) { stateCache.Remove(id); RefreshData(); }
+        if (many) RunReviewBatch("IgnorePath", id, paths);
+        else if (RunAction("IgnorePath", ReviewRequestArgs("IgnorePath", id, paths[0]), null, false)) { stateCache.Remove(id); RefreshData(); }
+    }
+
+    private static string ConfirmDirectionFor(string action)
+    {
+        return action == "ResolveLocal" ? "LocalToCloud" : action == "ResolveCloud" ? "CloudToLocal" : "KeepBoth";
+    }
+
+    private static string ReviewRequestArgs(string action, string id, string path)
+    {
+        return " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path) + (action == "IgnorePath" ? "" : " -ConfirmDirection " + ConfirmDirectionFor(action));
+    }
+
+    // One helper process per selected file, run hidden one after another so a failure on one file never stops the rest.
+    private void RunReviewBatch(string action, string id, List<string> paths)
+    {
+        var needsLocal = action == "ResolveLocal" || action == "ResolveBoth";
+        var todo = needsLocal ? paths.Where(p => LocalFile(id, p) != null).ToList() : paths;
+        int skipped = paths.Count - todo.Count;
+        reviewBusy = true;
+        ShowComparison();
+        compareText.Text = "Đang xử lý " + todo.Count + " file…";
+        Action<int> progress = done => BeginInvoke(new Action(() => { if (reviewBusy) compareText.Text = "Đang xử lý " + done + "/" + todo.Count + " file…"; }));
+        Task.Factory.StartNew(() => RunReviewRequests(action, id, todo, skipped, progress))
+            .ContinueWith(t =>
+            {
+                reviewBusy = false;
+                if (IsDisposed) return;
+                stateCache.Remove(id);
+                RefreshData();
+                MessageBox.Show(t.IsFaulted ? t.Exception.GetBaseException().Message : t.Result, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    private string RunReviewRequests(string action, string id, List<string> paths, int skipped, Action<int> progress)
+    {
+        var run = reviewRequest ?? ExecuteReviewRequest;
+        int ok = 0, failed = skipped;
+        var reasons = new List<string>();
+        if (skipped > 0) reasons.Add("không có bản trên máy");
+        foreach (var path in paths)
+        {
+            var error = run(action, ReviewRequestArgs(action, id, path));
+            if (string.IsNullOrEmpty(error)) ok++; else { failed++; if (!reasons.Contains(error)) reasons.Add(error); }
+            progress(ok + failed - skipped);
+        }
+        return "Đã xử lý " + ok + " file" +
+            (failed > 0 ? "; " + failed + " file không áp dụng được: " + string.Join("; ", reasons.Take(3)) : "") + ".";
+    }
+
+    private string ExecuteReviewRequest(string action, string extra)
+    {
+        try { RunCapture(action, extra, 30 * 60 * 1000); return null; }
+        catch (Exception ex)
+        {
+            var reason = Regex.Replace(ex.Message.Trim().Split('\n')[0].Trim(), @"^.*\.ps1\s*:\s*", "");
+            return reason.Length == 0 ? "lỗi không rõ" : reason;
+        }
     }
 
     private void UnignoreSelected()
@@ -619,8 +708,9 @@ internal sealed partial class DashboardForm
 
     private void FetchCloudInfo()
     {
-        var id = SelectedId(); var path = selectedReviewPath;
-        if (id == null || path == null) return;
+        var id = SelectedId(); var paths = SelectedReviewPaths();
+        if (id == null || paths.Count != 1) return;
+        var path = paths[0];
         var key = id + "|" + path;
         cloudInfo[key] = "Bản cloud: đang tải thông tin…";
         ShowComparison();
@@ -672,14 +762,14 @@ internal sealed partial class DashboardForm
 
     // Runs a helper action off the UI thread's message pump concerns: output is read before
     // waiting so a chatty child cannot fill its pipe and deadlock.
-    private string RunCapture(string action, string extra)
+    private string RunCapture(string action, string extra, int timeoutMs = 60000)
     {
         var start = ActionProcess(action, extra);
         using (var process = Process.Start(start))
         {
             var errorTask = process.StandardError.ReadToEndAsync();
             var output = process.StandardOutput.ReadToEnd();
-            if (!process.WaitForExit(60000)) { try { process.Kill(); } catch { } throw new TimeoutException("Quá 60 giây."); }
+            if (!process.WaitForExit(timeoutMs)) { try { process.Kill(); } catch { } throw new TimeoutException("Quá " + (timeoutMs / 60000 > 1 ? timeoutMs / 60000 + " phút." : timeoutMs / 1000 + " giây.")); }
             if (process.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(errorTask.Result) ? output : errorTask.Result);
             return output;
         }
@@ -711,7 +801,7 @@ internal sealed partial class DashboardForm
     {
         try
         {
-            string confirm = action == "ResolveLocal" ? "LocalToCloud" : action == "ResolveCloud" ? "CloudToLocal" : "KeepBoth";
+            string confirm = ConfirmDirectionFor(action);
             var start = ActionProcess(action,
                 (id == null ? "" : " -LibraryId " + Quote(id)) +
                 (path == null ? "" : " -RelativePath " + Quote(path) + " -ConfirmDirection " + confirm));

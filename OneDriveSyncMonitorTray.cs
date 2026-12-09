@@ -287,6 +287,7 @@ internal sealed partial class DashboardForm : Form
     private readonly Dictionary<string, string> roots = new Dictionary<string, string>();
     private readonly Dictionary<string, string> urls = new Dictionary<string, string>();
     private readonly Dictionary<string, IDictionary<string, object>> rowData = new Dictionary<string, IDictionary<string, object>>();
+    private bool rebuildingLibraries;
     public bool DataLoadSucceeded { get; private set; }
     public int LibraryCount { get { return libraries.Rows.Count; } }
 
@@ -369,7 +370,7 @@ internal sealed partial class DashboardForm : Form
         float[] weights = { 190, 170, 75, 75, 85, 250, 85 };
         for (int i = 0; i < weights.Length; i++) libraries.Columns[i].FillWeight = weights[i];
         foreach (int i in new[] { 2, 3, 4 }) libraries.Columns[i].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-        libraries.SelectionChanged += (s, e) => ShowSelection();
+        libraries.SelectionChanged += (s, e) => { if (!rebuildingLibraries) ShowSelection(); };
         libraries.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0 && e.ColumnIndex == 3) tabs.SelectedIndex = 1; };
         overviewLayout.Controls.Add(libraries, 0, 0);
 
@@ -578,6 +579,7 @@ internal sealed partial class DashboardForm : Form
                 return;
             }
             var selected = SelectedId();
+            rebuildingLibraries = true;
             roots.Clear(); urls.Clear(); rowData.Clear();
             libraries.Rows.Clear();
             int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, blocked = 0, needsWriteCheck = 0, inProgress = 0, staleProgress = 0;
@@ -642,6 +644,7 @@ internal sealed partial class DashboardForm : Form
             foreach (DataGridViewRow row in libraries.Rows)
                 if (string.Equals(row.Tag as string, selected, StringComparison.Ordinal)) { row.Selected = true; break; }
             if (libraries.SelectedRows.Count == 0 && libraries.Rows.Count > 0) libraries.Rows[0].Selected = true;
+            rebuildingLibraries = false;
             ShowSelection();
             RefreshOperationsData();
             DataLoadSucceeded = total > 0;
@@ -651,6 +654,7 @@ internal sealed partial class DashboardForm : Form
             SetHeadline("Không đọc được trạng thái thư viện", Color.FromArgb(255, 208, 140));
             activity.Text = ex.Message;
         }
+        finally { rebuildingLibraries = false; }
     }
 
     private void SetHeadline(string text, Color color)
