@@ -128,6 +128,7 @@ function Save-UpdateStatus {
 if($LoadFunctionsOnly){return}
 
 $fromVersion = Get-InstalledVersion
+$installLock = $null
 $result = 'Failed'
 $detail = ''
 try {
@@ -172,6 +173,10 @@ try {
     # its code already runs on this server, and a broken release cannot break its own rollback.
     # PowerShell parsed this whole script at start, so the install may replace the file under it.
     . (Join-Path $resolvedInstallPath 'Manage-OneDriveSyncMonitorInstances.ps1')
+    # One install, repair or rollback at a time for this user, held until the rollback below is done; the
+    # installer this runs takes the same lock again on this thread.
+    $installLock = Enter-OneDriveMonitorInstallLock
+    if (-not $installLock) { throw [OperationCanceledException]::new('Another OneDrive Sync Monitor install, repair or rollback is running for this user; the update waits until it has finished.') }
     # A backup left by an update that got as far as starting its version is stale: that version runs
     # now. Rolling back to it after this install failed would go back two versions.
     $leftover = Read-OneDriveMonitorJournal -InstallPath $resolvedInstallPath
@@ -215,6 +220,11 @@ try {
     }
     Write-UpdaterLog ('{0} ({1} release {2}): {3}' -f $result, $Repository, $ReleaseTag, $detail)
 }
+catch [OperationCanceledException] {
+    $result = 'Deferred'
+    $detail = $_.Exception.Message
+    Write-UpdaterLog ('{0} ({1} release {2}): {3}' -f $result, $Repository, $ReleaseTag, $detail)
+}
 catch {
     $detail = $_.Exception.Message
     Write-UpdaterLog "update failed: $detail"
@@ -224,9 +234,13 @@ finally {
     if ($MonitorPid -gt 0) { try { Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop } catch { } }
     try {
         if (-not (Get-Command Start-OneDriveMonitor -ErrorAction SilentlyContinue)) { . (Join-Path $InstallPath 'Manage-OneDriveSyncMonitorInstances.ps1') }
+        # Never in the middle of another install: that one starts the monitor when it is done. Waits for
+        # it, at most 30 min, then makes sure a monitor runs.
+        if ($null -eq $installLock) { $installLock = Enter-OneDriveMonitorInstallLock -WaitSeconds 1800 }
         Start-OneDriveMonitor -InstallPath $InstallPath
     }
     catch { Write-UpdaterLog "monitor restart failed: $($_.Exception.Message)" }
     try { Save-UpdateStatus -Result $result -Detail $detail } catch { Write-UpdaterLog "update status not saved: $($_.Exception.Message)" }
+    if ($installLock) { Exit-OneDriveMonitorInstallLock $installLock }
     Remove-SafeStage
 }

@@ -87,7 +87,6 @@ function Get-PortableSha256 {
 
 $cacheRoot = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\installer-cache'
 $runRoot = Join-Path $cacheRoot ('v__VERSION__-' + [guid]::NewGuid().ToString('N'))
-$success = $false
 try {
     New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
     $archive = Join-Path $runRoot 'payload.zip'
@@ -108,7 +107,6 @@ try {
     if (-not (Test-Path -LiteralPath $powershell -PathType Leaf)) { throw 'Windows PowerShell 5.1 is required.' }
     & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $payloadRoot 'Setup-MultiLibrarySync.ps1')
     if ($LASTEXITCODE -ne 0) { throw "Setup-MultiLibrarySync.ps1 failed with exit code $LASTEXITCODE." }
-    $success = $true
     Write-Host 'OneDrive Sync Monitor was installed successfully.' -ForegroundColor Green
 }
 catch {
@@ -116,7 +114,9 @@ catch {
     exit 1
 }
 finally {
-    if ($success -and (Test-Path -LiteralPath $runRoot)) {
+    # Failed or not, this run's extraction goes (a retry runs the one-file installer again), and only it:
+    # the run folder, inside the installer cache.
+    if (Test-Path -LiteralPath $runRoot) {
         $cachePrefix = [IO.Path]::GetFullPath($cacheRoot).TrimEnd('\') + '\'
         $resolvedRunRoot = [IO.Path]::GetFullPath($runRoot)
         if ($resolvedRunRoot.StartsWith($cachePrefix, [StringComparison]::OrdinalIgnoreCase)) {
