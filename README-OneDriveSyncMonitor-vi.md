@@ -31,7 +31,7 @@ Lệnh đầu giả lập trạng thái khỏe, upload lỗi, sync đứng, OneD
 
 URL webhook là bí mật của flow. Chỉ dán vào màn hình cài đặt trên máy cần theo dõi; không đưa vào email hoặc tài liệu công khai. Hành động Outlook gửi mail bằng account đã kết nối trong Power Automate.
 
-Trên tenant hiện tại đã tạo flow [OneDrive Sync Monitor - AES-VN-DUY](https://make.powerautomate.com/environments/Default-a2f1a70f-1bf7-48c7-9b0f-c0d3f912a76e/flows/b01f149b-dc1e-4e90-924f-1865d2932a6f/details), đăng lên channel **IT Team → IT mailbox** và gửi email tới địa chỉ IT nêu trên. URL webhook đã được lưu mã hóa riêng trên máy `AES-VN-DUY`, không đóng gói trong ZIP. Khi cài máy khác, lấy URL từ flow theo quyền truy cập của bạn và dán lúc cài.
+Flow Power Automate của công ty do IT quản lý. URL webhook được lưu mã hóa riêng trên từng máy, không đóng gói trong ZIP. Khi cài máy khác, lấy URL từ flow theo quyền truy cập của bạn và dán lúc cài.
 
 Tài liệu Microsoft: [Tạo Teams webhook bằng Workflows](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook), [Send an email (V2)](https://learn.microsoft.com/en-us/connectors/office365/).
 
