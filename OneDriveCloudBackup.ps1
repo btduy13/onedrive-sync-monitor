@@ -1483,9 +1483,12 @@ function Repair-CloudInterruptedPulls {
     param([Parameter(Mandatory = $true)]$Config, [string]$DataFolder = '')
     # Settles the pulls of this library that a killed process left half done. The .partial is
     # this program's own download and is deleted. The .prepull-backup is the user's previous
-    # file and is never deleted: it goes back under the file's name when that name is free,
-    # otherwise to the recovery folder. Each step follows from the files that exist, so a
-    # repair that is itself interrupted is finished by the next one. DataFolder is accepted
+    # file and is never deleted: it goes back under the file's name when the pull stopped
+    # between the two renames of File.Replace (the .partial is still there and the name is
+    # free), otherwise to the recovery folder. After the final rename a free name means the
+    # file was deleted since, and a deleted file is not brought back. Each step follows from
+    # the files that exist (the backup is settled before the .partial is deleted), so a repair
+    # that is itself interrupted is finished by the next one. DataFolder is accepted
     # for the supervisor's call; the journal is per user (Get-CloudPullJournalFolder).
     $counts = [ordered]@{ Settled = 0; PartialsDeleted = 0; Restored = 0; MovedToRecovery = 0; Running = 0; Kept = 0 }
     $journalFolder = Get-CloudPullJournalFolder
@@ -1512,9 +1515,9 @@ function Repair-CloudInterruptedPulls {
         }
         $relative = $paths.RelativePath
         try {
-            if ([IO.File]::Exists($paths.Partial)) { [IO.File]::Delete($paths.Partial); $counts.PartialsDeleted++ }
+            $partial = [IO.File]::Exists($paths.Partial)
             if ([IO.File]::Exists($paths.Backup)) {
-                if (-not [IO.File]::Exists($paths.Final) -and -not [IO.Directory]::Exists($paths.Final)) {
+                if ($partial -and -not [IO.File]::Exists($paths.Final) -and -not [IO.Directory]::Exists($paths.Final)) {
                     [IO.File]::Move($paths.Backup, $paths.Final)
                     $counts.Restored++
                     Write-CloudLog "RECOVERY interrupted pull of $relative`: the previous local file was put back."
@@ -1524,6 +1527,7 @@ function Repair-CloudInterruptedPulls {
                     if (-not [IO.File]::Exists($paths.Backup)) { $counts.MovedToRecovery++ }
                 }
             }
+            if ($partial) { [IO.File]::Delete($paths.Partial); $counts.PartialsDeleted++ }
         }
         catch { Write-CloudLog "WARN could not settle the interrupted pull of $relative`: $($_.Exception.Message)" }
         if (-not [IO.File]::Exists($paths.Partial) -and -not [IO.File]::Exists($paths.Backup)) {
@@ -1559,8 +1563,10 @@ function Invoke-CloudPathRepair {
         # Parallel workers: start from the caller's baseline entry and return the new entry
         # instead of rewriting the whole state file; the caller saves once per batch.
         [switch]$NoStateSave, $KnownEntry = $null,
-        # A local file with no baseline and no cloud item waits for OneDrive (Action
-        # WaitingForOneDrive) instead of going to review, unless AutoCreateIfRemoteMissing.
+        # A local file with no cloud item waits for OneDrive (Action WaitingForOneDrive) instead
+        # of going to review: with no baseline unless AutoCreateIfRemoteMissing, and with a
+        # baseline always (the cloud copy was deleted or renamed; OneDrive applies that).
+        # Such a file is never uploaded and its baseline is kept.
         [switch]$DeferMissingRemote)
     $deferred = 0
     $action = ''
@@ -1681,6 +1687,11 @@ function Invoke-CloudPathRepair {
         elseif ($null -eq $local) {
             if ([string]$previous.ETag -eq [string]$RemoteItem.eTag) { throw 'Local file was deleted independently; it will not be recreated automatically.' }
             throw 'Local deletion conflicts with a cloud change; manual conflict review required.'
+        }
+        elseif ($null -eq $RemoteItem -and $DeferMissingRemote) {
+            # Deleted, renamed or moved in the cloud: OneDrive applies that to this file.
+            $action = 'WaitingForOneDrive'
+            Write-CloudLog "WAITING-FOR-ONEDRIVE $RelativePath"
         }
         elseif ($null -eq $RemoteItem) {
             if ([string]::IsNullOrWhiteSpace([string]$previous.ETag)) { throw 'Cloud file is absent without a verified baseline.' }
@@ -1895,14 +1906,17 @@ function ConvertTo-CloudUtcDate {
 
 function Get-CloudRemoteChangedPaths {
     param($Config, [int]$MaxPages = 10, $State = $null, [switch]$Drain, [scriptblock]$ShouldStop = $null,
-        [int]$CheckpointSeconds = 60, [System.Collections.Generic.List[object]]$UntrackedSink = $null, [hashtable]$Result = $null)
+        [int]$CheckpointSeconds = 60, [System.Collections.Generic.List[object]]$UntrackedSink = $null, [hashtable]$Result = $null,
+        [scriptblock]$BeforeCursorSave = $null)
     # Reads the cloud change feed from the saved cursor. Tracked files that changed are queued
     # in State.PendingPaths and returned. -Drain reads to the delta link and saves a checkpoint
     # at least every CheckpointSeconds. -UntrackedSink receives files the state does not track.
     # The cursor stays in local variables until it is committed to the state together with
     # the paths found before it, so no save, here or by the caller, stores a cursor ahead of
     # its paths. ShouldStop runs after each page, after that page's sink entries were added
-    # and before the checkpoint that covers it.
+    # and before the checkpoint that covers it. BeforeCursorSave runs before every save of the
+    # cursor here, so the caller stores what it took from the sink first; when it fails, the
+    # cursor is not saved.
     # A caller that already holds the state passes it in, so a large state is not loaded twice.
     $state = if ($null -ne $State) { $State } else { Read-CloudState }
     $freshDelta = 'https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,root,parentReference,lastModifiedDateTime,fileSystemInfo' -f [Uri]::EscapeDataString([string]$Config.DriveId)
@@ -1922,6 +1936,10 @@ function Get-CloudRemoteChangedPaths {
         }
         $state.RemoteDeltaNextLink = $nextLink
         $state.RemoteDeltaLink = $deltaLink
+    }
+    $saveCursor = {
+        if ($null -ne $BeforeCursorSave) { & $BeforeCursorSave }
+        Save-CloudState -State $state
     }
     $idIndex = @{}
     $folders = if ($null -ne $UntrackedSink) { Get-CloudFolderCache -DriveId ([string]$Config.DriveId) } else { $null }
@@ -2032,7 +2050,7 @@ function Get-CloudRemoteChangedPaths {
             if ($null -ne $ShouldStop -and (& $ShouldStop)) { $stopped = $true; break }
             if ($Drain -and $next -and $sinceCheckpoint.Elapsed.TotalSeconds -ge $CheckpointSeconds) {
                 . $commit
-                Save-CloudState -State $state
+                . $saveCursor
                 $sinceCheckpoint.Restart()
             }
         }
@@ -2043,7 +2061,10 @@ function Get-CloudRemoteChangedPaths {
         $failure = $_
         . $commit
         if (-not (Test-CloudStopRequest $failure.Exception)) {
-            if ($Drain -and $pages -gt 0) { Save-CloudState -State $state }
+            if ($Drain -and $pages -gt 0) {
+                try { . $saveCursor }
+                catch { Write-CloudLog "WARN the change cursor was not saved after a failed read: $($_.Exception.Message)" }
+            }
             throw $failure
         }
         $stopped = $true
@@ -2055,7 +2076,7 @@ function Get-CloudRemoteChangedPaths {
         }
     }
     . $commit
-    Save-CloudState -State $state
+    . $saveCursor
     return @($changed)
 }
 

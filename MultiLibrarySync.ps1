@@ -815,9 +815,16 @@ function Receive-LibraryBackgroundScan {
 # ---- File classes, end-of-day sweep and parallel transfers --------------------------
 
 $script:LibrarySyncOptions = $null
+# The settings of the last config.json that could be read (Path, Options), and the read
+# problem last logged, so a problem that lasts is logged once.
+$script:LibraryGoodOptions = $null
+$script:LibraryConfigProblem = ''
 
 function Get-LibrarySyncOptions {
-    # Preferences live in the monitor's config.json; every value has a safe default.
+    # Preferences live in the monitor's config.json; every value has a safe default. A missing
+    # or unreadable config.json (the monitor or dashboard may be saving it) keeps the last good
+    # settings, so a disabled or moved forced sync never runs on the defaults; with none yet
+    # (first start) the defaults are used. Either way it is logged.
     $options = [pscustomobject]@{
         HandoffMinutes = 10
         TransferThreads = 4
@@ -839,6 +846,7 @@ function Get-LibrarySyncOptions {
     $configPath = Join-Path (Split-Path -Parent $DataRoot) 'config.json'
     try {
         $raw = Read-LibraryJson $configPath
+        if ($raw -isnot [System.Management.Automation.PSCustomObject]) { throw 'it holds no settings' }
         if ($null -ne $raw.HandoffMinutes) { $options.HandoffMinutes = [Math]::Min(240, [Math]::Max(1, [int]$raw.HandoffMinutes)) }
         if ($null -ne $raw.TransferThreads) { $options.TransferThreads = [Math]::Min(8, [Math]::Max(1, [int]$raw.TransferThreads)) }
         if ($null -ne $raw.EndOfDayHour) { $options.EndOfDayHour = [Math]::Min(23, [Math]::Max(0, [int]$raw.EndOfDayHour)) }
@@ -856,7 +864,18 @@ function Get-LibrarySyncOptions {
                 $options.$name = $list
             }
         }
-    } catch { }
+    } catch {
+        $kept = $null -ne $script:LibraryGoodOptions -and $script:LibraryGoodOptions.Path -eq $configPath
+        $problem = 'config.json could not be read (' + $_.Exception.Message + '); ' + $(if ($kept) { 'the last good settings are kept.' } else { 'the default settings are used.' })
+        if ($problem -ne $script:LibraryConfigProblem) {
+            $script:LibraryConfigProblem = $problem
+            Add-LibraryLogEntry (Join-Path $DataRoot 'supervisor-error.log') ('{0:u} (non-fatal) {1}' -f [DateTime]::UtcNow, $problem)
+        }
+        if ($kept) { return $script:LibraryGoodOptions.Options.PSObject.Copy() }
+        return $options
+    }
+    $script:LibraryConfigProblem = ''
+    $script:LibraryGoodOptions = [pscustomobject]@{ Path = $configPath; Options = $options.PSObject.Copy() }
     return $options
 }
 
@@ -1389,8 +1408,10 @@ function Add-LibraryFileEvents {
 # ---- Cloud changes OneDrive has not applied yet (awaiting.json) ------------------------
 # Cloud changes to files this supervisor does not track (mostly online-only placeholders)
 # are only OneDrive's to apply. They are kept, keyed by cloud item id, until the local file
-# or placeholder shows them. Metadata only: FileInfo reads the directory entry and never
-# opens a placeholder, so nothing here makes OneDrive download a file.
+# or placeholder shows them; a deletion (Deleted) until the local file is gone. Metadata only:
+# FileInfo reads the directory entry and never opens a placeholder, so nothing here makes
+# OneDrive download a file. An entry first seen over 24 hours ago is stale: OneDrive may never
+# apply it (its folder was renamed in the cloud first), so it is reported but not waited for.
 
 function Read-LibraryAwaiting {
     param([string]$Folder)
@@ -1404,7 +1425,7 @@ function Read-LibraryAwaiting {
     foreach($item in @($items)){
         if($null -eq $item -or -not [string]$item.Path){continue}
         $entry=[pscustomobject]@{Path=[string]$item.Path;RemoteId=[string]$item.RemoteId;Size=[long]$item.Size
-            LastModifiedUtc=[string]$item.LastModifiedUtc;FirstSeenUtc=[string]$item.FirstSeenUtc}
+            LastModifiedUtc=[string]$item.LastModifiedUtc;FirstSeenUtc=[string]$item.FirstSeenUtc;Deleted=[bool]$item.Deleted}
         $awaiting[(Get-LibraryAwaitingKey $entry)]=$entry
     }
     return $awaiting
@@ -1425,10 +1446,11 @@ function Save-LibraryAwaiting {
 function Test-LibraryAwaitingCurrent {
     param($Target,$Entry)
     # Applied: the local file or placeholder exists and is not older than the cloud change.
-    # When the feed did not know the cloud time (MinValue), existing is enough.
+    # When the feed did not know the cloud time (MinValue), existing is enough. A deletion is
+    # applied when the local file is gone.
     try{
         $info=New-Object IO.FileInfo (ConvertTo-CloudExtendedPath (Resolve-CloudLocalFilePath -Config $Target -RelativePath ([string]$Entry.Path)))
-        if(-not $info.Exists){return $false}
+        if([bool]$Entry.Deleted -or -not $info.Exists){return ([bool]$Entry.Deleted -and -not $info.Exists)}
         $modified=ConvertTo-LibraryUtc $Entry.LastModifiedUtc
         return ($null -eq $modified -or $modified -eq [DateTime]::MinValue -or $info.LastWriteTimeUtc -ge $modified.AddSeconds(-2))
     }catch{return $false}
@@ -1437,20 +1459,25 @@ function Test-LibraryAwaitingCurrent {
 function Add-LibraryAwaitingItems {
     param($Target,$Awaiting,$Items,[DateTime]$NowUtc)
     # Items from the engine's untracked sink: Path, RemoteId, Size, LastModifiedUtc, Deleted.
-    # A deleted item leaves awaiting. Returns $true when awaiting changed.
+    # A deleted item that was awaiting waits on until its local file is gone. Returns $true
+    # when awaiting changed.
     $changed=$false
     foreach($item in @($Items)){
         if($null -eq $item){continue}
         $id=[string]$item.RemoteId
         if([bool]$item.Deleted){
-            if($id -and $Awaiting.ContainsKey($id)){$Awaiting.Remove($id); $changed=$true}
+            if($id -and $Awaiting.ContainsKey($id)){
+                $entry=$Awaiting[$id]
+                if(-not $entry.Deleted){$entry.Deleted=$true; $changed=$true}
+                if(Test-LibraryAwaitingCurrent -Target $Target -Entry $entry){$Awaiting.Remove($id); $changed=$true}
+            }
             continue
         }
         $path=[string]$item.Path
         if(-not $path -or -not (Test-LibraryAddressablePath $path) -or (Test-LibraryIgnoredPath $path)){continue}
         $modified=ConvertTo-LibraryUtc $item.LastModifiedUtc
         $entry=[pscustomobject]@{Path=$path;RemoteId=$id;Size=[long]$item.Size
-            LastModifiedUtc=$(if($null -ne $modified){$modified.ToString('o')}else{''});FirstSeenUtc=$NowUtc.ToString('o')}
+            LastModifiedUtc=$(if($null -ne $modified){$modified.ToString('o')}else{''});FirstSeenUtc=$NowUtc.ToString('o');Deleted=$false}
         $key=Get-LibraryAwaitingKey $entry
         if(Test-LibraryAwaitingCurrent -Target $Target -Entry $entry){
             if($Awaiting.ContainsKey($key)){$Awaiting.Remove($key); $changed=$true}
@@ -1489,6 +1516,39 @@ function Get-LibraryAwaitingPaths {
     param($Awaiting,[int]$First=20)
     # The oldest paths, for the forced-sync report.
     return @($Awaiting.Values | Sort-Object FirstSeenUtc,Path | Select-Object -First $First | ForEach-Object {[string]$_.Path})
+}
+
+function Set-LibraryForcedAwaiting {
+    param($Entry,$Awaiting)
+    # The forced-sync report of awaiting.json: the entries still waited for (CloudNotApplied),
+    # the stale ones (StaleAwaiting, first seen over 24 hours ago or at an unknown time) and the
+    # oldest paths of both.
+    $now=Get-LibraryUtcNow; $stale=0
+    foreach($item in $Awaiting.Values){
+        $first=ConvertTo-LibraryUtc $item.FirstSeenUtc
+        if($null -eq $first -or ($now-$first).TotalHours -ge 24){$stale++}
+    }
+    $Entry.CloudNotApplied=$Awaiting.Count-$stale
+    $Entry.StaleAwaiting=$stale
+    $Entry.NotAppliedPaths=@(Get-LibraryAwaitingPaths -Awaiting $Awaiting)
+}
+
+function Move-LibraryAwaitingSink {
+    param($Feed)
+    # The engine's untracked finds of the pages read so far, into awaiting (memory stays bounded).
+    if($Feed.Sink.Count){
+        if(Add-LibraryAwaitingItems -Target $Feed.Target -Awaiting $Feed.Awaiting -Items $Feed.Sink.ToArray() -NowUtc (Get-LibraryUtcNow)){$Feed.Changed=$true}
+        $Feed.Sink.Clear()
+    }
+}
+
+function Save-LibraryAwaitingFeed {
+    param($Feed)
+    # Runs before the engine saves its change cursor: what the pages behind that cursor found
+    # is on disk first, so a crash or a Graph error never leaves the cursor past entries that
+    # were only in memory.
+    Move-LibraryAwaitingSink $Feed
+    if($Feed.Changed){Save-LibraryAwaiting -Folder $Feed.Folder -Awaiting $Feed.Awaiting; $Feed.Changed=$false}
 }
 
 # ---- Untracked files whose cloud copy is missing (cloud-missing.json) -------------------
@@ -1696,7 +1756,10 @@ function Complete-LibraryWork {
             if(-not $CloudMissing.Since.ContainsKey($path)){$CloudMissing.Since[$path]=$NowUtc.ToString('o'); $CloudMissing.Changed=$true}
             continue
         }
-        if($CloudMissing.Since.ContainsKey($path)){$CloudMissing.Since.Remove($path); $CloudMissing.Changed=$true}
+        # The cloud-missing wait ends when the file is handled (done, or sent to review). A
+        # transient error (Graph, network, a busy file) says nothing about the cloud copy and
+        # keeps the 24-hour wait running.
+        if($CloudMissing.Since.ContainsKey($path) -and (-not $r.Failed -or @(@($r.Errors) | Where-Object {Test-LibraryReviewRequired ([string]$_)}).Count)){$CloudMissing.Since.Remove($path); $CloudMissing.Changed=$true}
         if($r.PSObject.Properties['FileTracked']){
             if($r.FileTracked -and $null -ne $r.FileEntry){$State.Files[$path]=$r.FileEntry}
             elseif(-not $r.FileTracked){$State.Files.Remove($path) | Out-Null}
@@ -1872,12 +1935,12 @@ function Invoke-LibraryCycle {
             }
             if($scanResult){foreach($path in $scanResult.Paths){if(-not $reviewSet.Contains($path)){$found.Add($path)}}}
             # The delta check updates and saves this same state object, so no reload is needed.
-            # Changes to files it does not track go to awaiting.json.
+            # Changes to files it does not track go to awaiting.json, saved before the cursor.
+            # (The engine runs the save; it reaches this feed by its distinctive name.)
             Publish-LibraryProgress $report $Root 'ReadingCloudChanges'
-            $sink=New-Object 'System.Collections.Generic.List[object]'
-            foreach($path in @(Get-CloudRemoteChangedPaths -Config $target -MaxPages 1 -State $state -UntrackedSink $sink)){$found.Add([string]$path)}
-            if(Add-LibraryAwaitingItems -Target $target -Awaiting $awaiting -Items $sink.ToArray() -NowUtc (Get-LibraryUtcNow)){Save-LibraryAwaiting -Folder $folder -Awaiting $awaiting}
-            $sink=$null
+            $cycleAwaitingFeed=@{Sink=(New-Object 'System.Collections.Generic.List[object]');Awaiting=$awaiting;Target=$target;Folder=$folder;Changed=$false}
+            try{foreach($path in @(Get-CloudRemoteChangedPaths -Config $target -MaxPages 1 -State $state -UntrackedSink $cycleAwaitingFeed.Sink -BeforeCursorSave {Save-LibraryAwaitingFeed $cycleAwaitingFeed})){$found.Add([string]$path)}}
+            finally{Save-LibraryAwaitingFeed $cycleAwaitingFeed; $cycleAwaitingFeed=$null}
         }
         else{
             if($stageIndex -le 0){
@@ -1979,9 +2042,6 @@ $script:ForcedSyncHeartbeatSeconds = 20
 $script:ForcedSyncSettleIntervalSeconds = 60
 $script:ForcedSyncSliceSeconds = 60
 $script:ForcedSyncTransferBatch = 500
-# A day's run that falls due while this process is running is never "missed", however late
-# its first chance comes.
-$script:LibraryProcessStartedUtc = [DateTime]::UtcNow
 
 function Get-LibraryForcedSlot {
     param([DateTime]$NowUtc, [string]$Time, [string]$TimeZoneId)
@@ -2008,16 +2068,17 @@ function New-LibraryForcedEntry {
     # yet"; CurrentLibrary names the one being worked on), Blocked, or Skipped.
     return [ordered]@{ Id = $Id; Name = $Name; Status = $Status; CloudChanges = 0; LocalSwept = 0; Pulled = 0; Pushed = 0; Verified = 0
         WaitingForOneDrive = 0; Stuck = 0; Review = 0; Pending = 0; Failed = 0; CloudNotApplied = 0; NotAppliedPaths = @()
-        DeltaComplete = $false; SweepComplete = $false; Error = $Message }
+        StaleAwaiting = 0; CloudUnresolved = 0; DeltaComplete = $false; SweepComplete = $false; Error = $Message }
 }
 
 function New-LibraryForcedRecord {
     param([string]$RunId, [string]$Trigger, [string]$DueLocal, [DateTime]$NowUtc, [int]$MaxMinutes)
-    # CurrentLibraryId and SettleUntilUtc are this supervisor's resume position.
+    # CurrentLibraryId and SettleUntilUtc are this supervisor's resume position. StopReason is
+    # why a finished run stopped early (Get-LibraryStopReason): 'Interactive' lets it continue.
     return [ordered]@{ RunId = $RunId; Trigger = $Trigger; DueLocal = $DueLocal; StartedUtc = $NowUtc.ToString('o'); FinishedUtc = ''
         DeadlineUtc = $NowUtc.AddMinutes($MaxMinutes).ToString('o'); HeartbeatUtc = [DateTime]::UtcNow.ToString('o'); Status = 'Running'
         Stage = 'CloudChanges'; CurrentLibrary = ''; CurrentLibraryId = ''; OneDriveRunning = ($null -ne (Get-LibraryOneDriveStartedUtc))
-        SettleUntilUtc = ''; Libraries = @(); Summary = '' }
+        SettleUntilUtc = ''; StopReason = ''; Libraries = @(); Summary = '' }
 }
 
 function ConvertTo-LibraryForcedRecord {
@@ -2129,48 +2190,49 @@ function Update-LibraryForcedEntry {
     $Entry.Pending = @($State.PendingPaths).Count
     $Entry.Review = @($State.ReviewPaths).Count
     if ($Selection) { $Entry.WaitingForOneDrive = [int]$Selection.Waiting; $Entry.Stuck = [int]$Selection.StuckCount }
-    $Entry.CloudNotApplied = $Awaiting.Count
-    $Entry.NotAppliedPaths = @(Get-LibraryAwaitingPaths -Awaiting $Awaiting)
+    Set-LibraryForcedAwaiting -Entry $Entry -Awaiting $Awaiting
     $failing = Get-LibraryForcedMap $Run.Failing ([string]$Entry.Id)
     $Entry.Failed = $failing.Count
-    $Entry.Error = if ($failing.Count) { [string]@($failing.Values)[0] } else { '' }
+    $Entry.Error = if ($failing.Count) { [string]@($failing.Values)[0] }
+        elseif ([int]$Entry.CloudUnresolved) { (Format-LibraryCount $Entry.CloudUnresolved 'cloud change' 'cloud changes') + ' could not be matched to a local path: the cloud folder could not be read.' }
+        else { '' }
     Publish-LibraryForcedRecord $Run
 }
+
+# How often a drain saves its cursor; a test sets 0 to save after every page.
+$script:ForcedSyncCheckpointSeconds = 60
 
 function Invoke-LibraryForcedCloudChanges {
     param($Target, $State, [string]$Folder, $Awaiting, $Run, $Entry)
     # Drains the cloud change feed from the saved cursor to its end. The engine saves the
-    # cursor with the tracked paths found so far at least every 60 seconds and calls back after
-    # each page. The callback moves that page's untracked items into awaiting.json, so memory
-    # stays bounded, and says whether to stop. Returns the tracked paths found.
-    # (The callback runs inside the engine; its data is reached by this distinctive name.)
+    # cursor with the tracked paths found so far at least every 60 seconds; before each such
+    # save awaiting.json is saved with the untracked items found so far. After each page the
+    # callback moves that page's untracked items into awaiting (memory stays bounded) and says
+    # whether to stop. Returns the tracked paths found.
+    # (The callbacks run inside the engine; their data is reached by this distinctive name.)
     $forcedSyncFeed = @{ Sink = (New-Object 'System.Collections.Generic.List[object]'); Awaiting = $Awaiting; Target = $Target; Folder = $Folder
-        Run = $Run; Entry = $Entry; Changed = $false; SavedUtc = [DateTime]::UtcNow; PublishedUtc = [DateTime]::UtcNow }
+        Run = $Run; Entry = $Entry; Changed = $false; PublishedUtc = [DateTime]::UtcNow }
     $afterPage = {
         $feed = $forcedSyncFeed
-        if ($feed.Sink.Count) {
-            if (Add-LibraryAwaitingItems -Target $feed.Target -Awaiting $feed.Awaiting -Items $feed.Sink.ToArray() -NowUtc (Get-LibraryUtcNow)) { $feed.Changed = $true }
-            $feed.Sink.Clear()
-        }
+        Move-LibraryAwaitingSink $feed
         $stop = Test-LibraryStopRequested
-        if ($feed.Changed -and ($stop -or ([DateTime]::UtcNow - $feed.SavedUtc).TotalSeconds -ge 20)) {
-            $null = Save-LibraryAwaiting -Folder $feed.Folder -Awaiting $feed.Awaiting
-            $feed.Changed = $false; $feed.SavedUtc = [DateTime]::UtcNow
-        }
         if (([DateTime]::UtcNow - $feed.PublishedUtc).TotalSeconds -ge 10) {
-            $feed.Entry.CloudNotApplied = $feed.Awaiting.Count
+            Set-LibraryForcedAwaiting -Entry $feed.Entry -Awaiting $feed.Awaiting
             $null = Publish-LibraryForcedRecord $feed.Run
             $feed.PublishedUtc = [DateTime]::UtcNow
         }
         return $stop
     }
     $result = @{}
-    $paths = @(Get-CloudRemoteChangedPaths -Config $Target -State $State -Drain -ShouldStop $afterPage -CheckpointSeconds 60 -UntrackedSink $forcedSyncFeed.Sink -Result $result)
-    $null = & $afterPage
-    if ($forcedSyncFeed.Changed) { Save-LibraryAwaiting -Folder $Folder -Awaiting $Awaiting }
+    try {
+        $paths = @(Get-CloudRemoteChangedPaths -Config $Target -State $State -Drain -ShouldStop $afterPage -CheckpointSeconds $script:ForcedSyncCheckpointSeconds -UntrackedSink $forcedSyncFeed.Sink -Result $result -BeforeCursorSave { Save-LibraryAwaitingFeed $forcedSyncFeed })
+    }
+    finally { Save-LibraryAwaitingFeed $forcedSyncFeed }
     $Entry.CloudChanges = [int]$Entry.CloudChanges + [int]$result.Tracked + [int]$result.Untracked
-    $Entry.DeltaComplete = [bool]$result.Complete
-    $Entry.CloudNotApplied = $Awaiting.Count
+    # Changes whose folder could not be read are not in awaiting.json: the drain is not complete.
+    $Entry.CloudUnresolved = [int]$Entry.CloudUnresolved + [int]$result.Unresolved
+    $Entry.DeltaComplete = [bool]$result.Complete -and [int]$Entry.CloudUnresolved -eq 0
+    Set-LibraryForcedAwaiting -Entry $Entry -Awaiting $Awaiting
     Publish-LibraryForcedRecord $Run
     return ,$paths
 }
@@ -2178,7 +2240,8 @@ function Invoke-LibraryForcedCloudChanges {
 function Read-LibraryForcedScan {
     param([string]$Path, [string]$SourceRoot, [string]$RunId)
     # The forced sweep's own cursor, tied to the run: the normal rolling scan is not disturbed,
-    # and a resumed run continues its sweep while a new run starts a fresh one.
+    # and a resumed or continued run (same base RunId) continues its sweep while a new run
+    # starts a fresh one.
     try {
         $saved = Read-LibraryJson $Path
         if ([string]$saved.RunId -ceq $RunId -and $null -ne $saved.PSObject.Properties['KnownChecked']) { $saved.Queue = @($saved.Queue); return $saved }
@@ -2195,7 +2258,7 @@ function Invoke-LibraryForcedSweep {
     # limit), then over every tracked file, in slices of about a minute. After each slice the
     # finds are merged into the queue and saved, then the cursor, so a restart continues.
     $scanFile = Join-Path $Folder 'forced-scan.json'
-    $sweep = Read-LibraryForcedScan -Path $scanFile -SourceRoot $Target.SourceRoot -RunId ([string]$Run.Record.RunId)
+    $sweep = Read-LibraryForcedScan -Path $scanFile -SourceRoot $Target.SourceRoot -RunId (Get-LibraryForcedBaseRunId $Run.Record)
     while (-not ([bool]$sweep.TreeComplete -and [bool]$sweep.KnownComplete)) {
         if (Test-LibraryStopRequested) { break }
         if (-not [bool]$sweep.TreeComplete) {
@@ -2273,10 +2336,12 @@ function Complete-LibraryForcedRun {
     # review never prevent Completed; their count is in the report.
     $record = $Run.Record
     $active = @($record.Libraries | Where-Object { $_.Status -ne 'Skipped' })
-    $totals = @{ Blocked = 0; Unfinished = 0; Stuck = 0; Waiting = 0; NotApplied = 0; Failed = 0; Pending = 0; Review = 0 }
+    $totals = @{ Blocked = 0; Unfinished = 0; Unresolved = 0; Stuck = 0; Waiting = 0; NotApplied = 0; Stale = 0; Failed = 0; Pending = 0; Review = 0 }
     foreach ($entry in $active) {
         $totals.Review += [int]$entry.Review
+        $totals.Stale += [int]$entry.StaleAwaiting
         if ($entry.Status -eq 'Blocked') { $totals.Blocked++; continue }
+        $totals.Unresolved += [int]$entry.CloudUnresolved
         $finished = [bool]$entry.DeltaComplete -and [bool]$entry.SweepComplete
         $clean = $finished -and [int]$entry.Pending -eq 0 -and [int]$entry.WaitingForOneDrive -eq 0 -and [int]$entry.Stuck -eq 0 -and
             [int]$entry.CloudNotApplied -eq 0 -and [int]$entry.Failed -eq 0 -and -not [string]$entry.Error
@@ -2299,6 +2364,7 @@ function Complete-LibraryForcedRun {
     if (-not $active.Count) { $reasons.Add('no library was available to sync') }
     if ($totals.Blocked) { $reasons.Add((Format-LibraryCount $totals.Blocked 'library was blocked' 'libraries were blocked')) }
     if ($totals.Unfinished) { $reasons.Add((Format-LibraryCount $totals.Unfinished 'library was not fully read and swept' 'libraries were not fully read and swept')) }
+    if ($totals.Unresolved) { $reasons.Add((Format-LibraryCount $totals.Unresolved 'cloud change could not be matched to a local path' 'cloud changes could not be matched to a local path')) }
     if ($totals.Stuck) { $reasons.Add((Format-LibraryCount $totals.Stuck 'file is stuck' 'files are stuck')) }
     if ($totals.Waiting) { $reasons.Add((Format-LibraryCount $totals.Waiting 'file is still waiting for OneDrive' 'files are still waiting for OneDrive')) }
     if ($totals.NotApplied) { $reasons.Add((Format-LibraryCount $totals.NotApplied 'cloud change is not yet applied by OneDrive' 'cloud changes are not yet applied by OneDrive')) }
@@ -2309,8 +2375,11 @@ function Complete-LibraryForcedRun {
     $record.Summary = if ($completed) {
         $text = (Format-LibraryCount $active.Count 'library is' 'libraries are') + ' up to date'
         if ($totals.Review) { $text += '; ' + (Format-LibraryCount $totals.Review 'file waits' 'files wait') + ' for manual review' }
+        # Stale awaiting entries do not hold the run, but the summary must not hide them.
+        if ($totals.Stale) { $text += '; ' + (Format-LibraryCount $totals.Stale 'cloud change has' 'cloud changes have') + ' not been applied by OneDrive for over 24 hours' }
         $text + '.'
     } else { 'Forced sync did not complete: ' + ($reasons -join '; ') + '.' }
+    $record.StopReason = $StopReason
     $record.Stage = 'Done'; $record.CurrentLibrary = ''; $record.CurrentLibraryId = ''
     $record.FinishedUtc = (Get-LibraryUtcNow).ToString('o'); $record.HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
 }
@@ -2348,16 +2417,46 @@ function Invoke-LibraryForcedRun {
         $script:ForcedSyncDeadlineUtc = $null
         Complete-LibraryForcedRun -Run $run -StopReason $stopReason -SettleLimit $settleLimit -Failure $failure
         Save-LibraryForcedRecord $Record $Root
+        Remove-LibraryForcedRequest -Record $Record -Root $Root
     }
 }
 
+function Remove-LibraryForcedRequest {
+    param($Record, [string]$Root)
+    # A forced-sync.request made before this run started (the dashboard read the record just
+    # before the run began) was satisfied by it: it is deleted, so it does not start a second
+    # full run. One made after the start is a new request and stays. A request without a
+    # readable RequestedUtc is dated by its file.
+    $path = Join-Path $Root 'forced-sync.request'
+    try {
+        if (-not [IO.File]::Exists($path)) { return }
+        $started = ConvertTo-LibraryUtc $Record.StartedUtc
+        if ($null -eq $started) { return }
+        $requested = $null
+        try { $requested = ConvertTo-LibraryUtc (Read-LibraryJson $path).RequestedUtc } catch { }
+        if ($null -eq $requested) { $requested = [IO.File]::GetLastWriteTimeUtc($path) }
+        if ($requested -le $started) { [IO.File]::Delete($path) }
+    } catch { Write-LibrarySupervisorFault $_ }
+}
+
+function Get-LibraryForcedBaseRunId {
+    param($Record)
+    # The RunId a continuation ('<RunId>-2', '-3' ...) continues; a run's own id otherwise.
+    $runId = [string]$Record.RunId
+    if ([string]$Record.Trigger -eq 'Resume' -and $runId -match '^(.+)-\d+$') { return $Matches[1] }
+    return $runId
+}
+
 function Get-LibraryForcedSyncAction {
-    param([DateTime]$NowUtc, $Options, [string]$Root, [DateTime]$StartedUtc = $script:LibraryProcessStartedUtc)
+    param([DateTime]$NowUtc, $Options, [string]$Root)
     # What forced sync needs now, or $null:
     #   Resume  a Running record whose deadline is ahead (the supervisor restarted during it)
     #   Close   a Running record whose deadline passed: it ends Incomplete
-    #   Run     the day's run is due (Trigger Schedule), or forced-sync.request exists (Manual)
-    #   Missed  the day's run did not start within ForcedSyncCatchUpHours: recorded Failed
+    #   Run     the day's run is due (Trigger Schedule); a run paused for a manual action
+    #           continues before its deadline (Trigger Resume, '<RunId>-2', '-3' ...); or
+    #           forced-sync.request exists (Manual)
+    #   Missed  the day's run did not start within ForcedSyncCatchUpHours of its due time,
+    #           even if the supervisor was running (busy) then: recorded Failed
     #   Skip    mark the day's run handled without running it (forced sync is off, or this
     #           is the first start with forced sync and the due time is long past)
     # A day's run is handled once its id is in forced-sync-schedule.json or in the record.
@@ -2371,10 +2470,16 @@ function Get-LibraryForcedSyncAction {
     $handled = ([string]$schedule.LastScheduledRunId -ceq $slot.Id) -or ($null -ne $record -and [string]$record.RunId -ceq $slot.Id)
     if (-not $handled) {
         $action = if (-not $Options.ForcedSyncEnabled) { 'Skip' }
-            elseif ($NowUtc -le $slot.Utc.AddHours([int]$Options.ForcedSyncCatchUpHours) -or $StartedUtc -le $slot.Utc) { 'Run' }
+            elseif ($NowUtc -le $slot.Utc.AddHours([int]$Options.ForcedSyncCatchUpHours)) { 'Run' }
             elseif ($null -eq $schedule) { 'Skip' }
             else { 'Missed' }
         return [pscustomobject]@{ Action = $action; Record = $record; Slot = $slot; Trigger = 'Schedule' }
+    }
+    # A pause for a manual action does not use up the run: it continues once the pause lifts
+    # (the caller does not start runs while paused), until the run's own deadline.
+    if ($null -ne $record -and [string]$record.Status -eq 'Incomplete' -and [string]$record.StopReason -eq 'Interactive') {
+        $deadline = ConvertTo-LibraryUtc $record.DeadlineUtc
+        if ($null -ne $deadline -and $deadline -gt $NowUtc) { return [pscustomobject]@{ Action = 'Run'; Record = $record; Slot = $slot; Trigger = 'Resume' } }
     }
     if ([IO.File]::Exists((Join-Path $Root 'forced-sync.request'))) { return [pscustomobject]@{ Action = 'Run'; Record = $record; Slot = $slot; Trigger = 'Manual' } }
     return $null
@@ -2383,14 +2488,27 @@ function Get-LibraryForcedSyncAction {
 function Start-LibraryForcedRun {
     param($Action, $Mappings, [string]$Root, $Options, [DateTime]$NowUtc)
     $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $deadline = $null
     if ($Action.Trigger -eq 'Schedule') { $runId = $Action.Slot.Id; $due = $Action.Slot.Local }
+    elseif ($Action.Trigger -eq 'Resume') {
+        # The continuation of a run paused for a manual action: next number, same due time and
+        # deadline. Its sweep continues where the paused run's ended (same base RunId).
+        $base = Get-LibraryForcedBaseRunId $Action.Record
+        $number = 2
+        if ([string]$Action.Record.RunId -ne $base) { $number = 1 + [int]([string]$Action.Record.RunId).Substring($base.Length + 1) }
+        $runId = $base + '-' + $number
+        $dueText = [string]$Action.Record.DueLocal
+        $deadline = (ConvertTo-LibraryUtc $Action.Record.DeadlineUtc).ToString('o')
+    }
     else {
         # Unique per request and never the scheduled run's id.
         $due = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::SpecifyKind($NowUtc, 'Utc'), $Action.Slot.Zone)
         $runId = $due.ToString('yyyyMMdd-HHmm', $invariant) + '-M'
         if ($null -ne $Action.Record -and [string]$Action.Record.RunId -ceq $runId) { $runId = $due.ToString('yyyyMMdd-HHmmss', $invariant) + '-M' }
     }
-    $record = New-LibraryForcedRecord -RunId $runId -Trigger $Action.Trigger -DueLocal $due.ToString('yyyy-MM-ddTHH:mm:ss', $invariant) -NowUtc $NowUtc -MaxMinutes ([int]$Options.ForcedSyncMaxMinutes)
+    if ($Action.Trigger -ne 'Resume') { $dueText = $due.ToString('yyyy-MM-ddTHH:mm:ss', $invariant) }
+    $record = New-LibraryForcedRecord -RunId $runId -Trigger $Action.Trigger -DueLocal $dueText -NowUtc $NowUtc -MaxMinutes ([int]$Options.ForcedSyncMaxMinutes)
+    if ($deadline) { $record.DeadlineUtc = $deadline }
     $record.Libraries = @(foreach ($mapping in @($Mappings)) {
         if ($mapping.Status -eq 'Discovered') { New-LibraryForcedEntry -Id $mapping.Id -Name $mapping.Name }
         else { New-LibraryForcedEntry -Id $mapping.Id -Name $mapping.Name -Status 'Skipped' -Message ('Not synced: ' + $mapping.Status) }
@@ -2405,7 +2523,10 @@ function Start-LibraryForcedRun {
 
 function Invoke-LibraryForcedSyncCheck {
     param($Mappings, [string]$Root)
-    # Called by the supervisor loop (continuous mode) after event ingestion.
+    # Called by the supervisor loop (continuous mode) after event ingestion. Never starts or
+    # resumes a run while sync is paused: a pause that came after the loop's own check would
+    # stop it at once and use up the day. Waiting for the pause uses up nothing.
+    if (Test-LibraryStopRequested) { return }
     $now = Get-LibraryUtcNow
     $options = Update-LibrarySyncOptions
     $action = Get-LibraryForcedSyncAction -NowUtc $now -Options $options -Root $Root
@@ -2424,7 +2545,7 @@ function Invoke-LibraryForcedSyncCheck {
         'Missed' {
             $record = New-LibraryForcedRecord -RunId $action.Slot.Id -Trigger 'Schedule' -DueLocal $action.Slot.Local.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) -NowUtc $now -MaxMinutes 0
             $record.StartedUtc = ''; $record.DeadlineUtc = ''; $record.FinishedUtc = $now.ToString('o'); $record.Status = 'Failed'; $record.Stage = 'Done'
-            $record.Summary = 'The forced sync due at ' + $action.Slot.Local.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' was missed: the supervisor was not running and the ' + [int]$options.ForcedSyncCatchUpHours + '-hour catch-up window has passed.'
+            $record.Summary = 'The forced sync due at ' + $action.Slot.Local.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) + ' was missed: it did not start within the ' + [int]$options.ForcedSyncCatchUpHours + '-hour catch-up window (the supervisor was not running, or was busy).'
             Save-LibraryForcedRecord $record $Root
             Save-LibraryJson ([pscustomobject]@{ LastScheduledRunId = $action.Slot.Id }) (Join-Path $Root 'forced-sync-schedule.json')
         }

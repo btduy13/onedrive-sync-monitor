@@ -17,6 +17,7 @@ $script:Passed = New-Object 'System.Collections.Generic.List[string]'
 # Test doubles, shared with the child processes of the kill tests (written to a file below).
 $stubCode = @'
 $script:RealRepair = ${function:Invoke-CloudPathRepair}
+$script:RealChangedPaths = ${function:Get-CloudRemoteChangedPaths}
 [void](Get-LibraryCloudFilesState -Path $env:TEMP)   # load the native helper before it is stubbed
 $script:Start = [DateTime]::SpecifyKind([DateTime]'2026-12-10T22:30:00', 'Utc')   # 05:30 in UTC+7
 $script:Now = $script:Start
@@ -47,29 +48,33 @@ function Set-CloudThrottleStore { param($Store) $script:ThrottleStores.Add($Stor
 function Repair-CloudInterruptedPulls { param($Config, $DataFolder) $script:PullRepairs.Add([string]$Config.DriveId); return [pscustomobject]@{ Settled = 0; PartialsDeleted = 0; Restored = 0; MovedToRecovery = 0; Running = 0; Kept = 0 } }
 function Get-LibraryCloudFilesState { param($Path) if ($script:CloudStates.ContainsKey($Path)) { return $script:CloudStates[$Path] }; return 8 }
 # The engine contract for the cloud change feed. The test sets pages per drive; the cursor is
-# the next page. A drain checkpoints after every page (allowed: at least every 60 seconds).
+# the next page. A drain checkpoints after every page (allowed: at least every 60 seconds), and
+# BeforeCursorSave runs before every save of the cursor.
 function Get-CloudRemoteChangedPaths {
-    param($Config, [int]$MaxPages = 10, $State = $null, [switch]$Drain, [scriptblock]$ShouldStop, [int]$CheckpointSeconds = 60, $UntrackedSink, $Result)
+    param($Config, [int]$MaxPages = 10, $State = $null, [switch]$Drain, [scriptblock]$ShouldStop, [int]$CheckpointSeconds = 60, $UntrackedSink, $Result, [scriptblock]$BeforeCursorSave)
     $pages = @($script:Feed[[string]$Config.DriveId])
     $position = if ([string]$State.RemoteDeltaLink -match '^page:(\d+)$') { [int]$Matches[1] } else { 0 }
     $script:FeedCalls.Add([pscustomobject]@{ Drive = [string]$Config.DriveId; Drain = [bool]$Drain; HasStop = ($null -ne $ShouldStop); MaxPages = $MaxPages; Sink = ($null -ne $UntrackedSink); From = $position; Checkpoint = $CheckpointSeconds })
     $found = New-Object 'System.Collections.Generic.List[string]'
-    $read = 0; $stopped = $false; $tracked = 0; $untracked = 0
+    $read = 0; $stopped = $false; $tracked = 0; $untracked = 0; $unresolved = 0
     while ($position -lt $pages.Count -and ($Drain -or $read -lt $MaxPages)) {
         $page = $pages[$position]
         if ($page.Block) { & $page.Block }
-        $position++; $read++
+        $position++; $read++; $unresolved += [int]$page.Unresolved
         foreach ($path in @($page.Tracked)) { if ($path) { $found.Add($path); $tracked++ } }
         foreach ($item in @($page.Untracked)) { if ($item) { if ($null -ne $UntrackedSink) { $UntrackedSink.Add($item) }; $untracked++ } }
         $State.RemoteDeltaLink = 'page:' + $position
         if ($Drain) {
-            $State.PendingPaths = Add-LibraryListPaths $State.PendingPaths $found.ToArray(); Save-CloudState $State
+            $State.PendingPaths = Add-LibraryListPaths $State.PendingPaths $found.ToArray()
+            if ($BeforeCursorSave) { & $BeforeCursorSave }
+            Save-CloudState $State
             if ($ShouldStop -and (& $ShouldStop)) { $stopped = $true; break }
         }
     }
     $State.PendingPaths = Add-LibraryListPaths $State.PendingPaths $found.ToArray()
+    if ($BeforeCursorSave) { & $BeforeCursorSave }
     Save-CloudState $State
-    if ($null -ne $Result) { $Result.Pages = $read; $Result.Complete = ($position -ge $pages.Count); $Result.Tracked = $tracked; $Result.Untracked = $untracked; $Result.Unresolved = 0; $Result.Stopped = $stopped }
+    if ($null -ne $Result) { $Result.Pages = $read; $Result.Complete = ($position -ge $pages.Count); $Result.Tracked = $tracked; $Result.Untracked = $untracked; $Result.Unresolved = $unresolved; $Result.Stopped = $stopped }
     return $found.ToArray()
 }
 function New-TestItem([string]$Path, [string]$RemoteId, [DateTime]$Modified, [switch]$Deleted) {
@@ -190,48 +195,47 @@ try {
     $utc = { param($text) [DateTime]::SpecifyKind([DateTime]$text, 'Utc') }
     $marker = { param($id) Save-LibraryJson ([pscustomobject]@{ LastScheduledRunId = $id }) (Join-Path $root 'forced-sync-schedule.json') }
     & $marker '20261210-0500'
-    $before = & $utc '2026-12-10T21:00:00'
-    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T21:59:00') -Options $options -Root $root -StartedUtc $before)) 'A run was due at 04:59.'
-    $due = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:00:00') -Options $options -Root $root -StartedUtc $before
+    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T21:59:00') -Options $options -Root $root)) 'A run was due at 04:59.'
+    $due = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:00:00') -Options $options -Root $root
     Assert ($due.Action -eq 'Run' -and $due.Trigger -eq 'Schedule' -and $due.Slot.Id -eq '20261211-0500' -and $due.Slot.Utc -eq (& $utc '2026-12-10T22:00:00')) 'The 05:00 run (22:00 UTC) was not due.'
-    # Started after the due time: catch-up within 3 hours, missed after.
-    $late = & $utc '2026-12-11T00:30:00'
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T00:59:00') -Options $options -Root $root -StartedUtc $late).Action -eq 'Run') 'A late start within the catch-up window did not run.'
-    $missed = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T01:01:00') -Options $options -Root $root -StartedUtc $late
+    # Catch-up within 3 hours of the due time, missed after: also when the supervisor was running
+    # at the due time but busy, because engineers are at work by then (A6).
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T00:59:00') -Options $options -Root $root).Action -eq 'Run') 'A late start within the catch-up window did not run.'
+    $missed = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T01:01:00') -Options $options -Root $root
     Assert ($missed.Action -eq 'Missed') "A start after the catch-up window was $($missed.Action)."
-    # Running since before the due time: a late first chance still runs.
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T05:00:00') -Options $options -Root $root -StartedUtc $before).Action -eq 'Run') 'A run due while the supervisor was busy was dropped.'
+    $busy = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T05:00:00') -Options $options -Root $root
+    Assert ($busy.Action -eq 'Missed') "A run whose first chance came 7 hours late was $($busy.Action), not missed (A6)."
     # The missed run is recorded once, as Failed with "missed", and the day is then handled.
-    $script:Now = & $utc '2026-12-11T01:01:00'; $script:LibraryProcessStartedUtc = $late
+    $script:Now = & $utc '2026-12-11T01:01:00'
     Invoke-LibraryForcedSyncCheck -Mappings @() -Root $root
     $record = Read-LibraryJson (Join-Path $root 'forced-sync.json')
     Assert ($record.RunId -eq '20261211-0500' -and $record.Status -eq 'Failed' -and $record.Summary -match 'missed' -and $record.Stage -eq 'Done') 'The missed run was not recorded as Failed "missed".'
-    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T02:00:00') -Options $options -Root $root -StartedUtc $late)) 'A missed day was recorded twice.'
+    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T02:00:00') -Options $options -Root $root)) 'A missed day was recorded twice.'
     # Once per day: the next day is due at its own 05:00, not before.
-    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T21:59:00') -Options $options -Root $root -StartedUtc $before)) 'A second run was due the same day.'
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T22:00:00') -Options $options -Root $root -StartedUtc $before).Slot.Id -eq '20261212-0500') 'The next day was not due.'
+    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T21:59:00') -Options $options -Root $root)) 'A second run was due the same day.'
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T22:00:00') -Options $options -Root $root).Slot.Id -eq '20261212-0500') 'The next day was not due.'
     # The configured zone decides, not the machine's (this machine is not in Sydney).
     Assert ([TimeZoneInfo]::Local.Id -ne 'AUS Eastern Standard Time') 'The test needs a machine zone other than Sydney.'
     $sydney = Get-LibrarySyncOptions; $sydney.ForcedSyncTimeZone = 'AUS Eastern Standard Time'
     & $marker '20261210-0500'
     Remove-Item -LiteralPath (Join-Path $root 'forced-sync.json')
-    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T17:59:00') -Options $sydney -Root $root -StartedUtc $before)) 'Sydney 04:59 was due.'
-    $sydneyDue = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T18:00:00') -Options $sydney -Root $root -StartedUtc (& $utc '2026-12-10T17:00:00')
+    Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T17:59:00') -Options $sydney -Root $root)) 'Sydney 04:59 was due.'
+    $sydneyDue = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T18:00:00') -Options $sydney -Root $root
     Assert ($sydneyDue.Action -eq 'Run' -and $sydneyDue.Slot.Id -eq '20261211-0500') 'Sydney 05:00 (18:00 UTC) was not due.'
     $unknown = Get-LibrarySyncOptions; $unknown.ForcedSyncTimeZone = 'No Such Zone'
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:00:00') -Options $unknown -Root $root -StartedUtc $before).Slot.Id -eq '20261211-0500') 'An unknown zone did not fall back to UTC+7 like the monitor.'
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:00:00') -Options $unknown -Root $root).Slot.Id -eq '20261211-0500') 'An unknown zone did not fall back to UTC+7 like the monitor.'
     # Off: the day is marked handled without a run. First start long after the due time: no "missed".
     $off = Get-LibrarySyncOptions; $off.ForcedSyncEnabled = $false
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:30:00') -Options $off -Root $root -StartedUtc $before).Action -eq 'Skip') 'Forced sync ran while it was off.'
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:30:00') -Options $off -Root $root).Action -eq 'Skip') 'Forced sync ran while it was off.'
     Remove-Item -LiteralPath (Join-Path $root 'forced-sync-schedule.json')
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T09:00:00') -Options $options -Root $root -StartedUtc (& $utc '2026-12-11T08:59:00')).Action -eq 'Skip') 'The first start of 1.8.0 reported a missed run.'
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T09:00:00') -Options $options -Root $root).Action -eq 'Skip') 'The first start of 1.8.0 reported a missed run.'
     # Manual request when the day is handled; a Running record resumes or is closed.
     & $marker '20261211-0500'
     [IO.File]::WriteAllText((Join-Path $root 'forced-sync.request'), '{}')
-    $manual = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T09:00:00') -Options $options -Root $root -StartedUtc $before
+    $manual = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T09:00:00') -Options $options -Root $root
     Assert ($manual.Action -eq 'Run' -and $manual.Trigger -eq 'Manual') 'A manual request did not start a run.'
     & $marker '20261210-0500'
-    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:10:00') -Options $options -Root $root -StartedUtc $before).Trigger -eq 'Schedule') 'A request took the place of the due scheduled run.'
+    Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:10:00') -Options $options -Root $root).Trigger -eq 'Schedule') 'A request took the place of the due scheduled run.'
     Remove-Item -LiteralPath (Join-Path $root 'forced-sync.request')
     Save-LibraryJson ([ordered]@{ RunId = '20261211-0500'; Status = 'Running'; Stage = 'Transfers'; DeadlineUtc = '2026-12-11T00:30:00.0000000Z'; Libraries = @() }) (Join-Path $root 'forced-sync.json') -Stream
     Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T00:00:00') -Options $options -Root $root).Action -eq 'Resume') 'A Running record before its deadline was not resumed.'
@@ -239,7 +243,6 @@ try {
     Invoke-LibraryForcedSyncCheck -Mappings @() -Root $root
     $closed = Read-LibraryJson (Join-Path $root 'forced-sync.json')
     Assert ($closed.RunId -eq '20261211-0500' -and $closed.Status -eq 'Incomplete' -and $closed.Summary -match 'deadline passed' -and $closed.FinishedUtc) 'A Running record past its deadline was not closed Incomplete under its own RunId.'
-    $script:LibraryProcessStartedUtc = [DateTime]::UtcNow
     Reset-TestDoubles
     $script:Passed.Add('schedule')
 }
@@ -541,6 +544,9 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     $lib = $env9.Lib
     $DataRoot = $env9.Root
     [void](Add-TestFile $lib 'docs\gone.dwg' 'deleted in SharePoint, OneDrive has not applied it')
+    # A5: the same for a tracked file (its deletion arrives as a tracked cloud change).
+    [void](Add-TestFile $lib 'docs\tracked-gone.dwg' 'tracked, deleted in SharePoint')
+    Add-TestBaseline $lib 'docs\tracked-gone.dwg'
     $rescue = Add-TestFile $lib 'docs\rescue.dwg' 'OneDrive stalled on this one'
     $script:CloudStates[$rescue] = 0
     Edit-TestState $lib { param($state) $state.LastEveningSweepUtc = [DateTime]::UtcNow.ToString('o'); $state.PendingPaths = @('docs\rescue.dwg'); $state.UnsyncedSince['docs\rescue.dwg'] = $script:Now.AddHours(-1).ToString('o') }
@@ -561,11 +567,12 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
         return (& $script:RealRepair @PSBoundParameters)
     }
     # Cycle 1: the in-sync file with no cloud copy waits; the stalled one is rescued with a create.
-    $script:Feed[$lib.DriveId] = @(@{ Tracked = @(); Untracked = @(New-TestItem 'cloud\placeholder.dwg' 'rp' ([DateTime]::UtcNow)) })
+    $script:Feed[$lib.DriveId] = @(@{ Tracked = @('docs\tracked-gone.dwg'); Untracked = @(New-TestItem 'cloud\placeholder.dwg' 'rp' ([DateTime]::UtcNow)) })
     $report = Invoke-LibraryCycle -Mapping $lib.Mapping -Root $env9.Root
     $state = Read-CloudState -Path $lib.StatePath
-    Assert (@($script:sent | Where-Object { $_ -like 'docs\gone.dwg|*' }).Count -eq 0) 'A file deleted in SharePoint was uploaded again.'
+    Assert (@($script:sent | Where-Object { $_ -like 'docs\gone.dwg|*' -or $_ -like 'docs\tracked-gone.dwg|*' }).Count -eq 0) 'A file deleted in SharePoint was uploaded again.'
     Assert (@($state.PendingPaths) -contains 'docs\gone.dwg' -and (Read-LibraryCloudMissing $lib.Folder).Since.ContainsKey('docs\gone.dwg')) 'The waiting file left the queue or has no timer.'
+    Assert (@($state.ReviewPaths) -notcontains 'docs\tracked-gone.dwg' -and @($state.PendingPaths) -contains 'docs\tracked-gone.dwg' -and (Read-LibraryCloudMissing $lib.Folder).Since.ContainsKey('docs\tracked-gone.dwg') -and $state.Files.ContainsKey('docs\tracked-gone.dwg')) "A tracked file whose cloud copy is gone did not wait 24 hours for OneDrive (A5): review '$(@($state.ReviewPaths) -join ',')'."
     Assert (($script:sent -join ',') -eq 'docs\rescue.dwg|True') "The stall rescue did not create the file once ($($script:sent -join ','))."
     $rescueRepair = @($script:Repairs | Where-Object { $_.Path -eq 'docs\rescue.dwg' })[0]
     $goneRepair = @($script:Repairs | Where-Object { $_.Path -eq 'docs\gone.dwg' })[0]
@@ -583,6 +590,7 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     [void](Invoke-LibraryCycle -Mapping $lib.Mapping -Root $env9.Root)
     $state = Read-CloudState -Path $lib.StatePath
     Assert (@($state.ReviewPaths) -contains 'docs\gone.dwg' -and [string]$state.ReviewReasons['docs\gone.dwg'] -match 'no verified baseline') 'After 24 hours the file did not go to review.'
+    Assert (@($state.ReviewPaths) -contains 'docs\tracked-gone.dwg' -and [string]$state.ReviewReasons['docs\tracked-gone.dwg'] -match 'deleted independently' -and @($script:sent | Where-Object { $_ -like 'docs\tracked-gone.dwg|*' }).Count -eq 0) 'After 24 hours the tracked file did not go to review, or it was uploaded.'
     Assert (@($script:sent | Where-Object { $_ -like 'docs\gone.dwg|*' }).Count -eq 0 -and -not (Read-LibraryCloudMissing $lib.Folder).Since.ContainsKey('docs\gone.dwg')) 'The reviewed file was uploaded or kept its timer.'
     Reset-TestDoubles
     $script:Passed.Add('S1 with the real hand-off and worker; normal cycle feeds awaiting.json')
@@ -620,7 +628,7 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     Assert (-not $awaiting.ContainsKey('m')) 'A deleted item stayed in awaiting.'
     Save-LibraryAwaiting $lib.Folder $awaiting
     $saved = @(Read-LibraryJson (Join-Path $lib.Folder 'awaiting.json'))
-    Assert ($saved.Count -eq 2 -and ($saved[0].PSObject.Properties.Name -join ',') -eq 'Path,RemoteId,Size,LastModifiedUtc,FirstSeenUtc') 'awaiting.json is not a list of {Path, RemoteId, Size, LastModifiedUtc, FirstSeenUtc}.'
+    Assert ($saved.Count -eq 2 -and ($saved[0].PSObject.Properties.Name -join ',') -eq 'Path,RemoteId,Size,LastModifiedUtc,FirstSeenUtc,Deleted') 'awaiting.json is not a list of {Path, RemoteId, Size, LastModifiedUtc, FirstSeenUtc, Deleted}.'
     # Prune: OneDrive applied the change (newer local write time), or the path is ignored now.
     $awaiting = Read-LibraryAwaiting $lib.Folder
     [IO.File]::SetLastWriteTimeUtc($old, $cloudTime)
@@ -717,6 +725,252 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     Assert ([IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\cloud-backup.log')) -match 'PULL-JOURNAL Library a: Settled 1, PartialsDeleted 1, Restored 1\r?\n') 'What the pull journal settled was not logged.'
     Reset-TestDoubles
     $script:Passed.Add('S3 persisted fingerprint, S4 stop inside scan and decisions, S13 pull journal at start')
+}
+
+# ---- 13. Pauses and the day's run: contracts 1, 2 and 3 (A1) ------------------------------------
+& {
+    # A pause that appears after the loop's own stop check (during event ingestion) starts no
+    # run, and waiting for it does not use up the day.
+    $env13 = New-TestEnv
+    $DataRoot = $env13.Root
+    $marker = Join-Path $env13.Root 'forced-sync-schedule.json'
+    Save-LibraryJson ([pscustomobject]@{ LastScheduledRunId = '20261210-0500' }) $marker
+    [void](Add-TestFile $env13.Lib 'docs\c1.txt')
+    $stopFile = Join-Path $env13.Root 'supervisor.stop'
+    foreach ($pause in 'interactive 4242 2026-12-10T22:29:00Z', 'operator 2026-12-10T22:29:00Z') {
+        [IO.File]::WriteAllText($stopFile, $pause)
+        Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+        Assert (-not (Test-Path -LiteralPath (Join-Path $env13.Root 'forced-sync.json')) -and $script:FeedCalls.Count -eq 0) "A run started while sync was paused ($pause)."
+        Assert ((Read-LibraryJson $marker).LastScheduledRunId -eq '20261210-0500') "Waiting for the pause ($pause) used up the day."
+    }
+    Remove-Item -LiteralPath $stopFile
+    Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+    $record = Read-TestRecord $env13
+    Assert ($record.RunId -eq '20261211-0500' -and $record.Trigger -eq 'Schedule' -and $record.Status -eq 'Completed') "After the pause the day's run did not run: $($record.RunId) $($record.Status) $($record.Summary)"
+    Reset-TestDoubles
+
+    # An interactive pause ends the run Incomplete without using up the day: when it lifts before
+    # the deadline, '<RunId>-2' continues it (Trigger Resume, same due time and deadline), then '-3'.
+    $env13 = New-TestEnv
+    $DataRoot = $env13.Root
+    foreach ($i in 1..3) { [void](Add-TestFile $env13.Lib "docs\i$i.txt") }
+    $stopFile = Join-Path $env13.Root 'supervisor.stop'
+    $script:pauses = 2
+    $script:RepairHook = [scriptblock]::Create("param(`$Path) if (`$script:pauses -gt 0) { `$script:pauses--; [IO.File]::WriteAllText('$stopFile', 'interactive 4242 2026-12-10T22:31:00Z') }; return `$null")
+    $paused = Invoke-TestForcedRun $env13
+    Assert ($paused.Status -eq 'Incomplete' -and $paused.Summary -match 'paused for a manual action' -and $paused.StopReason -eq 'Interactive' -and $script:Repairs.Count -eq 1) "Interactive pause: $($paused.Status)/$($paused.StopReason) after $($script:Repairs.Count) transfers: $($paused.Summary)"
+    Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+    Assert ((Read-TestRecord $env13).RunId -eq $paused.RunId) 'A continuation started while sync was still paused.'
+    $runs = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($round in 2, 3) {
+        Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue   # absent when no continuation ran
+        $script:Now = $script:Now.AddMinutes(5)
+        Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+        $runs.Add((Read-TestRecord $env13))
+    }
+    $second = $runs[0]; $third = $runs[1]
+    Assert ($second.RunId -eq ($paused.RunId + '-2') -and $second.Trigger -eq 'Resume' -and $second.DeadlineUtc -eq $paused.DeadlineUtc -and $second.DueLocal -eq $paused.DueLocal -and $second.Status -eq 'Incomplete' -and $second.StopReason -eq 'Interactive') "First continuation: $($second.RunId) $($second.Trigger) $($second.Status) deadline $($second.DeadlineUtc) (paused run: $($paused.DeadlineUtc))."
+    Assert ($third.RunId -eq ($paused.RunId + '-3') -and $third.Trigger -eq 'Resume' -and $third.DeadlineUtc -eq $paused.DeadlineUtc -and $third.Status -eq 'Completed') "Second continuation: $($third.RunId) $($third.Status): $($third.Summary)"
+    Assert ($script:Repairs.Count -eq 3 -and @($script:Repairs | ForEach-Object { $_.Path } | Sort-Object -Unique).Count -eq 3) "The continuations transferred $($script:Repairs.Count) times for 3 files."
+    Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+    Assert ((Read-TestRecord $env13).RunId -eq $third.RunId) 'The day ran again after its continuation completed.'
+    Reset-TestDoubles
+
+    # No continuation after the deadline, and none after an operator pause: the operator meant it.
+    foreach ($case in 'deadline', 'operator') {
+        $env13 = New-TestEnv
+        $DataRoot = $env13.Root
+        [void](Add-TestFile $env13.Lib 'docs\x1.txt'); [void](Add-TestFile $env13.Lib 'docs\x2.txt')
+        $stopFile = Join-Path $env13.Root 'supervisor.stop'
+        $pauseText = if ($case -eq 'operator') { 'operator 2026-12-10T22:31:00Z' } else { 'interactive 4242 2026-12-10T22:31:00Z' }
+        $script:RepairHook = [scriptblock]::Create("param(`$Path) [IO.File]::WriteAllText('$stopFile', '$pauseText'); return `$null")
+        $paused = Invoke-TestForcedRun $env13
+        $reason = if ($case -eq 'operator') { 'Paused' } else { 'Interactive' }
+        Assert ($paused.Status -eq 'Incomplete' -and $paused.StopReason -eq $reason) "$case`: the paused run is $($paused.Status)/$($paused.StopReason)."
+        Remove-Item -LiteralPath $stopFile
+        $script:Now = if ($case -eq 'deadline') { (ConvertTo-LibraryUtc $paused.DeadlineUtc).AddMinutes(1) } else { $script:Now.AddMinutes(5) }
+        Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
+        Assert ((Read-TestRecord $env13).RunId -eq $paused.RunId -and $script:Repairs.Count -eq 1) "A run paused ($case) was continued."
+        Reset-TestDoubles
+    }
+    $script:Passed.Add('no start while paused, continuation after a manual action, none after the operator or the deadline (A1)')
+}
+
+# ---- 14. A request made before the run started was satisfied by it (A7); config.json (A11) ----
+& {
+    $env14 = New-TestEnv
+    $DataRoot = $env14.Root
+    [void](Add-TestFile $env14.Lib 'docs\r1.txt')
+    $requestFile = Join-Path $env14.Root 'forced-sync.request'
+    # The dashboard read the record before the run started and wrote its request just after the
+    # run had removed the old one.
+    $script:RepairHook = [scriptblock]::Create("param(`$Path) [IO.File]::WriteAllText('$requestFile', '{""RequestedUtc"":""2026-12-10T22:29:59Z"",""RequestedBy"":""dashboard""}'); return `$null")
+    $first = Invoke-TestForcedRun $env14
+    Assert ($first.Status -eq 'Completed' -and -not (Test-Path -LiteralPath $requestFile)) 'A request made before the run started was left for a second run (A7).'
+    Invoke-LibraryForcedSyncCheck -Mappings $env14.Mappings -Root $env14.Root
+    Assert ((Read-TestRecord $env14).RunId -eq $first.RunId) 'A second full run started for a request the first one satisfied.'
+    # A request made after the run started is a new one: it runs next.
+    [void](Add-TestFile $env14.Lib 'docs\r2.txt')
+    $script:RepairHook = [scriptblock]::Create("param(`$Path) [IO.File]::WriteAllText('$requestFile', '{""RequestedUtc"":""2026-12-10T22:40:00Z"",""RequestedBy"":""dashboard""}'); return `$null")
+    $script:Now = $script:Start.AddMinutes(5)
+    $second = Invoke-TestForcedRun $env14
+    Assert (Test-Path -LiteralPath $requestFile) 'A request made during the run was dropped.'
+    $script:RepairHook = $null
+    $script:Now = $script:Start.AddMinutes(15)
+    Invoke-LibraryForcedSyncCheck -Mappings $env14.Mappings -Root $env14.Root
+    Assert ((Read-TestRecord $env14).RunId -ne $second.RunId -and -not (Test-Path -LiteralPath $requestFile)) 'A request made during the run did not start the next run.'
+    Reset-TestDoubles
+
+    # A11: config.json missing, empty or half written keeps the last good settings; a first start
+    # without a readable one uses the defaults. Both are logged.
+    $env14 = New-TestEnv
+    $DataRoot = $env14.Root
+    $configPath = Join-Path (Split-Path -Parent $env14.Root) 'config.json'
+    $log = Join-Path $env14.Root 'supervisor-error.log'
+    Remove-Item -LiteralPath $configPath
+    $defaults = Get-LibrarySyncOptions
+    Assert ($defaults.ForcedSyncEnabled -and $defaults.ForcedSyncTime -eq '05:00' -and [IO.File]::Exists($log) -and [IO.File]::ReadAllText($log) -match 'config\.json') 'A first start without config.json did not use the defaults and say so.'
+    Save-LibraryJson ([pscustomobject]@{ ForcedSyncEnabled = $false; ForcedSyncTime = '06:30'; HandoffMinutes = 10; TransferThreads = 1 }) $configPath
+    $good = Get-LibrarySyncOptions
+    Assert (-not $good.ForcedSyncEnabled -and $good.ForcedSyncTime -eq '06:30') 'config.json was not read.'
+    $good.ForcedSyncTime = '07:00'   # a caller changing its copy does not change the kept settings
+    foreach ($broken in 'missing', 'empty', 'half written') {
+        switch ($broken) {
+            'missing' { Remove-Item -LiteralPath $configPath }
+            'empty' { [IO.File]::WriteAllText($configPath, '') }
+            'half written' { [IO.File]::WriteAllText($configPath, '{"ForcedSyncEnabled": fal') }
+        }
+        $options = Get-LibrarySyncOptions
+        Assert (-not $options.ForcedSyncEnabled -and $options.ForcedSyncTime -eq '06:30') "A $broken config.json brought back the defaults (forced sync on at 05:00)."
+    }
+    Assert ([IO.File]::ReadAllText($log) -match 'last good') 'An unreadable config.json was not logged.'
+    # The supervisor's check at 05:30 with config.json half written: forced sync stays off.
+    Save-LibraryJson ([pscustomobject]@{ LastScheduledRunId = '20261210-0500' }) (Join-Path $env14.Root 'forced-sync-schedule.json')
+    Invoke-LibraryForcedSyncCheck -Mappings $env14.Mappings -Root $env14.Root
+    Assert (-not (Test-Path -LiteralPath (Join-Path $env14.Root 'forced-sync.json'))) 'A forced sync that is off ran while config.json was being saved.'
+    Reset-TestDoubles
+    $script:Passed.Add('request satisfied by its run (A7), unreadable config.json keeps the last good settings (A11)')
+}
+
+# ---- 15. awaiting.json: stale after 24 hours (A2); a cloud deletion waits for the local file (A10) ---
+& {
+    $script:settleWaits = 0
+    function Wait-LibraryForcedSettle { param($Seconds) $script:settleWaits++; $script:Now = $script:Now.AddMinutes(6) }
+    # An entry OneDrive never applies (its folder was renamed in SharePoint first) stops holding
+    # the run after 24 hours: Completed, StaleAwaiting 1, still listed, and Settle does not wait.
+    $env15 = New-TestEnv -SettleMinutes 30
+    $lib = $env15.Lib
+    $DataRoot = $env15.Root
+    $old = [pscustomobject]@{ Path = 'A\x.dwg'; RemoteId = 'item-x'; Size = 10; LastModifiedUtc = $script:Now.AddHours(-26).ToString('o'); FirstSeenUtc = $script:Now.AddHours(-25).ToString('o'); Deleted = $false }
+    Save-LibraryJson @($old) (Join-Path $lib.Folder 'awaiting.json') -Stream
+    $record = Invoke-TestForcedRun $env15
+    $entry = @($record.Libraries)[0]
+    Assert ($record.Status -eq 'Completed' -and $entry.CloudNotApplied -eq 0 -and $entry.StaleAwaiting -eq 1 -and @($entry.NotAppliedPaths) -contains 'A\x.dwg' -and $script:settleWaits -eq 0) "Stale entry (A2): $($record.Status), not applied $($entry.CloudNotApplied), stale $($entry.StaleAwaiting), settle waits $($script:settleWaits): $($record.Summary)"
+    Assert ($record.Summary -match '1 cloud change has not been applied by OneDrive for over 24 hours') "Summary: $($record.Summary)"
+    # A fresh entry beside it still holds the run.
+    $fresh = [pscustomobject]@{ Path = 'A\y.dwg'; RemoteId = 'item-y'; Size = 10; LastModifiedUtc = $script:Now.AddHours(-2).ToString('o'); FirstSeenUtc = $script:Now.AddHours(-1).ToString('o'); Deleted = $false }
+    Save-LibraryJson @($old, $fresh) (Join-Path $lib.Folder 'awaiting.json') -Stream
+    $script:settleWaits = 0
+    $record = Invoke-TestForcedRun $env15
+    $entry = @($record.Libraries)[0]
+    Assert ($record.Status -eq 'Incomplete' -and $entry.CloudNotApplied -eq 1 -and $entry.StaleAwaiting -eq 1 -and $record.Summary -match '1 cloud change is not yet applied' -and $script:settleWaits -eq 5) "Fresh and stale: $($record.Status), not applied $($entry.CloudNotApplied), stale $($entry.StaleAwaiting), waits $($script:settleWaits): $($record.Summary)"
+    Reset-TestDoubles
+
+    # A10: an untracked file changed in the cloud and then deleted there, while its older copy is
+    # still on the share (an online-only placeholder): the run waits until OneDrive removes it.
+    $env15 = New-TestEnv
+    $lib = $env15.Lib
+    $DataRoot = $env15.Root
+    $local = Add-TestFile $lib 'docs\old-copy.dwg'
+    [IO.File]::SetLastWriteTimeUtc($local, [DateTime]::UtcNow.AddDays(-3))
+    [IO.File]::SetAttributes($local, [IO.FileAttributes]::Offline)
+    $cloudTime = [DateTime]::UtcNow.AddDays(-1)
+    $script:Feed[$lib.DriveId] = @(
+        @{ Tracked = @(); Untracked = @(New-TestItem 'docs\old-copy.dwg' 'od' $cloudTime) },
+        @{ Tracked = @(); Untracked = @(New-TestItem '' 'od' $cloudTime -Deleted) })
+    $record = Invoke-TestForcedRun $env15
+    $entry = @($record.Libraries)[0]
+    Assert ($record.Status -eq 'Incomplete' -and $entry.CloudNotApplied -eq 1 -and @($entry.NotAppliedPaths) -contains 'docs\old-copy.dwg') "A cloud deletion OneDrive has not applied let the run complete (A10): $($record.Status), not applied $($entry.CloudNotApplied): $($record.Summary)"
+    [IO.File]::SetAttributes($local, [IO.FileAttributes]::Normal)
+    [IO.File]::Delete($local)
+    $record = Invoke-TestForcedRun $env15
+    Assert ($record.Status -eq 'Completed' -and @($record.Libraries)[0].CloudNotApplied -eq 0) "Once OneDrive removed the local file the run did not complete: $($record.Summary)"
+    Reset-TestDoubles
+    $script:Passed.Add('stale awaiting entries (A2), cloud deletions wait for the local file (A10)')
+}
+
+# ---- 16. The cloud change drain: awaiting saved before the cursor (A3), unresolved changes (A4) ---
+& {
+    # A4: changes whose folder could not be read leave the drain incomplete; the report says how many.
+    $env16 = New-TestEnv
+    $DataRoot = $env16.Root
+    $script:Feed[$env16.Lib.DriveId] = @(@{ Tracked = @(); Untracked = @(); Unresolved = 2 })
+    $record = Invoke-TestForcedRun $env16
+    $entry = @($record.Libraries)[0]
+    Assert ($record.Status -eq 'Incomplete' -and -not $entry.DeltaComplete -and $entry.CloudUnresolved -eq 2 -and $entry.Error -match '2 cloud changes' -and $record.Summary -match '2 cloud changes could not be matched to a local path') "Unresolved changes (A4): $($record.Status), delta complete $($entry.DeltaComplete), error '$($entry.Error)': $($record.Summary)"
+    Reset-TestDoubles
+
+    # A3, with the real engine: Graph fails on page 3. The cursor stays after page 2 and
+    # awaiting.json holds the untracked changes of pages 1 and 2. Every save of the cursor,
+    # at a checkpoint or on the failure, finds the entries of the pages it covers on disk first.
+    $env16 = New-TestEnv
+    $lib = $env16.Lib
+    $DataRoot = $env16.Root
+    Edit-TestState $lib { param($state) $state.RemoteDeltaLink = 'https://graph.invalid/page1' }
+    function Get-CloudRemoteChangedPaths { & $script:RealChangedPaths @args }
+    function Invoke-CloudGraph {
+        param([string]$Method, [string]$Uri, $Body, $Headers, $InputFilePath, $OutputFilePath, $MaxAttempts, [scriptblock]$ShouldStop)
+        if ($Uri -like '*page3') { throw 'HTTP 403 Forbidden (simulated)' }
+        $n = if ($Uri -like '*page2') { 2 } else { 1 }
+        $items = @(foreach ($k in 1, 2) { [pscustomobject]@{ id = "f$n$k"; name = "new$n$k.dwg"; eTag = 'e'; size = 10; file = @{}
+            parentReference = [pscustomobject]@{ id = 'folder-a'; path = '/drives/d/root:/A' }; lastModifiedDateTime = '2026-12-10T21:00:00Z' } })
+        return [pscustomobject]@{ value = $items; '@odata.nextLink' = ('https://graph.invalid/page' + ($n + 1)) }
+    }
+    $awaitingFile = Join-Path $lib.Folder 'awaiting.json'
+    $script:cursorSaves = New-Object 'System.Collections.Generic.List[object]'
+    function Save-CloudState {
+        param($State, [string]$Path = $StatePath)
+        $onDisk = if ([IO.File]::Exists($awaitingFile)) { @(Read-LibraryJson $awaitingFile).Count } else { 0 }
+        $script:cursorSaves.Add([pscustomobject]@{ Next = [string]$State.RemoteDeltaNextLink; Awaiting = $onDisk })
+        Write-CloudJsonFile -Value $State -Path $Path -Depth 8 -Stream
+    }
+    $script:ForcedSyncCheckpointSeconds = 0
+    try { $record = Invoke-TestForcedRun $env16 } finally { $script:ForcedSyncCheckpointSeconds = 60 }
+    $saved = Read-CloudState -Path $lib.StatePath
+    $awaiting = @(Read-LibraryJson $awaitingFile)
+    Assert ($saved.RemoteDeltaNextLink -eq 'https://graph.invalid/page3' -and $awaiting.Count -eq 4 -and @($record.Libraries)[0].Status -eq 'Blocked') "After a Graph failure the cursor is at '$($saved.RemoteDeltaNextLink)' and awaiting.json holds $($awaiting.Count) of 4 changes (A3)."
+    $covered = @{ 'https://graph.invalid/page2' = 2; 'https://graph.invalid/page3' = 4 }
+    $checked = 0
+    foreach ($save in $script:cursorSaves) {
+        if (-not $covered.ContainsKey($save.Next)) { continue }
+        $checked++
+        Assert ($save.Awaiting -ge $covered[$save.Next]) "The cursor $($save.Next) was saved while awaiting.json held $($save.Awaiting) of its $($covered[$save.Next]) entries."
+    }
+    Assert ($checked -ge 3) "The drain saved its cursor $checked times; a checkpoint after each page and one on the failure were expected."
+    Reset-TestDoubles
+    $script:Passed.Add('awaiting saved before every cursor save (A3), unresolved cloud changes reported (A4)')
+}
+
+# ---- 17. The 24-hour cloud-missing wait survives a transient error (A9) --------------------------
+& {
+    $env17 = New-TestEnv
+    $lib = $env17.Lib
+    $DataRoot = $env17.Root
+    [void](Add-TestFile $lib 'docs\gone.dwg')
+    $since = $script:Now.AddHours(-25).ToString('o')
+    Edit-TestState $lib { param($state) $state.PendingPaths = @('docs\gone.dwg') }
+    Save-LibraryJson ([pscustomobject]@{ 'docs\gone.dwg' = $since }) (Join-Path $lib.Folder 'cloud-missing.json')
+    $script:RepairHook = { param($Path, $Known, $DeferDownload, $Config) return (New-TestResult -Path $Path -Config $Config -Failure 'HTTP 503 from Graph') }
+    [void](Invoke-LibraryCycle -Mapping $lib.Mapping -Root $env17.Root)
+    $timer = [string](Read-LibraryCloudMissing $lib.Folder).Since['docs\gone.dwg']
+    Assert ($timer -eq $since) "A transient error restarted the 24-hour cloud-missing wait (A9): timer '$timer'."
+    $script:RepairHook = $null
+    [void]$script:CloudMissingPaths.Add('docs\gone.dwg')
+    [void](Invoke-LibraryCycle -Mapping $lib.Mapping -Root $env17.Root)
+    $state = Read-CloudState -Path $lib.StatePath
+    Assert (@($state.ReviewPaths) -contains 'docs\gone.dwg' -and -not (Read-LibraryCloudMissing $lib.Folder).Since.ContainsKey('docs\gone.dwg') -and -not $script:Repairs[-1].DeferMissing) 'After the error the file did not go to review at the next try.'
+    Reset-TestDoubles
+    $script:Passed.Add('cloud-missing timer kept on a transient error (A9)')
 }
 }
 finally {
