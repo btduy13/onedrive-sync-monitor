@@ -247,19 +247,18 @@ try {
     Assert ($cleared -eq 2000 -and @($state.ReviewPaths).Count -eq 0 -and @($state.PendingPaths).Count -eq 20000) "Cleared $cleared reviews; the queue or review list kept them."
     Assert ($seconds -lt 6) "Clearing 2,000 reviews against a 20,000-file queue took $seconds seconds."
 }
-# 3, 4 and 11. Manual actions: review-only resolve, supervisor mutex held for the whole action,
-# and -KeepSyncPaused leaves sync paused for the next file of a batch. (Who owns a pause is
-# tested in Test-DashboardForced.) The Run key is never touched: the registry calls are stubbed.
+# 3 and 4. Manual actions: only review items can be resolved by hand, and the supervisor mutex
+# is held for the whole action. (Who owns a pause, and when sync is turned back on, is tested
+# in Test-DashboardForced.) The Run key is never touched: the registry calls are stubbed.
 & {
     $tokens = $null; $errors = $null
     $ui = [Management.Automation.Language.Parser]::ParseFile((Join-Path $testSourceRoot 'Manage-OneDriveSyncMonitorUi.ps1'), [ref]$tokens, [ref]$errors)
     Assert ($errors.Count -eq 0) 'Manage-OneDriveSyncMonitorUi.ps1 does not parse.'
     Assert ($ui.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'KeepSyncPaused') 'KeepSyncPaused parameter is missing.'
-    $wanted = @('Suspend-SyncForInteractiveAction', 'Resume-SyncAfterInteractiveAction', 'Assert-InteractiveReviewPath', 'Enter-InteractivePause', 'Read-StopRequest', 'Write-AtomicText')
-    foreach ($function in $ui.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-        if ($function.Name -in $wanted) { . ([scriptblock]::Create($function.Extent.Text)) }
+    # Every function the helper defines, so a helper it starts calling is there too.
+    foreach ($function in $ui.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] }) {
+        . ([scriptblock]::Create($function.Extent.Text))
     }
-    foreach ($name in $wanted) { Assert (Test-Path "Function:\$name") "Helper function $name is missing." }
     # 3. Only review items can be resolved by hand.
     $state = @{ PendingPaths = @('changed.dwg'); ReviewPaths = @('Folder\Review.dwg') }
     Assert-InteractiveReviewPath -State $state -Path 'folder\review.dwg'
@@ -267,6 +266,7 @@ try {
     try { Assert-InteractiveReviewPath -State $state -Path 'changed.dwg' } catch { $failure = $_.Exception.Message }
     Assert ($failure -like 'File is no longer waiting for review*refresh and check it again.') 'A queued (changed) file was accepted for a manual overwrite.'
 
+    # 4. The mutex is taken before the action and released after it, before sync is turned back on.
     function Write-Host {}
     function Test-MutexFree([string]$Name) {
         $shell = [powershell]::Create()
@@ -284,42 +284,18 @@ try {
     $pauseOwner = $PID
     $interactiveMutexName = 'Local\OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N')
     $script:calls = New-Object 'System.Collections.Generic.List[string]'
-    $script:registered = 'powershell.exe -File MultiLibrarySync.ps1'
-    function Get-ItemProperty { if ($script:registered) { return [pscustomobject]@{ OneDriveMultiLibrarySync = $script:registered } } }
-    function Remove-ItemProperty { $script:registered = '' }
-    # MultiLibrarySync.ps1 -Disable writes an operator pause; -Enable removes the pause.
+    function Get-ItemProperty { return [pscustomobject]@{ OneDriveMultiLibrarySync = 'powershell.exe -File MultiLibrarySync.ps1' } }
+    function Remove-ItemProperty { }
     $sync = {
         param([switch]$Disable, [switch]$Enable)
-        if ($Disable) { $script:calls.Add('Disable'); $script:registered = ''; Write-AtomicText $stopPath 'operator 2026-12-10T01:00:00.0000000Z' }
-        if ($Enable) { $script:calls.Add('Enable' + $(if (-not (Test-MutexFree $interactiveMutexName)) { '-while-mutex-held' })); $script:registered = 'x'; Remove-Item -LiteralPath $stopPath -ErrorAction SilentlyContinue }
+        if ($Enable) { $script:calls.Add('Enable' + $(if (-not (Test-MutexFree $interactiveMutexName)) { '-while-mutex-held' })); Remove-Item -LiteralPath $stopPath -ErrorAction SilentlyContinue }
     }
-    function Get-Stop { if (Test-Path -LiteralPath $stopPath) { [IO.File]::ReadAllText($stopPath) } else { '' } }
-
-    # Sync running, -KeepSyncPaused: the mutex is held during the action, and the finally
-    # releases it without restarting sync; the pause stays for the next file.
     Suspend-SyncForInteractiveAction
     Assert (-not (Test-MutexFree $interactiveMutexName)) 'Supervisor mutex was released before the manual action ran.'
-    Assert ((Get-Stop) -like "interactive $PID *") 'The action did not pause sync as an interactive pause.'
-    Resume-SyncAfterInteractiveAction -KeepPaused $true
-    Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released after the action.'
-    Assert ($script:calls.Count -eq 0 -and (Get-Stop) -like "interactive $PID *") ('KeepSyncPaused still restarted sync: ' + ($script:calls -join ','))
-    # Sync running, no switch: released, then sync is restarted.
-    Remove-Item -LiteralPath $stopPath; $script:registered = 'x'
-    Suspend-SyncForInteractiveAction
     Resume-SyncAfterInteractiveAction -KeepPaused $false
-    Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released before sync restarted.'
-    Assert (($script:calls -join ',') -eq 'Enable' -and -not (Get-Stop)) ('Sync was not restarted after the mutex was released: ' + ($script:calls -join ','))
-    # Sync paused by the operator before the action: unchanged with or without the switch.
-    $script:calls.Clear(); $script:registered = ''
-    Write-AtomicText $stopPath 'operator 2026-12-10T01:00:00.0000000Z'
-    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $true
-    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $false
-    Assert ($script:calls.Count -eq 0 -and (Get-Stop) -like 'operator *') 'A paused sync was restarted by a manual action.'
-    # Sync off without a pause file: paused the way the operator would, and never turned on.
-    Remove-Item -LiteralPath $stopPath
-    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $false
-    Assert (($script:calls -join ',') -eq 'Disable' -and (Get-Stop) -like 'operator *') ('Sync that was off was turned on: ' + ($script:calls -join ','))
+    Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released after the action.'
+    Assert (($script:calls -join ',') -eq 'Enable') ('Sync was turned back on while the mutex was held: ' + ($script:calls -join ','))
 }
 }
 finally { try { [IO.Directory]::Delete('\\?\' + $testRoot, $true) } catch { } }
-'PASS: supervisor fixes (long-path busy check, batched review/queue lists, stale mapping entries, review and queue rotation with a quarter kept for other files, damaged and UTF-8 status files, stop file before the first cycle and between libraries, log rotation, worker fallback and batched result removal, manual action mutex/review/KeepSyncPaused).'
+'PASS: supervisor fixes (long-path busy check, batched review/queue lists, stale mapping entries, review and queue rotation with a quarter kept for other files, damaged and UTF-8 status files, stop file before the first cycle and between libraries, log rotation, worker fallback and batched result removal, review-only manual resolve, supervisor mutex held for the whole manual action).'
