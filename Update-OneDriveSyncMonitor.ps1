@@ -10,12 +10,17 @@ param(
     [int]$MonitorPid = 0,
     [string]$PowerShellPath = '',
     [ValidateSet('Standard','MultiLibrary')][string]$PackageVariant = 'Standard',
+    # How long the new monitor has to log its start, and the supervisor to finish its batch.
+    [int]$VerifySeconds = 180,
+    [int]$SupervisorWaitSeconds = 180,
     [switch]$LoadFunctionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $logPath = Join-Path $InstallPath 'monitor.log'
 $stagePath = $null
+$startedUtc = [DateTime]::UtcNow.ToString('o')
+$targetVersion = $ReleaseTag -replace '^v', ''
 
 function Write-UpdaterLog {
     param([Parameter(Mandatory = $true)][string]$Message)
@@ -95,21 +100,33 @@ function Test-UpdatePayload {
     if($version -cne $versionMatch.Groups['version'].Value){throw 'Release tag and packaged version disagree.'}
 }
 
-function Start-InstalledMonitor {
-    $monitorPath=Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
-    $configPath=Join-Path $InstallPath 'config.json'
-    if(-not(Test-Path -LiteralPath $monitorPath -PathType Leaf) -or -not(Test-Path -LiteralPath $configPath -PathType Leaf)){return}
-    # A failed install restores the previous scheduled task itself; do not start a second monitor.
-    $running=@(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { ([string]$_.CommandLine).IndexOf($monitorPath,[StringComparison]::OrdinalIgnoreCase) -ge 0 })
-    if($running.Count){Write-UpdaterLog 'monitor already running after failed update; not starting another'; return}
-    if([string]::IsNullOrWhiteSpace($PowerShellPath)){$PowerShellPath=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'}
-    $restartArguments='-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitorPath,$configPath
-    Start-Process -FilePath $PowerShellPath -ArgumentList $restartArguments -WorkingDirectory $InstallPath -WindowStyle Hidden | Out-Null
+function Get-InstalledVersion {
+    try { return [string]([IO.File]::ReadAllText((Join-Path $InstallPath 'version.json')) | ConvertFrom-Json).version } catch { return '' }
+}
+
+function Save-UpdateStatus {
+    param([Parameter(Mandatory = $true)][string]$Result, [string]$Detail)
+    $path = Join-Path $InstallPath 'update-status.json'
+    $status = [ordered]@{}
+    try { foreach ($property in ([IO.File]::ReadAllText($path) | ConvertFrom-Json).PSObject.Properties) { $status[$property.Name] = $property.Value } } catch { }
+    # AttemptUtc, TargetVersion and Trigger stay as the monitor wrote them: its retry back-off is keyed on them.
+    foreach ($default in @(@('AttemptUtc', $startedUtc), @('TargetVersion', $targetVersion), @('Trigger', 'Manual'))) {
+        if ([string]::IsNullOrWhiteSpace([string]$status[$default[0]])) { $status[$default[0]] = $default[1] }
+    }
+    $status['CheckedUtc'] = [DateTime]::UtcNow.ToString('o')
+    $status['CurrentVersion'] = Get-InstalledVersion
+    $status['Result'] = $Result
+    $status['Detail'] = $Detail
+    $temporary = $path + '.tmp'
+    [IO.File]::WriteAllText($temporary, ($status | ConvertTo-Json))
+    if (Test-Path -LiteralPath $path) { [IO.File]::Replace($temporary, $path, [NullString]::Value) } else { [IO.File]::Move($temporary, $path) }
 }
 
 if($LoadFunctionsOnly){return}
 
+$fromVersion = Get-InstalledVersion
+$result = 'Failed'
+$detail = ''
 try {
     if (-not (Test-Path -LiteralPath $InstallPath)) { throw "Install folder does not exist: $InstallPath" }
     $resolvedInstallPath = (Resolve-Path -LiteralPath $InstallPath).Path
@@ -148,27 +165,65 @@ try {
 
     Test-UpdatePayload -ExtractPath $extractPath -Tag $ReleaseTag -Variant $PackageVariant
 
+    # This installed version verifies the new one and rolls it back, not the release being tried:
+    # its code already runs on this server, and a broken release cannot break its own rollback.
+    # PowerShell parsed this whole script at start, so the install may replace the file under it.
+    . (Join-Path $resolvedInstallPath 'Manage-OneDriveSyncMonitorInstances.ps1')
+    # A backup left by an update that got as far as starting its version is stale: that version runs
+    # now. Rolling back to it after this install failed would go back two versions.
+    $leftover = Read-OneDriveMonitorJournal -InstallPath $resolvedInstallPath
+    if ($leftover -and $leftover.Phase -eq 'Installed') { Remove-OneDriveMonitorPrevious -InstallPath $resolvedInstallPath }
     if ($MonitorPid -gt 0) {
         try { Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop } catch { Write-UpdaterLog "monitor process $MonitorPid did not exit before timeout; continuing" }
     }
-
-    if($PackageVariant -eq 'MultiLibrary'){
-        & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') -PreflightOnly | Out-Null
-        & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') | Out-Null
-    } else {
-        & (Join-Path $extractPath 'Install-OneDriveSyncMonitor.ps1') -InstallPath $resolvedInstallPath | Out-Null
+    $monitorLog = Join-Path $resolvedInstallPath 'monitor.log'
+    $logOffset = if (Test-Path -LiteralPath $monitorLog -PathType Leaf) { (Get-Item -LiteralPath $monitorLog).Length } else { 0 }
+    $installError = ''
+    try {
+        if ($PackageVariant -eq 'MultiLibrary') {
+            & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') -PreflightOnly | Out-Null
+            & (Join-Path $extractPath 'Setup-MultiLibrarySync.ps1') -InstallPath $resolvedInstallPath -FromUpdater -SupervisorWaitSeconds $SupervisorWaitSeconds | Out-Null
+        } else {
+            & (Join-Path $extractPath 'Install-OneDriveSyncMonitor.ps1') -InstallPath $resolvedInstallPath -FromUpdater -SupervisorWaitSeconds $SupervisorWaitSeconds | Out-Null
+        }
     }
-    Write-UpdaterLog "updated from $Repository release $ReleaseTag"
+    catch [OperationCanceledException] { $result = 'Deferred'; $detail = $_.Exception.Message }
+    catch { $installError = "install failed: $($_.Exception.Message)" }
+    if ($result -ne 'Deferred') {
+        if (-not $installError) {
+            try {
+                if (-not (Wait-OneDriveMonitorStart -InstallPath $resolvedInstallPath -Version $targetVersion -LogOffset $logOffset -TimeoutSeconds $VerifySeconds)) {
+                    $installError = "version $targetVersion did not log its start within $VerifySeconds s"
+                }
+            }
+            catch { $installError = "verification failed: $($_.Exception.Message)" }
+        }
+        if (-not $installError) {
+            $result = 'Updated'
+            $detail = "updated from $fromVersion to $targetVersion"
+            try { Remove-OneDriveMonitorPrevious -InstallPath $resolvedInstallPath } catch { Write-UpdaterLog "WARN previous version left in .previous: $($_.Exception.Message)" }
+        }
+        else {
+            $rollbackFailures = @()
+            try { $rollbackFailures = @(Undo-OneDriveMonitorUpdate -InstallPath $resolvedInstallPath -SupervisorWaitSeconds $SupervisorWaitSeconds) }
+            catch { $rollbackFailures = @($_.Exception.Message) }
+            $detail = $installError + '; ' + $(if ($rollbackFailures.Count) { 'rollback incomplete: ' + ($rollbackFailures -join '; ') } else { "rolled back to $fromVersion" })
+        }
+    }
+    Write-UpdaterLog ('{0} ({1} release {2}): {3}' -f $result, $Repository, $ReleaseTag, $detail)
 }
 catch {
-    Write-UpdaterLog "update failed: $($_.Exception.Message)"
-    if($MonitorPid -gt 0){try{Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop}catch{}}
-    if($MonitorPid -gt 0 -and (Get-Process -Id $MonitorPid -ErrorAction SilentlyContinue)){
-        Write-UpdaterLog 'previous monitor still runs; not starting a duplicate after update failure'
-        return
-    }
-    try{Start-InstalledMonitor}catch{Write-UpdaterLog "monitor restart after failed update also failed: $($_.Exception.Message)"}
+    $detail = $_.Exception.Message
+    Write-UpdaterLog "update failed: $detail"
 }
 finally {
+    # Whatever happened, a monitor runs afterwards: the old one exited to hand over to this updater.
+    if ($MonitorPid -gt 0) { try { Wait-Process -Id $MonitorPid -Timeout 90 -ErrorAction Stop } catch { } }
+    try {
+        if (-not (Get-Command Start-OneDriveMonitor -ErrorAction SilentlyContinue)) { . (Join-Path $InstallPath 'Manage-OneDriveSyncMonitorInstances.ps1') }
+        Start-OneDriveMonitor -InstallPath $InstallPath
+    }
+    catch { Write-UpdaterLog "monitor restart failed: $($_.Exception.Message)" }
+    try { Save-UpdateStatus -Result $result -Detail $detail } catch { Write-UpdaterLog "update status not saved: $($_.Exception.Message)" }
     Remove-SafeStage
 }

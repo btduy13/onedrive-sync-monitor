@@ -6,12 +6,15 @@ param(
     [int]$ReminderMinutes = 60,
     [string]$ComputerName = '',
     [string]$Repository = 'btduy13/onedrive-sync-monitor',
-    [int]$UpdateCheckHours = 24,
     [switch]$DisableAutoUpdate,
     [switch]$EnableAutoUpdate,
     [switch]$PromptForWebhook,
     [switch]$SkipCloudRestart,
     [switch]$EnableMultiLibrary,
+    # Set by the updater: a running forced sync defers the update, and the updater verifies the new monitor.
+    [switch]$FromUpdater,
+    [int]$SupervisorWaitSeconds = 180,
+    [int]$VerifySeconds = 180,
     [string]$InstallPath = (Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor')
 )
 
@@ -35,167 +38,160 @@ function Convert-SecureInputToText {
 }
 
 $taskName = 'OneDrive Sync Monitor'
-foreach($required in @('MultiLibrarySync.ps1','Find-CompanyBackupSource.ps1')) {
-    if(-not(Test-Path -LiteralPath (Join-Path $PSScriptRoot $required) -PathType Leaf)){throw "Missing payload: $required"}
-}
-$sourceScript = Join-Path $PSScriptRoot 'OneDriveSyncMonitor.ps1'
-$sourceUpdater = Join-Path $PSScriptRoot 'Update-OneDriveSyncMonitor.ps1'
-$sourceCloudBackup = Join-Path $PSScriptRoot 'OneDriveCloudBackup.ps1'
-$sourceCertHelper = Join-Path $PSScriptRoot 'New-CloudBackupCertificate.ps1'
 $sourceInstanceManager = Join-Path $PSScriptRoot 'Manage-OneDriveSyncMonitorInstances.ps1'
-$sourceTray = Join-Path $PSScriptRoot 'OneDriveSyncMonitorTray.exe'
-$sourceVersion = Join-Path $PSScriptRoot 'version.json'
-
-if (-not (Test-Path -LiteralPath $sourceScript)) {
-    throw "Cannot find $sourceScript"
-}
-if (-not (Test-Path -LiteralPath $sourceUpdater)) {
-    throw "Cannot find $sourceUpdater"
-}
-if (-not (Test-Path -LiteralPath $sourceCloudBackup)) {
-    throw "Cannot find $sourceCloudBackup"
-}
-if (-not (Test-Path -LiteralPath $sourceCertHelper)) {
-    throw "Cannot find $sourceCertHelper"
-}
-if (-not (Test-Path -LiteralPath $sourceInstanceManager)) { throw "Cannot find $sourceInstanceManager" }
-if (-not (Test-Path -LiteralPath $sourceTray)) {
-    throw "Cannot find $sourceTray. Build the tray application before installing."
-}
-if (-not (Test-Path -LiteralPath $sourceVersion)) {
-    throw "Cannot find $sourceVersion"
+if (-not (Test-Path -LiteralPath $sourceInstanceManager -PathType Leaf)) { throw "Cannot find $sourceInstanceManager" }
+. $sourceInstanceManager
+$optionalFiles = @('Manage-OneDriveSyncMonitorUi.ps1', 'Setup-MultiLibrarySync.ps1', 'Setup-MultiLibrarySync.cmd')
+$programFiles = @(Get-OneDriveMonitorProgramFiles | Where-Object { Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf })
+foreach ($name in Get-OneDriveMonitorProgramFiles) {
+    if ($name -notin $programFiles -and $name -notin $optionalFiles) { throw "Missing payload: $name" }
 }
 
 # Re-running an installed copy would stop everything and then fail copying files onto themselves.
 if ([IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') -ieq [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')) {
     throw 'Run the installer from the extracted package, not from the installed folder.'
 }
+if (-not (Test-SafeMonitorInstallPath -InstallPath $InstallPath)) { throw 'Refusing to install outside the current-user LOCALAPPDATA folder.' }
+$InstallPath = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+$monitorScript = Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
+$configPath = Join-Path $InstallPath 'config.json'
+$trayPath = Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$version = [string](Get-Content -LiteralPath (Join-Path $PSScriptRoot 'version.json') -Raw | ConvertFrom-Json).version
 
-. $sourceInstanceManager
-$previousInstances = Stop-OneDriveMonitorInstances -InstallPath $InstallPath
-# From here on monitoring and sync are stopped. If anything fails, bring back what was
-# running before and rethrow, so a failed install or update never leaves sync off silently.
-try {
-    New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
-    $monitorScript = Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
-    $updaterScript = Join-Path $InstallPath 'Update-OneDriveSyncMonitor.ps1'
-    $installerScript = Join-Path $InstallPath 'Install-OneDriveSyncMonitor.ps1'
-    $versionPath = Join-Path $InstallPath 'version.json'
-    $configPath = Join-Path $InstallPath 'config.json'
-    Copy-Item -LiteralPath $sourceScript -Destination $monitorScript -Force
-    Copy-Item -LiteralPath $sourceUpdater -Destination $updaterScript -Force
-    Copy-Item -LiteralPath $PSCommandPath -Destination $installerScript -Force
-    Copy-Item -LiteralPath $sourceCloudBackup -Destination (Join-Path $InstallPath 'OneDriveCloudBackup.ps1') -Force
-    foreach($multiFile in @('MultiLibrarySync.ps1','Find-CompanyBackupSource.ps1')) {
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $multiFile) -Destination (Join-Path $InstallPath $multiFile) -Force
+# An update never stops a forced sync that is still running. A person running the installer by hand is not held back.
+if ($FromUpdater) {
+    $forced = $null
+    try { $forced = [IO.File]::ReadAllText((Join-Path $InstallPath 'libraries\forced-sync.json')) | ConvertFrom-Json } catch { }
+    $heartbeat = [DateTime]::MinValue
+    if ($forced -and [string]$forced.Status -eq 'Running' -and
+        [DateTime]::TryParse([string]$forced.HeartbeatUtc, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$heartbeat) -and
+        ([DateTime]::UtcNow - $heartbeat).TotalMinutes -lt 5) {
+        throw [OperationCanceledException]::new("A forced sync is running (heartbeat $($forced.HeartbeatUtc)); the update waits until it ends.")
     }
-    if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Manage-OneDriveSyncMonitorUi.ps1') -PathType Leaf){
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Manage-OneDriveSyncMonitorUi.ps1') -Destination (Join-Path $InstallPath 'Manage-OneDriveSyncMonitorUi.ps1') -Force
-    }
-    foreach($setupFile in @('Setup-MultiLibrarySync.ps1','Setup-MultiLibrarySync.cmd')) {
-        if(Test-Path -LiteralPath (Join-Path $PSScriptRoot $setupFile) -PathType Leaf){Copy-Item -LiteralPath (Join-Path $PSScriptRoot $setupFile) -Destination (Join-Path $InstallPath $setupFile) -Force}
-    }
-    Copy-Item -LiteralPath $sourceCertHelper -Destination (Join-Path $InstallPath 'New-CloudBackupCertificate.ps1') -Force
-    Copy-Item -LiteralPath $sourceInstanceManager -Destination (Join-Path $InstallPath 'Manage-OneDriveSyncMonitorInstances.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall-OneDriveSyncMonitor.ps1') -Destination (Join-Path $InstallPath 'Uninstall-OneDriveSyncMonitor.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'OneClick-Uninstall.cmd') -Destination (Join-Path $InstallPath 'OneClick-Uninstall.cmd') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'OneClick-Setup.ps1') -Destination (Join-Path $InstallPath 'OneClick-Setup.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'OneClick-Setup.cmd') -Destination (Join-Path $InstallPath 'OneClick-Setup.cmd') -Force
-    $installedTray = @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue | Where-Object {
-        try { $_.Path -ieq (Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe') } catch { $false }
-    })
-    $installedTray | Stop-Process -Force -ErrorAction SilentlyContinue
-    # The exe stays locked until the old tray has fully exited; copying sooner fails.
-    if ($installedTray.Count) { Wait-Process -InputObject $installedTray -Timeout 10 -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 300
-    Copy-Item -LiteralPath $sourceTray -Destination (Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe') -Force
-    Copy-Item -LiteralPath $sourceVersion -Destination $versionPath -Force
+}
 
-    $existing = $null
-    if (Test-Path -LiteralPath $configPath) {
-        try { $existing = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json }
-        catch { throw "Existing config cannot be read. Preserve it and investigate: $configPath" }
-    }
+# An update that stopped half way (crash, power loss) is undone before a new one starts. One that
+# got as far as starting its version is kept: that version is what this install updates from.
+$journal = Read-OneDriveMonitorJournal -InstallPath $InstallPath
+if ($journal -and $journal.Phase -ne 'Installed') {
+    $repairFailures = @(Undo-OneDriveMonitorUpdate -InstallPath $InstallPath -SupervisorWaitSeconds $SupervisorWaitSeconds)
+    if ($repairFailures.Count) { throw ('An interrupted update could not be undone: ' + ($repairFailures -join '; ')) }
+}
 
-    $protectedWebhook = if ($existing) { [string]$existing.WebhookUrlProtected } else { '' }
-    if ($existing -and $null -ne $existing.Repository -and -not [string]::IsNullOrWhiteSpace([string]$existing.Repository)) {
-        $Repository = [string]$existing.Repository
-    }
-    if ($existing -and $null -ne $existing.UpdateCheckHours) {
-        $UpdateCheckHours = [int]$existing.UpdateCheckHours
-    }
-    $autoUpdateEnabled = -not $DisableAutoUpdate
-    $notifyItEmailEnabled = $true
-    if ($existing -and $null -ne $existing.NotifyItEmailEnabled) {
-        $notifyItEmailEnabled = [bool]$existing.NotifyItEmailEnabled
-    }
-    if ($existing -and $null -ne $existing.AutoUpdateEnabled) {
-        $autoUpdateEnabled = [bool]$existing.AutoUpdateEnabled
-    }
-    if ($DisableAutoUpdate) { $autoUpdateEnabled = $false }
-    if ($EnableAutoUpdate) { $autoUpdateEnabled = $true }
-    if ($PromptForWebhook) {
-        while ($true) {
-            $secureInput = Read-Host 'Paste the complete HTTPS Power Automate webhook URL on one line (blank keeps existing)' -AsSecureString
-            if ($secureInput.Length -eq 0) {
-                if (-not $protectedWebhook) { break }
-                try {
-                    $savedSecureInput = ConvertTo-SecureString -String $protectedWebhook -ErrorAction Stop
-                    $savedPlainInput = Convert-SecureInputToText -Value $savedSecureInput
-                    if (Test-WebhookAddress -Value $savedPlainInput) { break }
-                }
-                catch { }
-                finally { $savedPlainInput = $null }
-                Write-Warning 'The saved webhook URL is invalid. Enter a complete HTTPS URL to replace it.'
-                continue
-            }
-            $plainInput = Convert-SecureInputToText -Value $secureInput
+# The configuration, including any prompt, is settled before anything is stopped.
+$existing = $null
+if (Test-Path -LiteralPath $configPath) {
+    try { $existing = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json }
+    catch { throw "Existing config cannot be read. Preserve it and investigate: $configPath" }
+}
+
+$protectedWebhook = if ($existing) { [string]$existing.WebhookUrlProtected } else { '' }
+if ($existing -and $null -ne $existing.Repository -and -not [string]::IsNullOrWhiteSpace([string]$existing.Repository)) {
+    $Repository = [string]$existing.Repository
+}
+$autoUpdateEnabled = -not $DisableAutoUpdate
+$notifyItEmailEnabled = $true
+if ($existing -and $null -ne $existing.NotifyItEmailEnabled) {
+    $notifyItEmailEnabled = [bool]$existing.NotifyItEmailEnabled
+}
+if ($existing -and $null -ne $existing.AutoUpdateEnabled) {
+    $autoUpdateEnabled = [bool]$existing.AutoUpdateEnabled
+}
+if ($DisableAutoUpdate) { $autoUpdateEnabled = $false }
+if ($EnableAutoUpdate) { $autoUpdateEnabled = $true }
+if ($PromptForWebhook) {
+    while ($true) {
+        $secureInput = Read-Host 'Paste the complete HTTPS Power Automate webhook URL on one line (blank keeps existing)' -AsSecureString
+        if ($secureInput.Length -eq 0) {
+            if (-not $protectedWebhook) { break }
             try {
-                if (Test-WebhookAddress -Value $plainInput) {
-                    $protectedWebhook = $secureInput | ConvertFrom-SecureString
-                    break
-                }
+                $savedSecureInput = ConvertTo-SecureString -String $protectedWebhook -ErrorAction Stop
+                $savedPlainInput = Convert-SecureInputToText -Value $savedSecureInput
+                if (Test-WebhookAddress -Value $savedPlainInput) { break }
             }
-            finally { $plainInput = $null }
-            Write-Warning 'Webhook URL is invalid. Copy the entire HTTPS URL from the Power Automate flow, with no quotes or spaces.'
+            catch { }
+            finally { $savedPlainInput = $null }
+            Write-Warning 'The saved webhook URL is invalid. Enter a complete HTTPS URL to replace it.'
+            continue
         }
+        $plainInput = Convert-SecureInputToText -Value $secureInput
+        try {
+            if (Test-WebhookAddress -Value $plainInput) {
+                $protectedWebhook = $secureInput | ConvertFrom-SecureString
+                break
+            }
+        }
+        finally { $plainInput = $null }
+        Write-Warning 'Webhook URL is invalid. Copy the entire HTTPS URL from the Power Automate flow, with no quotes or spaces.'
     }
-    if (-not [string]::IsNullOrWhiteSpace($WebhookUrl)) {
-        if (-not (Test-WebhookAddress -Value $WebhookUrl)) { throw 'Webhook URL is invalid. Use the complete HTTPS URL from the Power Automate flow.' }
-        $secureWebhook = ConvertTo-SecureString -String $WebhookUrl -AsPlainText -Force
-        $protectedWebhook = $secureWebhook | ConvertFrom-SecureString
-    }
-    if ([string]::IsNullOrWhiteSpace($ComputerName)) {
-        $ComputerName = if ($existing -and -not [string]::IsNullOrWhiteSpace([string]$existing.ComputerName)) { [string]$existing.ComputerName } else { $env:COMPUTERNAME }
-    }
+}
+if (-not [string]::IsNullOrWhiteSpace($WebhookUrl)) {
+    if (-not (Test-WebhookAddress -Value $WebhookUrl)) { throw 'Webhook URL is invalid. Use the complete HTTPS URL from the Power Automate flow.' }
+    $secureWebhook = ConvertTo-SecureString -String $WebhookUrl -AsPlainText -Force
+    $protectedWebhook = $secureWebhook | ConvertFrom-SecureString
+}
+if ([string]::IsNullOrWhiteSpace($ComputerName)) {
+    $ComputerName = if ($existing -and -not [string]::IsNullOrWhiteSpace([string]$existing.ComputerName)) { [string]$existing.ComputerName } else { $env:COMPUTERNAME }
+}
 
-    # Keep every setting the user chose in the dashboard (sync threads, end-of-day hour, file
-    # lists, stall restart, ...) and only refresh the values this installer manages.
-    $newConfig = [ordered]@{}
-    if ($existing) { foreach ($property in $existing.PSObject.Properties) { $newConfig[$property.Name] = $property.Value } }
-    $newConfig.Remove('WebhookUrl')
-    $newConfig['WebhookUrlProtected'] = $protectedWebhook
-    $newConfig['ComputerName'] = $ComputerName
-    $newConfig['DiagnosticsStaleMinutes'] = 30
-    $newConfig['StallMinutes'] = $StallMinutes
-    $newConfig['ReminderMinutes'] = $ReminderMinutes
-    $newConfig['AutoUpdateEnabled'] = $autoUpdateEnabled
-    $newConfig['NotifyItEmailEnabled'] = $notifyItEmailEnabled
-    $newConfig['SafeRecoveryEnabled'] = if ($existing -and $null -ne $existing.SafeRecoveryEnabled) { [bool]$existing.SafeRecoveryEnabled } else { $true }
-    $newConfig['UpdateCheckHours'] = [math]::Max(1, $UpdateCheckHours)
-    $newConfig['Repository'] = $Repository
+# Keep every setting the user chose in the dashboard (sync threads, end-of-day hour, file
+# lists, stall restart, forced sync and update times, ...) and only refresh the values this installer manages.
+$newConfig = [ordered]@{}
+if ($existing) { foreach ($property in $existing.PSObject.Properties) { $newConfig[$property.Name] = $property.Value } }
+$newConfig.Remove('WebhookUrl')
+$newConfig.Remove('UpdateCheckHours')
+$newConfig['WebhookUrlProtected'] = $protectedWebhook
+$newConfig['ComputerName'] = $ComputerName
+$newConfig['DiagnosticsStaleMinutes'] = 30
+$newConfig['StallMinutes'] = $StallMinutes
+$newConfig['ReminderMinutes'] = $ReminderMinutes
+$newConfig['AutoUpdateEnabled'] = $autoUpdateEnabled
+$newConfig['NotifyItEmailEnabled'] = $notifyItEmailEnabled
+$newConfig['SafeRecoveryEnabled'] = if ($existing -and $null -ne $existing.SafeRecoveryEnabled) { [bool]$existing.SafeRecoveryEnabled } else { $true }
+$newConfig['Repository'] = $Repository
+
+New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
+$journal = Backup-OneDriveMonitorProgram -InstallPath $InstallPath
+$logPath = Join-Path $InstallPath 'monitor.log'
+$logOffset = if (Test-Path -LiteralPath $logPath -PathType Leaf) { (Get-Item -LiteralPath $logPath).Length } else { 0 }
+
+# What runs now is recorded before anything is stopped, so any failure here, or the next run after
+# a crash, puts back the previous program files, task, startup entries, stop files and processes.
+try {
+    $instances = Get-OneDriveMonitorInstances -InstallPath $InstallPath
+    $journal.Phase = 'Stopping'
+    $journal.Instances = $instances
+    Save-OneDriveMonitorJournal -InstallPath $InstallPath -Journal $journal
+    Stop-OneDriveMonitorProcesses -InstallPath $InstallPath -SupervisorWaitSeconds $SupervisorWaitSeconds
+    $journal.Phase = 'Copying'
+    Save-OneDriveMonitorJournal -InstallPath $InstallPath -Journal $journal
+    foreach ($name in $programFiles) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $InstallPath $name) -Force
+    }
     $configTemporary = $configPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $newConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configTemporary -Encoding UTF8
         Move-Item -LiteralPath $configTemporary -Destination $configPath -Force
     } finally { Remove-Item -LiteralPath $configTemporary -Force -ErrorAction SilentlyContinue }
 
-    # Restore an existing sync supervisor before starting the monitor. Otherwise
-    # its first health check can mistake the upgrade window for a crashed worker.
-    if ($EnableMultiLibrary -or (-not $SkipCloudRestart -and $previousInstances.MultiWasEnabled)) { & (Join-Path $InstallPath 'MultiLibrarySync.ps1') -Enable }
-    elseif (-not $SkipCloudRestart -and $previousInstances.BackupWasEnabled -and (Test-Path -LiteralPath (Join-Path $InstallPath 'cloud-backup.json'))) {
-        try { & (Join-Path $InstallPath 'OneDriveCloudBackup.ps1') -Enable }
-        catch { Write-Warning "Previous cloud backup could not be restarted and remains OFF: $($_.Exception.Message)" }
+    # Sync comes back as it was: a pause stays paused, and sync that was on is on again before the
+    # monitor starts, so its first check does not report a stopped supervisor.
+    if ($null -eq $instances.SupervisorStop -and ($instances.Run.OneDriveMultiLibrarySync -or $EnableMultiLibrary)) {
+        & (Join-Path $InstallPath 'MultiLibrarySync.ps1') -Enable
+    }
+    else {
+        Set-OneDriveMonitorStopFile -Path (Join-Path $InstallPath 'libraries\supervisor.stop') -Content $instances.SupervisorStop
+        if ($null -ne $instances.SupervisorStop) { Write-Host 'Sync stays paused as it was before; resume it from the dashboard.' }
+    }
+    # Company setup (-SkipCloudRestart) configures the single-library backup itself after this.
+    if (-not $SkipCloudRestart) {
+        if ($null -eq $instances.BackupStop -and $instances.Run.OneDriveCloudBackup -and (Test-Path -LiteralPath (Join-Path $InstallPath 'cloud-backup.json'))) {
+            try { & (Join-Path $InstallPath 'OneDriveCloudBackup.ps1') -Enable }
+            catch { Write-Warning "Previous cloud backup could not be restarted and remains OFF: $($_.Exception.Message)" }
+        }
+        else { Set-OneDriveMonitorStopFile -Path (Join-Path $InstallPath 'cloud-backup.stop') -Content $instances.BackupStop }
     }
 
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -210,40 +206,41 @@ try {
     $startMethod = 'Task Scheduler'
     try {
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
-        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        # The task starts the monitor at logon now; a startup entry as well would start a second one.
+        if ($instances.Run.OneDriveSyncMonitor) { Remove-ItemProperty -LiteralPath $runKey -Name 'OneDriveSyncMonitor' -ErrorAction Stop }
     }
     catch {
         Write-Warning "Task Scheduler unavailable ($($_.Exception.Message)). Using the current-user Startup registry entry."
         $startMethod = 'Current-user Startup'
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-        $runCommand = '"{0}" {1}' -f $powershell, $arguments
-        Set-ItemProperty -LiteralPath $runKey -Name 'OneDriveSyncMonitor' -Value $runCommand -ErrorAction Stop
-        $existingProcess = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*$monitorScript*" })
-        if ($existingProcess.Count -eq 0) {
-            Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
-        }
+        Set-ItemProperty -LiteralPath $runKey -Name 'OneDriveSyncMonitor' -Value ('"{0}" {1}' -f $powershell, $arguments) -ErrorAction Stop
     }
-
-    $trayPath = Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe'
-    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    Start-OneDriveMonitor -InstallPath $InstallPath
     Set-ItemProperty -LiteralPath $runKey -Name 'OneDriveSyncMonitorTray' -Value ('"{0}"' -f $trayPath) -ErrorAction Stop
+    $journal.Phase = 'Installed'
+    Save-OneDriveMonitorJournal -InstallPath $InstallPath -Journal $journal
+
+    # Run by hand or by an updater older than 1.8.0, nobody else checks that the new monitor runs.
+    if (-not $FromUpdater) {
+        Write-Host "Waiting up to $VerifySeconds s for the new monitor to start..."
+        if (-not (Wait-OneDriveMonitorStart -InstallPath $InstallPath -Version $version -LogOffset $logOffset -TimeoutSeconds $VerifySeconds)) {
+            throw "The new monitor did not log its start (version=$version) within $VerifySeconds s."
+        }
+        Remove-OneDriveMonitorPrevious -InstallPath $InstallPath
+    }
 }
 catch {
     $installError = $_
     $restoreFailures = @()
-    try { $restoreFailures = @(Restore-OneDriveMonitorInstances -InstallPath $InstallPath -Previous $previousInstances -SkipCloudRestart:$SkipCloudRestart) }
+    try { $restoreFailures = @(Undo-OneDriveMonitorUpdate -InstallPath $InstallPath -SupervisorWaitSeconds $SupervisorWaitSeconds) }
     catch { $restoreFailures = @($_.Exception.Message) }
-    $restoreText = if ($restoreFailures.Count) { 'restore incomplete: ' + ($restoreFailures -join '; ') } else { 'previous monitor and sync restarted' }
+    $restoreText = if ($restoreFailures.Count) { 'restore incomplete: ' + ($restoreFailures -join '; ') } else { 'previous version, monitor and sync restored' }
     $logLine = '{0} ERROR installer: install failed: {1}; {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $installError.Exception.Message, $restoreText
-    try { Add-Content -LiteralPath (Join-Path $InstallPath 'monitor.log') -Value $logLine -Encoding UTF8 } catch { }
+    try { Add-Content -LiteralPath $logPath -Value $logLine -Encoding UTF8 } catch { }
     Write-Warning "Install failed; $restoreText"
     throw $installError
 }
 try {
-    $trayProcess = @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue)
-    if ($trayProcess.Count -eq 0) { Start-Process -FilePath $trayPath -WindowStyle Hidden -ErrorAction Stop | Out-Null }
+    if (-not @(Get-OwnedTrayProcesses -InstallPath $InstallPath).Count) { Start-Process -FilePath $trayPath -WindowStyle Hidden -ErrorAction Stop | Out-Null }
 }
 catch { Write-Warning "Tray icon could not be started now ($($_.Exception.Message)); it will start at next logon." }
 
