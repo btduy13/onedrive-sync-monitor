@@ -251,16 +251,16 @@ try {
         Reset-Data
         $config = New-TestConfig @{ WebhookUrl = 'https://example.invalid/hook' }
         $libs = @(
-            [ordered]@{ Id = 'lib1'; Name = $dashName; Status = 'Completed'; CloudChanges = 12; LocalSwept = 4000; Pulled = 2; Pushed = 1; Verified = 3; WaitingForOneDrive = 0; Stuck = 0; Review = 1; Pending = 0; Error = '' },
+            [ordered]@{ Id = 'lib1'; Name = $dashName; Status = 'Completed'; CloudChanges = 12; LocalSwept = 4000; Pulled = 2; Pushed = 1; Verified = 3; WaitingForOneDrive = 0; CloudNotApplied = 1; NotAppliedPaths = @('P300\from-cloud.dwg'); Stuck = 0; Review = 1; Pending = 0; Error = '' },
             [ordered]@{ Id = 'lib2'; Name = 'Archive'; Status = 'Blocked'; CloudChanges = 0; LocalSwept = 0; Pulled = 0; Pushed = 0; Verified = 0; WaitingForOneDrive = 0; Stuck = 0; Review = 0; Pending = 5; StaleAwaiting = 3; Error = 'Access denied' })
         Write-Forced '20261211-0500' 'Completed' (Utc '2026-12-11 05:00') (Utc '2026-12-11 05:40') (Utc '2026-12-11 07:30') $libs 'All libraries are current.'
         Invoke-ForcedSyncReport -Config $config -NowUtc (Utc '2026-12-11 05:41')
         Assert ($script:sent.Count -eq 1) "completed run: $($script:sent.Count) sends."
         $payload = $script:sent[0]
         Assert ($payload.subject -match '^Forced sync Completed: TESTPC' -and $payload.status -eq 'Completed' -and $payload.Uri -eq 'https://example.invalid/hook') "subject: $($payload.subject)"
-        $line = "$dashName (Completed): CloudChanges 12, LocalSwept 4000, Pulled 2, Pushed 1, Verified 3, WaitingForOneDrive 0, Stuck 0, Review 1, Pending 0"
+        $line = "$dashName (Completed): CloudChanges 12, LocalSwept 4000, Pulled 2, Pushed 1, Verified 3, WaitingForOneDrive 0, CloudNotApplied 1, Stuck 0, Review 1, Pending 0, Failed 0, not applied: P300\from-cloud.dwg"
         # Contract 7: awaiting entries older than 24 hours are counted as StaleAwaiting, shown when there are any.
-        Assert ($payload.text.Contains($line) -and $payload.text.Contains('Archive (Blocked):') -and $payload.text.Contains('Pending 5, StaleAwaiting 3, Error Access denied') -and $payload.text.Contains('Summary: All libraries are current.')) "body: $($payload.text)"
+        Assert ($payload.text.Contains($line) -and $payload.text.Contains('Archive (Blocked):') -and $payload.text.Contains('Pending 5, Failed 0, StaleAwaiting 3, Error Access denied') -and $payload.text.Contains('Summary: All libraries are current.')) "body: $($payload.text)"
         $cardText = @($payload.attachments[0].content.body | ForEach-Object { $_.text; @($_.items) | ForEach-Object { $_.text } }) -join "`n"
         Assert ($cardText.Contains('Forced sync Completed') -and $cardText.Contains($line)) "card: $cardText"
         Assert ((Read-Json $reportedPath).RunId -eq '20261211-0500') 'reported RunId not recorded.'

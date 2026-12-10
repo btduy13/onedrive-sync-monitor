@@ -1200,10 +1200,13 @@ function Invoke-ForcedSyncReport {
     $computer = if (-not [string]::IsNullOrWhiteSpace([string]$Config.ComputerName)) { [string]$Config.ComputerName } else { $env:COMPUTERNAME }
     $subject = 'Forced sync {0}: {1} (run {2})' -f $report.Status, $computer, $report.RunId
     $lines = @(foreach ($library in @($report.Libraries | Where-Object { $_ })) {
-        $numbers = @(foreach ($field in @('CloudChanges', 'LocalSwept', 'Pulled', 'Pushed', 'Verified', 'WaitingForOneDrive', 'Stuck', 'Review', 'Pending', 'StaleAwaiting', 'Error')) {
+        $numbers = @(foreach ($field in @('CloudChanges', 'LocalSwept', 'Pulled', 'Pushed', 'Verified', 'WaitingForOneDrive', 'CloudNotApplied', 'Stuck', 'Review', 'Pending', 'Failed', 'StaleAwaiting', 'Error')) {
             $value = if ($field -eq 'Error') { [string]$library.Error } else { Get-ObjectLongValue -Object $library -Name $field }
             if ($field -notin @('StaleAwaiting', 'Error') -or $value) { '{0} {1}' -f $field, $value }
         })
+        # The cloud changes OneDrive has not applied are what IT must check by hand: name them (first 20).
+        $notApplied = @(@($library.NotAppliedPaths) | Where-Object { $_ } | Select-Object -First 20)
+        if ($notApplied.Count) { $numbers += 'not applied: ' + ($notApplied -join '; ') }
         '{0} ({1}): {2}' -f $library.Name, $library.Status, ($numbers -join ', ')
     })
     $lines += 'Summary: ' + $report.Summary

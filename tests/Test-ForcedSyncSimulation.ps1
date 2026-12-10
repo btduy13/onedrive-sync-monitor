@@ -819,7 +819,9 @@ try {
         Invoke-SimUntil "$Day 06:15"
         $record = Read-SimRecord
         Check 'resumed-same-run' ($sim.Sup.Starts.Count -eq 2 -and @($sim.RunStarts | Where-Object { $_.RunId -eq '20261209-0500' }).Count -eq 2 -and $record.RunId -eq '20261209-0500' -and $record.Status -eq 'Completed') (Show-SimRecord $record)
-        Check 'no-second-report' ((Get-SimReports).Count -eq 1) ('reports: ' + (@(Get-SimReports | ForEach-Object { $_.Subject }) -join '; '))
+        # Contract 6: the stale-heartbeat Failed report gets exactly one follow-up with the real result.
+        $subjects = @(Get-SimReports | ForEach-Object { $_.Subject })
+        Check 'one-follow-up-report' ($subjects.Count -eq 2 -and $subjects[0] -eq 'Forced sync Failed: PC01 (run 20261209-0500)' -and $subjects[1] -eq 'Forced sync Completed: PC01 (run 20261209-0500)') ('reports: ' + ($subjects -join '; '))
     }
 
     # 4a. The machine is off from 04:00 to 07:30: the run starts at 07:30 (within 3 hours).
@@ -923,7 +925,8 @@ try {
         Invoke-SimUntil "$Day 05:45"
         $sim = $global:OdsmSim; $record = Read-SimRecord; $entry = @($record.Libraries)[0]; $state = Get-SimLibraryState
         $missing = Read-LibraryCloudMissing -Folder (Join-Path $sim.Lib $sim.Mapping.Id)
-        Check 'deleted-not-uploaded' ((Test-Path -LiteralPath (Get-SimLocalPath 'P100\drawing-05.dwg')) -and -not $sim.Cloud.ByPath.ContainsKey('P100\drawing-05.dwg') -and @($state.ReviewPaths) -contains 'P100\drawing-05.dwg') ("review: $(@($state.ReviewPaths) -join ', ')")
+        # A5: a tracked, in-sync file deleted in the cloud waits 24 hours for OneDrive (it goes to review on day 2), never uploaded.
+        Check 'deleted-not-uploaded' ((Test-Path -LiteralPath (Get-SimLocalPath 'P100\drawing-05.dwg')) -and -not $sim.Cloud.ByPath.ContainsKey('P100\drawing-05.dwg') -and $missing.Since.ContainsKey('P100\drawing-05.dwg') -and @($state.ReviewPaths) -notcontains 'P100\drawing-05.dwg') ("review: $(@($state.ReviewPaths) -join ', ')")
         Check 'renamed-waits' (-not $sim.Cloud.ByPath.ContainsKey('P200\untracked-old.docx') -and -not $state.Files.ContainsKey('P200\untracked-old.docx') -and $missing.Since.ContainsKey('P200\untracked-old.docx') -and [int]$entry.WaitingForOneDrive -ge 1) ("waiting $($entry.WaitingForOneDrive), cloud-missing: $(@($missing.Since.Keys) -join ', ')")
         Check 'not-applied-recorded' ([int]$entry.CloudNotApplied -eq 2 -and @($entry.NotAppliedPaths) -contains 'P300\from-cloud.dwg' -and @($entry.NotAppliedPaths) -contains 'P200\untracked-new.docx') ("CloudNotApplied $($entry.CloudNotApplied): $(@($entry.NotAppliedPaths) -join ', ')")
         Check 'run-incomplete' ($record.Status -eq 'Incomplete' -and $record.Summary -match 'not yet applied by OneDrive') (Show-SimRecord $record)
