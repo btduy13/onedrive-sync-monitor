@@ -22,6 +22,7 @@ function New-HttpFailure([int]$Status, $RetryAfter = $null) {
     return $exception
 }
 function Get-FileTail([string]$Path, [int]$Count) {
+    if (-not [IO.File]::Exists($Path)) { return '(no file)' }
     $stream = [IO.File]::OpenRead($Path)
     try {
         $buffer = New-Object byte[] $Count
@@ -267,13 +268,14 @@ try {
         $text = [IO.File]::ReadAllText($log)
         Assert ((Get-FileTail ($log + '.1') 10) -eq 'SECOND-5MB' -and $text.Contains('line after the second rotation') -and $text.Contains('line below the limit')) 'A log below 5 MB was rotated.'
 
-        # Eight workers reach the limit together: one rotation, no line lost.
+        # Sixteen workers reach the limit together: one rotation, no line lost. Without the lock
+        # this load lost a few lines in 3,200 to sharing violations.
         Set-TestLogSize $log 'THIRD-5MB'
-        $writer = "param(`$Worker) foreach (`$line in 1..25) { Write-CloudLog ('worker {0} line {1}' -f `$Worker, `$line) }"
-        $jobs = foreach ($worker in 1..8) { Start-TestRunspace -Script $writer -Parameters @{ Worker = $worker } }
+        $writer = "param(`$Worker) foreach (`$line in 1..200) { Write-CloudLog ('worker {0} line {1}' -f `$Worker, `$line) }"
+        $jobs = foreach ($worker in 1..16) { Start-TestRunspace -Script $writer -Parameters @{ Worker = $worker } }
         foreach ($job in $jobs) { $null = Receive-TestRunspace $job }
         $lines = @([IO.File]::ReadAllLines($log) | Where-Object { $_ -match 'worker \d+ line \d+$' })
-        Assert ((Get-FileTail ($log + '.1') 9) -eq 'THIRD-5MB' -and $lines.Count -eq 200) "Concurrent rotation kept '$(Get-FileTail ($log + '.1') 9)' in .1 and $($lines.Count) of 200 lines."
+        Assert ((Get-FileTail ($log + '.1') 9) -eq 'THIRD-5MB' -and $lines.Count -eq 3200) "Concurrent rotation kept '$(Get-FileTail ($log + '.1') 9)' in .1 and $($lines.Count) of 3200 lines."
     }
     $scenarios++
 
@@ -318,7 +320,8 @@ try {
         $state.LastFailure = 'second'; Save-CloudState -State $state -Path $path
         [IO.File]::WriteAllBytes($path, (New-Object byte[] 4096))
         $null = Read-CloudState -Path $path
-        Assert ((Read-CloudStateDocument -Path $path).LastFailure -eq 'first') 'The good copy was not copied back over the damaged live file.'
+        $live = try { (Read-CloudStateDocument -Path $path).LastFailure } catch { 'unreadable' }
+        Assert ($live -eq 'first') "The good copy was not copied back over the damaged live file (live file: $live)."
 
         # A flush to disk cannot be observed from a test without cutting the power, so this
         # one is checked in the source: both JSON writers flush the file before the replace.
@@ -338,7 +341,7 @@ try {
         $result = Invoke-CloudPathRepair -Config @{ SourceRoot = $root; DriveId = 'd' } -RelativePath 'docs\plan.txt' -ResolveWith Cloud
         Assert ($result.Pulled -eq 1 -and $result.Failed -eq 0) "Keep-cloud failed: $($result.Errors -join '; ')"
         Assert ([IO.File]::ReadAllText((Join-Path $root 'docs\plan.txt')) -eq 'cloud') 'Keep-cloud did not write the cloud version.'
-        $kept = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\recovery') -Recurse -File | Where-Object { $_.Name -eq 'plan.txt' })
+        $kept = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\recovery') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'plan.txt' })
         Assert ($kept.Count -eq 1 -and [IO.File]::ReadAllText($kept[0].FullName) -eq 'local work') 'Keep-cloud did not keep the replaced local file in the recovery folder.'
     }
     $scenarios++
@@ -475,6 +478,12 @@ try {
             $script:CloudThrottleStore = $null
             $script:calls = 0; $script:checks = 0
             function Invoke-MgGraphRequest { $script:calls++; throw (New-HttpFailure 429 300) }
+            $script:sleeps = 0
+            function Start-Sleep([int]$Milliseconds, [int]$Seconds) {
+                $script:sleeps++
+                if ($script:sleeps -gt 15) { throw 'The pause went on for 15 s after a stop was requested.' }
+                if ($Seconds) { Microsoft.PowerShell.Utility\Start-Sleep -Seconds $Seconds } else { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds }
+            }
             $started = [DateTime]::UtcNow
             $failure = $null
             try { $null = Invoke-CloudGraph -Method GET -Uri 'https://graph.invalid/a' -ShouldStop { $script:checks++; $script:checks -ge 2 } } catch { $failure = $_ }
@@ -485,7 +494,7 @@ try {
             Assert ($elapsed -lt 10) "The stop check was not honoured while paused ($elapsed s)."
 
             $script:CloudThrottleStore = $null
-            $script:calls = 0
+            $script:calls = 0; $script:sleeps = 0
             function Invoke-MgGraphRequest { $script:calls++; if ($script:calls -eq 1) { throw (New-HttpFailure 429 2) }; return 'ok' }
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $answer = Invoke-CloudGraph -Method GET -Uri 'https://graph.invalid/b'
@@ -562,8 +571,8 @@ Invoke-CloudGraph -Method GET -Uri 'https://graph.invalid/second'
             [IO.File]::WriteAllBytes($file, [byte[]](1, 2, 3, 4, 5))
             $existing = [pscustomobject]@{ id = 'item'; eTag = 'e' }
             $watch = [Diagnostics.Stopwatch]::StartNew()
-            $uploaded = Send-CloudFile -DriveId d -RelativePath 'docs\big.bin' -LocalPath $file -RemoteItem $existing -ForceUploadSession
-            Assert ($uploaded.id -eq 'done' -and $script:sends -eq 5) "A throttled chunk was not retried to completion ($($script:sends) sends)."
+            $uploaded = try { Send-CloudFile -DriveId d -RelativePath 'docs\big.bin' -LocalPath $file -RemoteItem $existing -ForceUploadSession } catch { [pscustomobject]@{ id = "failed: $($_.Exception.Message)" } }
+            Assert ($uploaded.id -eq 'done' -and $script:sends -eq 5) "A throttled chunk was not retried to completion ($($script:sends) sends, upload $($uploaded.id))."
             Assert (($script:slept -join ',') -eq '5,10' -and $watch.Elapsed.TotalSeconds -ge 1.8) "Chunk retries waited '$($script:slept -join ',')' and $($watch.Elapsed.TotalSeconds) s."
         }
         finally { $script:CloudThrottleStore = $null }
@@ -608,6 +617,7 @@ Invoke-CloudGraph -Method GET -Uri 'https://graph.invalid/second'
     # C4. Pull journal: finished or failed pulls leave no entry, also eight at once.
     & {
         $journal = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\pulls'
+        function Get-JournalFiles { if (-not [IO.Directory]::Exists($journal)) { return @() } return @([IO.Directory]::GetFiles($journal)) }
         New-Item -ItemType Directory -Path (Join-Path $pullRoot 'docs') -Force | Out-Null
         $worker = @'
 param($Root, $Relative)
@@ -622,7 +632,7 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         $jobs = foreach ($number in 1..8) { Start-TestRunspace -Script $worker -Parameters @{ Root = $pullRoot; Relative = "docs\ok-$number.txt" } }
         foreach ($job in $jobs) { Assert (@(Receive-TestRunspace $job)[0] -eq 'done') 'A concurrent pull failed.' }
         foreach ($number in 1..8) { Assert ([IO.File]::ReadAllText((Join-Path $pullRoot "docs\ok-$number.txt")) -eq 'cloud') 'A concurrent pull did not write its file.' }
-        Assert (@([IO.Directory]::GetFiles($journal)).Count -eq 0) 'Finished pulls left journal entries.'
+        Assert (@(Get-JournalFiles).Count -eq 0) 'Finished pulls left journal entries.'
 
         function Write-CloudLog { }
         function Save-CloudRemoteContent { param($DriveId, $RemoteItem, $LocalPath) [IO.File]::WriteAllText($LocalPath, 'cloud') }
@@ -632,7 +642,7 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         try { $null = Invoke-CloudPullFile -Config @{ SourceRoot = $pullRoot; DriveId = 'd' } -RelativePath 'docs\failing.txt' -RemoteItem ([pscustomobject]@{ id = 'r'; eTag = 'e'; size = 5; file = [pscustomobject]@{} }) }
         catch { $failure = $_.Exception.Message }
         Assert ($failure -like 'Cloud file changed during download*' -and [IO.File]::ReadAllText((Join-Path $pullRoot 'docs\failing.txt')) -eq 'old-f') 'The failing pull test did not fail as expected.'
-        Assert (@([IO.Directory]::GetFiles($journal)).Count -eq 0 -and @([IO.Directory]::GetFiles((Join-Path $pullRoot 'docs'), '.onedrive-sync-monitor-*')).Count -eq 0) 'A failed pull left a journal entry or a work file.'
+        Assert (@(Get-JournalFiles).Count -eq 0 -and @([IO.Directory]::GetFiles((Join-Path $pullRoot 'docs'), '.onedrive-sync-monitor-*')).Count -eq 0) 'A failed pull left a journal entry or a work file.'
     }
     $scenarios++
 
@@ -643,7 +653,7 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         $docs = Join-Path $pullRoot 'docs'
         $config = @{ SourceRoot = $pullRoot; DriveId = 'd' }
         $dataFolder = Join-Path $scratch 'library-data'
-        function Get-JournalEntries { return @([IO.Directory]::GetFiles($journal, '*.json')) }
+        function Get-JournalEntries { if (-not [IO.Directory]::Exists($journal)) { return @() } return @([IO.Directory]::GetFiles($journal, '*.json')) }
         function Get-WorkFiles { return @([IO.Directory]::GetFiles($docs, '.onedrive-sync-monitor-*')) }
         function Assert-Counts($Counts, [string]$Expected, [string]$Case) {
             $actual = 'Settled={0} PartialsDeleted={1} Restored={2} MovedToRecovery={3} Running={4} Kept={5}' -f $Counts.Settled, $Counts.PartialsDeleted, $Counts.Restored, $Counts.MovedToRecovery, $Counts.Running, $Counts.Kept
@@ -668,7 +678,7 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         $entry = Read-CloudJsonFile -Path (@(Get-JournalEntries)[0])
         [IO.File]::Move((Join-Path $pullRoot 'docs\between.txt'), $entry.Backup)
         Assert-Counts (Repair-CloudInterruptedPulls -Config $config -DataFolder $dataFolder) 'Settled=1 PartialsDeleted=1 Restored=1 MovedToRecovery=0 Running=0 Kept=0' 'Killed after the backup rename'
-        Assert ([IO.File]::ReadAllText((Join-Path $pullRoot 'docs\between.txt')) -eq 'old-b') 'The previous local file was not put back.'
+        Assert ([IO.File]::Exists((Join-Path $pullRoot 'docs\between.txt')) -and [IO.File]::ReadAllText((Join-Path $pullRoot 'docs\between.txt')) -eq 'old-b') 'The previous local file was not put back.'
         Assert (@(Get-WorkFiles).Count -eq 0 -and @(Get-JournalEntries).Count -eq 0) 'Repair left work files or journal entries after restoring.'
 
         # Killed after the final rename of a keep-cloud pull, before the backup was moved. While
@@ -702,6 +712,13 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
             Final = 'C:\another library\docs\x.txt'; Partial = $precious; Backup = $precious; ProcessId = 0; StartedUtc = [DateTime]::UtcNow.ToString('o') })
         Assert-Counts (Repair-CloudInterruptedPulls -Config $config -DataFolder $dataFolder) 'Settled=0 PartialsDeleted=0 Restored=0 MovedToRecovery=0 Running=1 Kept=1' 'Live, invalid and foreign entries'
         Assert ([IO.File]::Exists($livePartial) -and [IO.File]::Exists($precious) -and @(Get-JournalEntries).Count -eq 3) 'Repair touched a running pull or a file the journal does not own.'
+
+        # A damaged entry is named in the log and left for the next start; the repair goes on.
+        $damaged = Join-Path $journal ([guid]::NewGuid().ToString('N') + '.json')
+        [IO.File]::WriteAllText($damaged, ([string][char]0) * 64)
+        Assert-Counts (Repair-CloudInterruptedPulls -Config $config -DataFolder $dataFolder) 'Settled=0 PartialsDeleted=0 Restored=0 MovedToRecovery=0 Running=1 Kept=1' 'Damaged entry'
+        $log = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\cloud-backup.log'
+        Assert ([IO.File]::Exists($damaged) -and [IO.File]::ReadAllText($log).Contains("could not read pull journal entry $damaged")) 'A damaged journal entry was skipped without a word.'
     }
     $scenarios++
 

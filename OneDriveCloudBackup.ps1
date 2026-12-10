@@ -1495,7 +1495,12 @@ function Repair-CloudInterruptedPulls {
         # Names starting with a dot are Write-CloudJsonFile temporaries: the pull never began.
         if ([IO.Path]::GetFileName($entryPath).StartsWith('.')) { continue }
         $entry = $null
-        try { $entry = Read-CloudJsonFile -Path $entryPath } catch { continue }
+        try { $entry = Read-CloudJsonFile -Path $entryPath }
+        catch {
+            # Busy (an antivirus scan) or damaged: try again at the next start, and say so.
+            Write-CloudLog "WARN could not read pull journal entry ${entryPath}: $($_.Exception.Message)"
+            continue
+        }
         if ($null -eq $entry -or -not ([string]$entry.Root).Equals($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
         if (Test-CloudPullOwnerRunning -Entry $entry) { $counts.Running++; continue }
         $paths = $null
