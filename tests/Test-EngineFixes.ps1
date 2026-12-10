@@ -53,13 +53,15 @@ try {
     }
     $scenarios++
 
-    # 4b. An upload-session chunk is retried at the same range on 5xx, but a 409 fails at once
-    #     with its status still readable by the "OneDrive is uploading it" handling.
+    # 4b. An upload-session chunk is retried at the same range on 5xx when the session still
+    #     expects that range, but a 409 fails at once with its status still readable by the
+    #     "OneDrive is uploading it" handling.
     & {
         $script:chunks = @()
         function Start-Sleep { param($Seconds, $Milliseconds) }
         function Write-CloudLog { param($Message) }
         function Invoke-CloudGraph { param($Method, $Uri) return @{ uploadUrl = 'https://upload.invalid/session' } }
+        function Get-CloudUploadSessionNextOffset { param($UploadUrl, $What) return [long]0 }
         function Send-CloudChunk {
             param($UploadUrl, $Buffer, $Count, $Offset, $Total)
             $script:chunks += @($Offset)
