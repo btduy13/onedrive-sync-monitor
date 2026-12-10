@@ -78,86 +78,9 @@ try {
         Assert ($decoded.text -ceq $vietnamese) "Webhook text arrived as '$($decoded.text)'."
     }
 
-    # 5. Restore brings back the task, tray, startup entries and multi-library sync after a failed install.
-    $install = Join-Path $testRoot 'restore'
-    New-Item -ItemType Directory -Path $install -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $install 'MultiLibrarySync.ps1') -Value 'param([switch]$Enable) if ($Enable) { Set-Content -LiteralPath (Join-Path $PSScriptRoot "enabled.txt") -Value 1 }' -Encoding ASCII
-    Set-Content -LiteralPath (Join-Path $install 'OneDriveSyncMonitorTray.exe') -Value 'stub' -Encoding ASCII
-    & {
-        . (Join-Path $SourceRoot 'Manage-OneDriveSyncMonitorInstances.ps1')
-        $script:calls = @()
-        function Set-ItemProperty { [CmdletBinding()] param($LiteralPath, $Name, $Value) $script:calls += "run:$Name=$Value" }
-        function Get-ScheduledTask { [CmdletBinding()] param($TaskName) $null }
-        function Register-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath, $InputObject) $script:calls += "register:$TaskName" }
-        function Start-ScheduledTask { [CmdletBinding()] param($TaskName) $script:calls += "start:$TaskName" }
-        function Get-Process { [CmdletBinding()] param($Name) }
-        function Start-Process { [CmdletBinding()] param($FilePath, $WindowStyle) $script:calls += "process:$(Split-Path -Leaf $FilePath)" }
-        $previous = [pscustomobject]@{
-            MultiWasEnabled = $true; BackupWasEnabled = $false; TrayWasRunning = $true
-            PreviousTask = [pscustomobject]@{ TaskName = 'OneDrive Sync Monitor'; TaskPath = '\' }
-            RemovedStartup = [ordered]@{ OneDriveMultiLibrarySync = 'multi'; OneDriveSyncMonitorTray = 'tray' }
-        }
-        $failures = @(Restore-OneDriveMonitorInstances -InstallPath $install -Previous $previous)
-        Assert ($failures.Count -eq 0) ('Restore reported: ' + ($failures -join '; '))
-        Assert (Test-Path -LiteralPath (Join-Path $install 'enabled.txt')) 'MultiLibrarySync.ps1 -Enable was not run.'
-        foreach ($expected in @('run:OneDriveSyncMonitorTray=tray', 'register:OneDrive Sync Monitor', 'start:OneDrive Sync Monitor', 'process:OneDriveSyncMonitorTray.exe')) {
-            Assert ($script:calls -contains $expected) "Restore did not do '$expected'. Calls: $($script:calls -join ', ')"
-        }
+    # (Install restore and rollback are covered by tests\Test-UpdateSafety.ps1.)
 
-        Remove-Item -LiteralPath (Join-Path $install 'enabled.txt')
-        Restore-OneDriveMonitorInstances -InstallPath $install -Previous $previous -SkipCloudRestart | Out-Null
-        Assert (-not (Test-Path -LiteralPath (Join-Path $install 'enabled.txt'))) '-SkipCloudRestart still restarted sync.'
-    }
-
-    # 6. Installer: a failure after the stop (locked tray exe, then a failing -Enable) restores and rethrows.
-    $package = Join-Path $testRoot 'package'
-    $target = Join-Path $testRoot 'installed'
-    New-Item -ItemType Directory -Path $package, $target -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $SourceRoot 'Install-OneDriveSyncMonitor.ps1') -Destination $package
-    foreach ($name in @('OneDriveSyncMonitor.ps1', 'Update-OneDriveSyncMonitor.ps1', 'OneDriveCloudBackup.ps1', 'New-CloudBackupCertificate.ps1',
-            'Find-CompanyBackupSource.ps1', 'Uninstall-OneDriveSyncMonitor.ps1', 'OneClick-Uninstall.cmd', 'OneClick-Setup.ps1',
-            'OneClick-Setup.cmd', 'OneDriveSyncMonitorTray.exe')) {
-        Set-Content -LiteralPath (Join-Path $package $name) -Value 'stub' -Encoding ASCII
-    }
-    Set-Content -LiteralPath (Join-Path $package 'version.json') -Value '{"version":"0.0.0"}' -Encoding ASCII
-    Set-Content -LiteralPath (Join-Path $package 'MultiLibrarySync.ps1') -Value 'param([switch]$Enable) throw "stub enable failed"' -Encoding ASCII
-    Set-Content -LiteralPath (Join-Path $package 'Manage-OneDriveSyncMonitorInstances.ps1') -Encoding ASCII -Value @'
-function Stop-OneDriveMonitorInstances { param($InstallPath) [pscustomobject]@{ MultiWasEnabled = $true; BackupWasEnabled = $false } }
-function Restore-OneDriveMonitorInstances { param($InstallPath, $Previous, [switch]$SkipCloudRestart)
-    $global:OdsmTestRestored += @("$InstallPath|$($Previous.MultiWasEnabled)"); @() }
-'@
-    & {
-        # Guards: any real scheduling or startup change fails the test instead of happening.
-        function Register-ScheduledTask { throw 'real task registration attempted' }
-        function Set-ItemProperty { throw 'real startup entry change attempted' }
-        function Start-Process { throw 'real process start attempted' }
-        function Stop-Process { }
-        function Get-Process { [CmdletBinding()] param($Name)
-            if ($Name -eq 'OneDriveSyncMonitorTray') { [pscustomobject]@{ Id = 0; Path = (Join-Path $target 'OneDriveSyncMonitorTray.exe') } } }
-        function Wait-Process { [CmdletBinding()] param($InputObject, $Timeout) $global:OdsmTestTrayWait = $Timeout }
-
-        foreach ($case in @('LockedTray', 'EnableFails')) {
-            $global:OdsmTestRestored = @()
-            $global:OdsmTestTrayWait = $null
-            $lock = $null
-            if ($case -eq 'LockedTray') {
-                Set-Content -LiteralPath (Join-Path $target 'OneDriveSyncMonitorTray.exe') -Value 'old' -Encoding ASCII
-                $lock = [IO.File]::Open((Join-Path $target 'OneDriveSyncMonitorTray.exe'), 'Open', 'ReadWrite', 'None')
-            }
-            $installError = $null
-            try { & (Join-Path $package 'Install-OneDriveSyncMonitor.ps1') -InstallPath $target 3>$null 6>$null | Out-Null }
-            catch { $installError = $_ }
-            finally { if ($lock) { $lock.Dispose() } }
-            Assert ($null -ne $installError) "${case}: installer did not rethrow."
-            Assert ($global:OdsmTestRestored.Count -eq 1 -and $global:OdsmTestRestored[0] -eq "$target|True") "${case}: restore not run once with previous state ($($global:OdsmTestRestored -join ', '))."
-            Assert ($global:OdsmTestTrayWait -eq 10) "${case}: installer did not wait for the old tray to exit."
-            Assert ((Get-Content -LiteralPath (Join-Path $target 'monitor.log') -Raw) -match 'install failed') "${case}: failure not logged."
-            if ($case -eq 'EnableFails') { Assert ($installError.Exception.Message -match 'stub enable failed') "${case}: wrong error rethrown: $($installError.Exception.Message)" }
-            Remove-Item -LiteralPath (Join-Path $target 'monitor.log') -Force
-        }
-    }
-
-    # 7. OneDrive start and restart, on a fake clock and a fake process table. Only this session's
+    # 5. OneDrive start and restart, on a fake clock and a fake process table. Only this session's
     #    OneDrive is watched, waited on and stopped; a start counts only when OneDrive is running
     #    afterwards; the copy the user runs is the one started; the state is saved on every path.
     $localExe = Join-Path $testRoot 'local\Microsoft\OneDrive\OneDrive.exe'
@@ -294,6 +217,6 @@ function Restore-OneDriveMonitorInstances { param($InstallPath, $Previous, [swit
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Variable -Name OdsmTestRestored, OdsmTestTrayWait -Scope Global -ErrorAction SilentlyContinue
+    
 }
-'PASS: 7 monitor alert, encoding, install-restore and OneDrive restart scenarios (no live data changed).'
+'PASS: 5 monitor alert, encoding and OneDrive restart scenarios (no live data changed).'

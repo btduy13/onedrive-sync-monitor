@@ -517,6 +517,8 @@ function Invoke-UpdatePolicy {
     }
     $trigger = ''
     if (Test-Path -LiteralPath $script:UpdateRequestPath -PathType Leaf) { $trigger = 'Manual' }
+    # The installer deferred a manual update (a forced sync began during the download): still owed.
+    elseif ($status.Result -eq 'Deferred' -and $status.Trigger -eq 'Manual') { $trigger = 'Manual' }
     elseif ($script:UpdateStartPending) { $trigger = 'Start' }
     elseif ($automatic) {
         $slot = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.UpdateTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
