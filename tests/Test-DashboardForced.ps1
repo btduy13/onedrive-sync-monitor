@@ -389,6 +389,8 @@ public static class ForcedHooks {
 
         # Headline for every library status the supervisor publishes, plus unknown and malformed.
         $engine=[IO.File]::ReadAllText((Join-Path $SourceRoot 'MultiLibrarySync.ps1'))
+        # forced-sync.json has its own status words (Running, Incomplete, Failed); only status.json values need a headline.
+        $engine=[regex]::Replace($engine,'(?s)\nfunction [\w-]*LibraryForced\w* \{.*?\n\}','')
         $published=@([regex]::Matches($engine,"(?i)\bstatus\s*=\s*'(\w+)'") | ForEach-Object {$_.Groups[1].Value})
         $workStatus=[regex]::Match($engine,'(?s)function Get-LibraryWorkStatus \{.*?\n\}').Value
         $published+=@([regex]::Matches($workStatus,"return '(\w+)'") | ForEach-Object {$_.Groups[1].Value})

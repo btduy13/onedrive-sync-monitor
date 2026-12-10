@@ -179,6 +179,12 @@ try {
         Remove-Item -LiteralPath $forcedPath
         Assert ((Step '2026-12-13 17:01') -eq $true -and ($script:installs -join ',') -eq '1.9.0') 'manual request did not ignore the back-off.'
         Assert (-not (Test-Path -LiteralPath $requestPath) -and (Get-Status).Trigger -eq 'Manual') 'manual request not picked up and deleted.'
+        #    The installer deferred a manual update after taking the request file: it is still owed, once.
+        Write-Json $statusPath @{ CheckedUtc = (Utc '2026-12-13 17:01').ToString('o'); AttemptUtc = (Utc '2026-12-13 17:01').ToString('o'); Trigger = 'Manual'; CurrentVersion = '1.8.0'; TargetVersion = '1.9.0'; Result = 'Deferred'; Detail = 'A forced sync started during the download.' }
+        $script:installs = @()
+        Assert ((Step '2026-12-13 17:20') -eq $true -and ($script:installs -join ',') -eq '1.9.0' -and (Get-Status).Trigger -eq 'Manual') 'a manual update the installer deferred was not installed later.'
+        Step '2026-12-13 17:21' | Out-Null
+        Assert ($script:installs.Count -eq 1) 'a deferred manual update was installed twice.'
 
         # f. Certificate backup turns automatic updates off (one WARN); a manual request records Failed.
         Write-Json (Join-Path $data 'cloud-backup.json') @{ AuthMode = 'Certificate' }
