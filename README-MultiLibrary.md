@@ -29,12 +29,64 @@ This creates a unique `OneDriveMonitor-PermissionProbe-*.txt` test artifact, wri
 
 After write verification, a newly saved hydrated local file is created in the matching cloud library with a create-only operation. Empty files are created as cloud file items; larger files use an upload session. The app reads cloud content back before recording a verified baseline, including files above 250 MB when the temporary drive has enough free staging space. Later local-only changes are pushed, and cloud-only changes to that tracked file are pulled. Concurrent edits, independent deletions, cloud-only files with no baseline, placeholders, and different initial copies require review. The initial scan is incremental; a large library takes multiple cycles. `Scanning` means this first pass is still traversing folders, not that files were synchronized. FileSystemWatcher places newly saved local files ahead of older backlog entries, with a 60-second quiet period before repair. No bulk download or blind overwrite is performed. A `Pending` or `BaselineRequired` library is not proof that every file is synchronized; inspect its pending count, error, and most recent cycle.
 
-When safe recovery is enabled, the alert monitor also watches the multi-library supervisor. If auto-start remains enabled but its process disappears, the monitor starts only its installed script. It respects manual stop and interactive repair, checks the exact startup command and supervisor mutex, and waits five minutes before another attempt. A running but stalled supervisor is reported, not forcibly killed.
+When safe recovery is enabled, the alert monitor also watches the multi-library supervisor. If auto-start remains enabled but its process disappears, the monitor starts only its installed script. It respects an operator pause and interactive repair, checks the exact startup command and supervisor mutex, and waits five minutes before another attempt. After three restarts in one hour it raises a Critical `Library.SupervisorCrashLoop` alert that quotes the last line of `libraries\supervisor-error.log`, and it waits 30 minutes between attempts. A running but stalled supervisor is reported, not forcibly killed.
 
 Email remains controlled by the existing **Send mail to IT** setting. The installer preserves the current setting and never embeds a Power Automate webhook.
 
-Automatic code updates use the matching `OneDriveSyncMonitor-MultiLibrary-AllInOne-vX.Y.Z.zip` and `.zip.sha256` assets from the configured GitHub release. The monitor checks the release version and checksum, then runs the same multi-library setup path used for a manual upgrade; that path restarts the supervisor before the monitor and preserves local state. A ZIP without the required payload or with a different `version.json` is rejected before stopping the installed app. This feature only installs a newer published release, not an unpublished local build. Certificate-based backup still requires an IT-verified manual update.
+## Updates
+
+The monitor checks the configured GitHub release at monitor start, daily at `UpdateTime` (default 04:15, in `ForcedSyncTimeZone`), and when someone presses **Cập nhật ngay** on the dashboard. The button works at any hour, even when automatic updates are off. The old 24-hour check timer no longer exists.
+
+1. If a forced sync is running, the update records `Deferred` and retries at the next cycle. An update never runs during a forced sync.
+2. The monitor downloads the matching `OneDriveSyncMonitor-MultiLibrary-AllInOne-vX.Y.Z.zip` and `.zip.sha256` assets and checks the checksum and `version.json`. A ZIP without the required payload or with a different `version.json` is rejected before the installed app stops.
+3. The updater copies the current program files to `.previous\`, stops the monitor, supervisor and tray, then runs the same multi-library setup path as a manual upgrade. Local state and an operator pause are preserved.
+4. The new monitor must log its start within 3 minutes. If it does not, the updater restores `.previous\`, restarts the old version and records `Failed`. After a verified update it deletes `.previous\`.
+
+`update-status.json` in the install folder records the outcome in `Result`, with the reason in `Detail`: `UpToDate`, `Updating` (the updater is working; a monitor that starts within 10 minutes does not check again, and after 15 minutes without a version change it records `Failed`), `Updated`, `Deferred`, `Failed`. After `Failed` the monitor does not retry the same version automatically for 6 hours. **Cập nhật ngay** ignores that back-off.
+
+This feature only installs a newer published release, not an unpublished local build. Certificate-based backup still requires an IT-verified manual update: automatic updates are off there and **Cập nhật ngay** is refused with `Failed`.
 
 ### Updates through GitHub CLI
 
 If GitHub CLI (`gh.exe` with a valid GitHub, Inc. signature) is installed and the Windows user that runs the monitor has signed in with `gh auth login`, the monitor checks and downloads releases through `gh`. That channel is authenticated, so it has no anonymous API rate limit and keeps working if the repository becomes private. No setting is needed, and the checksum and ZIP checks are the same. If `gh` is missing, unsigned, signed out, fails or hangs (30 s per call, 120 s for the download), the monitor logs one `WARN` and uses the anonymous HTTPS path in the same check. `monitor.log` shows `INFO update check via gh` or `INFO update check via https`. Signing in stores that user's GitHub token on the machine, so do it only where IT allows it. To check the sign-in, run `gh auth status --hostname github.com` as that user.
+
+## Daily forced sync
+
+Goal: the team finds current SharePoint data on the share every morning. The supervisor runs one forced sync a day at `ForcedSyncTime` (default 05:00 Vietnam time). If the supervisor was not running then, the run starts at its first cycle, but only within `ForcedSyncCatchUpHours` (default 3) of the due time. Later, the day is recorded as `Failed` with the summary "missed" and is not run. **Đồng bộ ép buộc ngay** on the dashboard runs one at the next cycle, at any hour.
+
+For each library the run reads every cloud change, sweeps the whole local library, transfers everything that is ready, then waits for OneDrive for up to `ForcedSyncSettleMinutes` and reports. It uses the same decision rules as a normal cycle. It never uploads a file OneDrive has not synced (the only exception is the stall rescue), never overwrites a local file without a verified baseline hash, never downloads online-only files, never deletes on either side and never resolves `NeedsReview` items. It cannot make OneDrive download a file. It reports cloud changes OneDrive has not applied.
+
+The dashboard shows the last run: `Completed` (**Hoàn tất**), `Incomplete` (**Chưa hoàn tất**), `Failed` (**Thất bại**), with per-library counts. Files in review do not block `Completed`. The Vietnamese guide, `README-OneDriveSyncMonitor-vi.md`, lists every label.
+
+Options in the monitor's `config.json`, `%LOCALAPPDATA%\OneDriveSyncMonitor\config.json`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `ForcedSyncEnabled` | `true` | Daily run on or off |
+| `ForcedSyncTime` | `"05:00"` | `HH:mm`, 24-hour |
+| `ForcedSyncTimeZone` | `"SE Asia Standard Time"` | Windows time zone id, also used by `UpdateTime` |
+| `ForcedSyncMaxMinutes` | `150` | Deadline for one run (30 to 600) |
+| `ForcedSyncSettleMinutes` | `30` | Longest wait for OneDrive (0 to 120) |
+| `ForcedSyncCatchUpHours` | `3` | How late a missed run may still start (0 to 12) |
+| `UpdateTime` | `"04:15"` | Daily update check |
+
+After each run the monitor sends one report through the alert webhook. The payload has a `subject` field, `Forced sync <Status>: <computer> (run <yyyyMMdd-HHmm>)`, which is empty for normal alerts. Use it as the email subject in the Power Automate flow. Add a flow rule: if no report with `reason` equal to `forced-sync` has arrived by 06:30, alert IT. No report means the server is off, logged off, or the product is down.
+
+The product runs in the logged-on Windows session. The server account must stay logged on, so set auto-logon after a reboot. While logged off, the product cannot run or alert.
+
+## Pausing sync
+
+An operator pause (the dashboard **Tạm dừng đồng bộ** button) stays until someone presses **Tiếp tục đồng bộ**. It survives updates. The monitor warns IT (`Library.Paused`) when it lasts over 60 minutes, and no forced sync runs during it: IT receives a `Failed` report, "No forced sync ran: sync is paused." A temporary pause from a manual action (resolve a file, sign in, verify write) ends by itself. If the process that paused sync has exited, the monitor resumes sync.
+
+## Alerts
+
+- `Library.SupervisorCrashLoop` (Critical): three or more restarts in one hour. The message quotes the last `supervisor-error.log` entry.
+- `Library.Retrying` or `Library.Pending` (Warning): a library has retried for 60 minutes, or has had pending files for 60 minutes with no transfer.
+- `Alert.ConfigUnreadable` (Critical): `config.json` cannot be read. The monitor keeps its last good settings.
+- `Library.Paused` (Warning): an operator pause over 60 minutes.
+
+## Known limits
+
+- Releases are not code-signed. The SHA-256 checksum comes from the same release as the package, so it detects a damaged download but does not prove who built it.
+- The forced sync cannot make OneDrive download a file. It reports the cloud changes OneDrive has not applied.
+- Nothing in 1.8.0 was exercised against a live Microsoft 365 tenant before release. Watch the reports and alerts closely for the first days.

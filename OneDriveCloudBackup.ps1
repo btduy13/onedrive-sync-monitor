@@ -45,18 +45,45 @@ function Write-CloudLog {
     try {
         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
         $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-        # Parallel transfer workers share this log; retry briefly on a sharing violation.
-        for ($attempt = 0; $attempt -lt 5; $attempt++) {
-            try { Add-Content -LiteralPath $path -Value $line -Encoding UTF8 -ErrorAction Stop; break }
-            catch { Start-Sleep -Milliseconds (40 * ($attempt + 1)) }
+        # Transfer workers and the user's other processes share the log. One writes at a time:
+        # eight workers retrying on sharing violations lost about 40% of their lines, and a
+        # rotation must not race an append.
+        if (-not $script:CloudLogMutexName) {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try { $script:CloudLogMutexName = 'Local\OneDriveSyncMonitor-CloudLog-' + $identity.User.Value } finally { $identity.Dispose() }
+        }
+        $mutex = New-Object Threading.Mutex($false, $script:CloudLogMutexName)
+        $owned = $false
+        try {
+            try { $owned = $mutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $owned = $true }
+            # Keep the log under 5 MB, with the previous 5 MB in .1.
+            if ($owned -and (New-Object IO.FileInfo $path).Length -ge 5MB) {
+                try { [IO.File]::Delete($path + '.1'); [IO.File]::Move($path, $path + '.1') } catch { }
+            }
+            # A reader, such as the dashboard, can still hold the file for a moment.
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                try { [IO.File]::AppendAllText($path, $line + "`r`n", [Text.Encoding]::UTF8); break }
+                catch { Start-Sleep -Milliseconds (40 * ($attempt + 1)) }
+            }
+        }
+        finally {
+            if ($owned) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
         }
     }
     catch { }
 }
 
+function Read-CloudJsonFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # Windows PowerShell 5.1 reads a file without a BOM in the ANSI code page, which breaks
+    # Vietnamese names and en dashes in folder paths. Read UTF-8, with or without a BOM.
+    return [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+}
+
 function Get-CloudConfig {
     if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "Cloud backup is not configured: $ConfigPath" }
-    $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+    $config = Read-CloudJsonFile -Path $ConfigPath
     if (-not $config.SourceRoot -or -not $config.DriveId -or -not $config.TenantId) {
         throw 'Cloud backup config is incomplete.'
     }
@@ -85,7 +112,7 @@ function Connect-CloudGraph {
     param($Config, [switch]$Interactive, [switch]$UseCachedAuthentication)
     $runtimePath = Join-Path $PSScriptRoot 'graph-runtime.json'
     if (Test-Path -LiteralPath $runtimePath) {
-        $runtime = Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+        $runtime = Read-CloudJsonFile -Path $runtimePath
         $modulePath = [IO.Path]::GetFullPath([string]$runtime.ManifestPath)
         $expectedRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
         $relative = if ($modulePath.StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) { $modulePath.Substring($expectedRoot.Length) } else { '' }
@@ -271,24 +298,134 @@ function Resolve-SharePointLibraryDrive {
     return [pscustomobject]@{ SiteId = [string]$site.id; DriveId = [string]$matches[0].id; LibraryWebUrl = [string]$matches[0].webUrl }
 }
 
+function Set-CloudThrottleStore {
+    param([Parameter(Mandatory = $true)][hashtable]$Store)
+    # The supervisor passes one synchronized table to its main runspace and to every transfer
+    # worker, so a Retry-After seen by one thread pauses them all (key PauseUntilUtc, UTC).
+    if (-not $Store.IsSynchronized) { throw 'The throttle store must be a synchronized hashtable.' }
+    $script:CloudThrottleStore = $Store
+}
+
+function Get-CloudThrottleStore {
+    # Without Set-CloudThrottleStore each runspace keeps its own pause.
+    if ($null -eq $script:CloudThrottleStore) { $script:CloudThrottleStore = [hashtable]::Synchronized(@{}) }
+    return $script:CloudThrottleStore
+}
+
+function Set-CloudThrottlePause {
+    param([int]$Seconds)
+    # Extends the shared pause, never shortens it; at most 15 minutes from now.
+    $store = Get-CloudThrottleStore
+    $until = [DateTime]::UtcNow.AddSeconds([Math]::Min(900, [Math]::Max(1, $Seconds)))
+    [Threading.Monitor]::Enter($store.SyncRoot)
+    try { if (-not ($store['PauseUntilUtc'] -is [DateTime]) -or $store['PauseUntilUtc'] -lt $until) { $store['PauseUntilUtc'] = $until } }
+    finally { [Threading.Monitor]::Exit($store.SyncRoot) }
+}
+
+function New-CloudStopRequest {
+    # Marked in Exception.Data: an OperationCanceledException would count as a transient failure.
+    $stop = [Exception]::new('Stop requested while Graph requests were paused for throttling.')
+    $stop.Data['OdsmCloudStopRequested'] = $true
+    return $stop
+}
+
+function Test-CloudStopRequest {
+    param($Exception)
+    for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        if ($errorItem.Data -and $errorItem.Data['OdsmCloudStopRequested'] -eq $true) { return $true }
+    }
+    return $false
+}
+
+function Wait-CloudThrottlePause {
+    param([scriptblock]$ShouldStop = $null)
+    # Before every Graph, chunk or download request. While paused, the caller's stop check
+    # runs every second; when it says stop, the request is abandoned with a stop request.
+    $store = Get-CloudThrottleStore
+    while ($true) {
+        $until = $store['PauseUntilUtc']
+        if (-not ($until -is [DateTime])) { return }
+        $remaining = ($until - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remaining -le 0) { return }
+        if ($null -ne $ShouldStop -and (& $ShouldStop)) { throw (New-CloudStopRequest) }
+        Start-Sleep -Milliseconds ([int][Math]::Min(1000, [Math]::Ceiling($remaining)))
+    }
+}
+
+function Get-CloudRetryAfterSeconds {
+    param($Exception)
+    # Graph SDK errors carry an HttpResponseMessage with a typed RetryAfter; HttpWebRequest
+    # errors a WebResponse whose header is text (seconds or an HTTP date). 0 when absent.
+    for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        $headers = $null
+        try { $headers = $errorItem.Response.Headers } catch { }
+        if ($null -eq $headers) { continue }
+        $seconds = 0
+        try {
+            $typed = $headers.RetryAfter
+            if ($null -ne $typed -and $null -ne $typed.Delta) { $seconds = $typed.Delta.TotalSeconds }
+            elseif ($null -ne $typed -and $null -ne $typed.Date) { $seconds = ($typed.Date.UtcDateTime - [DateTime]::UtcNow).TotalSeconds }
+        } catch { }
+        if ($seconds -le 0) {
+            $text = ''
+            try { $text = ([string]$headers['Retry-After']).Trim() } catch { }
+            $parsedSeconds = 0; $parsedDate = [DateTimeOffset]::MinValue
+            if ([int]::TryParse($text, [ref]$parsedSeconds)) { $seconds = $parsedSeconds }
+            elseif ($text -and [DateTimeOffset]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsedDate)) {
+                $seconds = ($parsedDate.UtcDateTime - [DateTime]::UtcNow).TotalSeconds
+            }
+        }
+        if ($seconds -gt 0) { return [int][Math]::Min(900, [Math]::Ceiling($seconds)) }
+    }
+    return 0
+}
+
 function Invoke-CloudGraph {
     param([string]$Method, [string]$Uri, $Body = $null, [hashtable]$Headers = @{}, [string]$InputFilePath = '',
-        [ValidateRange(1,5)][int]$MaxAttempts = 5)
+        [string]$OutputFilePath = '', [ValidateRange(1,5)][int]$MaxAttempts = 5, [scriptblock]$ShouldStop = $null)
     $args = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
     if ($null -ne $Body) { $args.Body = $Body; $args.ContentType = 'application/json' }
     if ($Headers.Count -gt 0) { $args.Headers = $Headers }
     if ($InputFilePath) { $args.InputFilePath = $InputFilePath; $args.ContentType = 'application/octet-stream' }
+    if ($OutputFilePath) { $args.OutputFilePath = $OutputFilePath }
     # Retry throttling (429), temporary service errors (503/504) and the token-cache
-    # contention that parallel workers can hit, with a growing pause between attempts.
+    # contention that parallel workers can hit. A Retry-After pauses every thread sharing
+    # the throttle store; without one this request alone backs off.
     for ($attempt = 1; ; $attempt++) {
+        Wait-CloudThrottlePause -ShouldStop $ShouldStop
         try { return Invoke-MgGraphRequest @args }
         catch {
-            $status = Get-CloudResponseStatus $_.Exception
             $transient = Test-CloudTransientFailure $_.Exception
+            $retryAfter = if ($transient) { Get-CloudRetryAfterSeconds $_.Exception } else { 0 }
+            if ($retryAfter -gt 0) { Set-CloudThrottlePause -Seconds $retryAfter }
             if (-not $transient -or $attempt -ge $MaxAttempts) { throw }
-            $delay = [Math]::Min(30, 2 * $attempt * $attempt)
-            try { $retryAfter = [int]$_.Exception.Response.Headers.RetryAfter.Delta.TotalSeconds; if ($retryAfter -gt 0) { $delay = [Math]::Min(120, $retryAfter) } } catch { }
-            Start-Sleep -Seconds $delay
+            if ($retryAfter -le 0) { Start-Sleep -Seconds ([Math]::Min(30, 2 * $attempt * $attempt)) }
+        }
+    }
+}
+
+function Invoke-CloudTransferRequest {
+    param([Parameter(Mandatory = $true)][scriptblock]$Request, [string]$What)
+    # One upload chunk or download request. Throttling (429, or 503 with Retry-After) sets the
+    # shared pause and is retried up to 10 times; a server error or timeout gets 3 attempts in
+    # all; anything else, such as the 409 "OneDrive is uploading it" case, fails at once.
+    $failures = 0; $throttled = 0
+    while ($true) {
+        Wait-CloudThrottlePause
+        try { return (& $Request) }
+        catch {
+            $status = Get-CloudResponseStatus $_.Exception
+            $retryAfter = Get-CloudRetryAfterSeconds $_.Exception
+            if (($status -eq 429 -or ($status -eq 503 -and $retryAfter -gt 0)) -and $throttled -lt 10) {
+                $throttled++
+                Set-CloudThrottlePause -Seconds $(if ($retryAfter -gt 0) { $retryAfter } else { 10 * $throttled })
+                Write-CloudLog "WARN $What was throttled (HTTP $status); retrying after the pause."
+                continue
+            }
+            $failures++
+            if ($failures -ge 3 -or -not (Test-CloudChunkRetryable $_.Exception)) { throw }
+            Write-CloudLog "WARN $What failed (attempt $failures of 3); retrying: $($_.Exception.Message)"
+            Start-Sleep -Seconds (5 * $failures)
         }
     }
 }
@@ -519,7 +656,7 @@ function Test-RemoteMatchesLocal {
         }
         $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f
             [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
-        Invoke-MgGraphRequest -Method GET -Uri $uri -OutputFilePath $temporary -ErrorAction Stop | Out-Null
+        Invoke-CloudGraph -Method GET -Uri $uri -OutputFilePath $temporary -MaxAttempts 3 | Out-Null
         $localHash = (Get-CloudFileHash -LiteralPath $LocalPath -Algorithm SHA256).Hash
         $remoteHash = (Get-CloudFileHash -LiteralPath $temporary -Algorithm SHA256).Hash
         return $localHash -eq $remoteHash
@@ -616,6 +753,19 @@ function Send-CloudChunk {
     finally { $response.Dispose() }
 }
 
+function Remove-CloudUploadSession {
+    param([string]$UploadUrl)
+    # Cancels an upload session (its URL is pre-authenticated). A failure only leaves the
+    # session to expire by itself.
+    try {
+        $request = [Net.HttpWebRequest]::Create($UploadUrl)
+        $request.Method = 'DELETE'
+        $request.Timeout = 60000
+        $request.GetResponse().Dispose()
+    }
+    catch { Write-CloudLog "WARN could not cancel an upload session: $($_.Exception.Message)" }
+}
+
 function Send-CloudFile {
     param([string]$DriveId, [string]$RelativePath, [string]$LocalPath, $RemoteItem, [switch]$ForceUploadSession, [switch]$CreateOnly)
     if($CreateOnly -and $null -ne $RemoteItem){throw 'Create-only upload cannot replace a cloud item.'}
@@ -656,10 +806,6 @@ function Send-CloudFile {
         return $uploaded
     }
 
-    # An empty body avoids a SharePoint 400 response observed when specifying uploadable
-    # item fields. Without them the conflict behaviour is the service default, so a new
-    # item's stored name is verified after the upload completes.
-    $body = $null
     $headers = @{}
     if ($null -ne $RemoteItem) { $headers['If-Match'] = [string]$RemoteItem.eTag }
     $sessionUri = if ($null -ne $RemoteItem) {
@@ -668,7 +814,23 @@ function Send-CloudFile {
     else {
         'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}:/{2}:/createUploadSession' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString($parentId), [Uri]::EscapeDataString((Split-Path -Leaf $RelativePath))
     }
-    $session = Invoke-CloudGraph -Method POST -Uri $sessionUri -Body $body -Headers $headers
+    # A new item asks the service to fail on a name conflict. SharePoint has answered 400 to
+    # item fields in this request; from then on this process sends the empty body, whose
+    # conflict behaviour is the service default, and looks the name up before the last chunk.
+    $session = $null
+    $checkNameBeforeCommit = $false
+    if ($null -eq $RemoteItem -and -not $script:CloudSessionConflictBodyRejected) {
+        try { $session = Invoke-CloudGraph -Method POST -Uri $sessionUri -Body '{"item":{"@microsoft.graph.conflictBehavior":"fail"}}' -Headers $headers }
+        catch {
+            if ((Get-CloudResponseStatus $_.Exception) -ne 400) { throw }
+            $script:CloudSessionConflictBodyRejected = $true
+            Write-CloudLog "WARN the upload session request refused conflictBehavior (HTTP 400); new large files are checked by name before their last chunk from now on: $($_.Exception.Message)"
+        }
+    }
+    if ($null -eq $session) {
+        $session = Invoke-CloudGraph -Method POST -Uri $sessionUri -Body $null -Headers $headers
+        $checkNameBeforeCommit = $null -eq $RemoteItem
+    }
     if (-not $session.uploadUrl) { throw 'Graph did not return an upload URL.' }
     $file = [IO.File]::Open($LocalPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
@@ -678,24 +840,28 @@ function Send-CloudFile {
         while ($offset -lt $length) {
             $count = $file.Read($buffer, 0, [int][Math]::Min($buffer.Length, $length - $offset))
             if ($count -le 0) { throw 'Unexpected end of local file during upload.' }
-            # A 5xx or timeout on one chunk is retried at the same byte range (3 tries in all);
-            # anything else, such as the 409 "OneDrive is uploading it" case, fails at once.
-            for ($chunkAttempt = 1; ; $chunkAttempt++) {
-                try {
-                    $response = Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
-                    break
+            if ($checkNameBeforeCommit -and $offset + $count -ge $length) {
+                # The last chunk creates the file. A lookup error is not proof of absence.
+                $existing = $null
+                try { $existing = Get-RemoteChildItem -DriveId $DriveId -ParentId $parentId -Name $leaf }
+                catch { Remove-CloudUploadSession -UploadUrl ([string]$session.uploadUrl); throw }
+                if ($null -ne $existing) {
+                    Remove-CloudUploadSession -UploadUrl ([string]$session.uploadUrl)
+                    $conflict = [InvalidOperationException]::new("Cloud name '$leaf' already exists; the upload session was cancelled before its last chunk.")
+                    # The same outcome as the service refusing an existing name.
+                    $conflict | Add-Member -NotePropertyName ResponseStatusCode -NotePropertyValue 409
+                    throw $conflict
                 }
-                catch {
-                    if ($chunkAttempt -ge 3 -or -not (Test-CloudChunkRetryable $_.Exception)) { throw }
-                    Write-CloudLog "WARN upload chunk at byte $offset of $RelativePath failed (attempt $chunkAttempt of 3); retrying: $($_.Exception.Message)"
-                    Start-Sleep -Seconds (5 * $chunkAttempt)
-                }
+            }
+            # The same byte range is sent again after a throttle pause or a server error.
+            $response = Invoke-CloudTransferRequest -What "upload chunk at byte $offset of $RelativePath" -Request {
+                Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
             }
             $offset += $count
         }
         if (-not $response.id) { throw 'Cloud upload did not return a completed file.' }
-        # The session request sets no conflictBehavior (see above), so a new name is not
-        # guaranteed to fail on a conflict. Check what the service actually stored.
+        # Check what the service actually stored: an empty session body does not guarantee
+        # a failure on a name conflict.
         if ($null -eq $RemoteItem) { Assert-CloudUploadedName -DriveId $DriveId -Uploaded $response -ExpectedName $leaf -ParentId $parentId }
         return $response
     }
@@ -736,6 +902,22 @@ function Read-CloudStateDocument {
     return $raw
 }
 
+function Test-CloudInterruptedReplace {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # File.Replace renames the live file to .last-good before it moves the new file in. A
+    # process killed between the two leaves no live file, the .last-good copy and its own
+    # finished temporary file (see Write-CloudJsonFile). A state file moved away on purpose,
+    # for example when a computer is set up for another library, leaves no temporary file.
+    if ([IO.File]::Exists($Path) -or -not [IO.File]::Exists($Path + '.last-good')) { return $false }
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    $leaf = [IO.Path]::GetFileName($Path)
+    $pattern = '^\.' + [regex]::Escape($leaf) + '\.[0-9a-f]{32}\.tmp$'
+    foreach ($candidate in [IO.Directory]::EnumerateFiles($parent, '.' + $leaf + '.*.tmp')) {
+        if ([IO.Path]::GetFileName($candidate) -match $pattern) { return $true }
+    }
+    return $false
+}
+
 function Read-CloudState {
     param([string]$Path = $StatePath)
     # Keep Hashtable's JSON object shape, but make path comparisons ordinal.
@@ -746,26 +928,38 @@ function Read-CloudState {
     $handoffSince = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unsyncedSince = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $state = @{ Files = $files; HandoffSince = $handoffSince; UnsyncedSince = $unsyncedSince; PendingPaths = @(); ReviewPaths = @(); ReviewReasons = $reviewReasons; WatcherOverflow = $false; Initialized = $false; LastCycleUtc = ''; LastSuccessfulCycleUtc = ''; LastFailure = ''; LastDeliveredFailure = ''; LastTransferUtc = ''; LastTransferAction = ''; LastTransferPath = ''; LastEveningSweepUtc = ''; TransferDay = ''; PushedToday = 0; PulledToday = 0; RemoteDeltaLink = ''; RemoteDeltaNextLink = ''; SkippedStateEntries = 0 }
-    if (-not (Test-Path -LiteralPath $Path)) { return $state }
+    $lastGood = $Path + '.last-good'
     $raw = $null
-    try { $raw = Read-CloudStateDocument -Path $Path }
-    catch [IO.IOException] { throw }
-    catch [UnauthorizedAccessException] { throw }
-    catch {
-        # The file was read but is not a JSON object (for example zero-filled after a
-        # power cut). Use the copy Write-CloudJsonFile kept before its last replace;
-        # a file that cannot be read at all is not replaced by an older copy.
-        $parseFailure = $_
-        $lastGood = $Path + '.last-good'
-        if (-not (Test-Path -LiteralPath $lastGood -PathType Leaf)) { throw }
-        try { $raw = Read-CloudStateDocument -Path $lastGood } catch { throw $parseFailure }
-        Write-CloudLog "WARN state file $Path is unreadable ($($parseFailure.Exception.Message)); loaded the previous copy $lastGood instead."
-        # Put the good copy back now, so the next save does not turn the damaged file into
-        # the only fallback. The damaged file is kept as <name>.corrupt for diagnosis.
-        try {
-            Copy-Item -LiteralPath $Path -Destination ($Path + '.corrupt') -Force -ErrorAction Stop
-            Copy-Item -LiteralPath $lastGood -Destination $Path -Force -ErrorAction Stop
-        } catch { Write-CloudLog "WARN could not restore $Path from ${lastGood}: $($_.Exception.Message)" }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if (-not (Test-CloudInterruptedReplace -Path $Path)) { return $state }
+        $raw = Read-CloudStateDocument -Path $lastGood
+        Write-CloudLog "WARN state file $Path is missing after an interrupted save; loaded the previous copy $lastGood instead."
+        # Put the copy back under the live name through a temporary file, so a reader never
+        # sees half of it. A writer that got there first keeps its newer file.
+        $restoring = $Path + '.' + [guid]::NewGuid().ToString('N') + '.restoring'
+        try { [IO.File]::Copy($lastGood, $restoring); [IO.File]::Move($restoring, $Path) }
+        catch { Write-CloudLog "WARN could not restore $Path from ${lastGood}: $($_.Exception.Message)" }
+        finally { if ([IO.File]::Exists($restoring)) { [IO.File]::Delete($restoring) } }
+    }
+    else {
+        try { $raw = Read-CloudStateDocument -Path $Path }
+        catch [IO.IOException] { throw }
+        catch [UnauthorizedAccessException] { throw }
+        catch {
+            # The file was read but is not a JSON object (for example zero-filled after a
+            # power cut). Use the copy Write-CloudJsonFile kept before its last replace;
+            # a file that cannot be read at all is not replaced by an older copy.
+            $parseFailure = $_
+            if (-not (Test-Path -LiteralPath $lastGood -PathType Leaf)) { throw }
+            try { $raw = Read-CloudStateDocument -Path $lastGood } catch { throw $parseFailure }
+            Write-CloudLog "WARN state file $Path is unreadable ($($parseFailure.Exception.Message)); loaded the previous copy $lastGood instead."
+            # Put the good copy back now, so the next save does not turn the damaged file into
+            # the only fallback. The damaged file is kept as <name>.corrupt for diagnosis.
+            try {
+                Copy-Item -LiteralPath $Path -Destination ($Path + '.corrupt') -Force -ErrorAction Stop
+                Copy-Item -LiteralPath $lastGood -Destination $Path -Force -ErrorAction Stop
+            } catch { Write-CloudLog "WARN could not restore $Path from ${lastGood}: $($_.Exception.Message)" }
+        }
     }
     if ($raw.Files) {
         foreach ($property in $raw.Files.GetEnumerator()) {
@@ -1119,19 +1313,22 @@ function Save-CloudRemoteContent {
     $downloadUrl = [string]$item.'@microsoft.graph.downloadUrl'
     if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
         $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}/content' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)
-        Invoke-MgGraphRequest -Method GET -Uri $uri -OutputFilePath $LocalPath -ErrorAction Stop | Out-Null
+        Invoke-CloudGraph -Method GET -Uri $uri -OutputFilePath $LocalPath -MaxAttempts 3 | Out-Null
         return
     }
-    $request = [Net.HttpWebRequest]::Create($downloadUrl)
-    $request.Method = 'GET'
-    $request.Timeout = 120000
-    $request.ReadWriteTimeout = 300000
-    $response = $request.GetResponse()
-    try {
-        $source = $response.GetResponseStream()
-        $target = New-Object IO.FileStream($LocalPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 1MB)
-        try { $source.CopyTo($target, 4MB) } finally { $target.Dispose(); $source.Dispose() }
-    } finally { $response.Dispose() }
+    # A retry starts the file again (FileMode.Create).
+    Invoke-CloudTransferRequest -What "download of cloud item $($RemoteItem.id)" -Request {
+        $web = [Net.HttpWebRequest]::Create($downloadUrl)
+        $web.Method = 'GET'
+        $web.Timeout = 120000
+        $web.ReadWriteTimeout = 300000
+        $response = $web.GetResponse()
+        try {
+            $source = $response.GetResponseStream()
+            $target = New-Object IO.FileStream($LocalPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 1MB)
+            try { $source.CopyTo($target, 4MB) } finally { $target.Dispose(); $source.Dispose() }
+        } finally { $response.Dispose() }
+    }
     $remoteQuickXor = $null
     try { $remoteQuickXor = [string]$RemoteItem.file.hashes.quickXorHash } catch { }
     if ($remoteQuickXor -and (Get-CloudQuickXorHash -LiteralPath $LocalPath) -cne $remoteQuickXor) {
@@ -1183,6 +1380,8 @@ function Invoke-CloudPullFile {
     $parentPath = ConvertTo-CloudExtendedPath ($fullPath.Substring(0, $fullPath.LastIndexOf('\')))
     $temporary = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial'
     $backup = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.prepull-backup'
+    # Recorded before the download creates the first work file; see Repair-CloudInterruptedPulls.
+    $journal = Write-CloudPullJournal -Config $Config -RelativePath $RelativePath -FinalPath $fullPath -Partial $temporary -Backup $backup
     try {
         Save-CloudRemoteContent -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $temporary
         $remoteNow = Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath
@@ -1219,7 +1418,121 @@ function Invoke-CloudPullFile {
     }
     finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+        # A backup still beside the file (its move to the recovery folder or its delete
+        # failed) keeps the entry, so the next start settles it.
+        if (-not (Test-Path -LiteralPath $temporary) -and -not (Test-Path -LiteralPath $backup)) {
+            Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+        }
     }
+}
+
+function Get-CloudPullJournalFolder {
+    # One small file per pull, so parallel workers never share a file. Kept per Windows user
+    # beside the recovery folder: transfer workers receive only the library config, and every
+    # runspace and process of the user (supervisor, dashboard actions) finds it here.
+    return Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\pulls'
+}
+
+function Write-CloudPullJournal {
+    param($Config, [string]$RelativePath, [string]$FinalPath, [string]$Partial, [string]$Backup)
+    # Written to a temporary name, flushed and renamed: an entry is complete or absent.
+    $path = Join-Path (Get-CloudPullJournalFolder) ([guid]::NewGuid().ToString('N') + '.json')
+    $entry = [pscustomobject]@{ Root = (Get-CloudLocalRoot -Config $Config); RelativePath = $RelativePath
+        Final = (ConvertFrom-CloudExtendedPath $FinalPath); Partial = $Partial; Backup = $Backup
+        ProcessId = $PID; StartedUtc = [DateTime]::UtcNow.ToString('o') }
+    Write-CloudJsonFile -Value $entry -Path $path -Depth 2
+    return $path
+}
+
+function Test-CloudPullOwnerRunning {
+    param($Entry)
+    # The pull is still running when its process is alive. A process that started after the
+    # entry was written only reuses the number.
+    if ([int]$Entry.ProcessId -le 0) { return $false }
+    $owner = $null
+    try { $owner = [Diagnostics.Process]::GetProcessById([int]$Entry.ProcessId) } catch { return $false }
+    try {
+        $started = [DateTime]::Parse([string]$Entry.StartedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        return $owner.StartTime.ToUniversalTime() -le $started
+    }
+    catch { return $true }
+    finally { $owner.Dispose() }
+}
+
+function Resolve-CloudPullJournalEntry {
+    param($Config, $Entry)
+    # A journal file is input from disk: act only on work files of this library that sit
+    # beside the file they belong to and carry the names Invoke-CloudPullFile gives them.
+    $final = ConvertFrom-CloudExtendedPath ([string]$Entry.Final)
+    $expected = ConvertFrom-CloudExtendedPath (Resolve-CloudLocalFilePath -Config $Config -RelativePath ([string]$Entry.RelativePath))
+    if (-not $final.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $folder = $final.Substring(0, $final.LastIndexOf('\'))
+    $paths = @{ Final = (ConvertTo-CloudExtendedPath $final); RelativePath = [string]$Entry.RelativePath }
+    foreach ($kind in @('Partial', 'Backup')) {
+        $work = ConvertFrom-CloudExtendedPath ([string]$Entry.$kind)
+        $separator = $work.LastIndexOf('\')
+        $suffix = if ($kind -eq 'Partial') { 'partial' } else { 'prepull-backup' }
+        if ($separator -lt 0 -or -not $work.Substring(0, $separator).Equals($folder, [StringComparison]::OrdinalIgnoreCase) -or
+            $work.Substring($separator + 1) -notmatch ('^\.onedrive-sync-monitor-[0-9a-f]{32}\.' + $suffix + '$')) { return $null }
+        $paths[$kind] = ConvertTo-CloudExtendedPath $work
+    }
+    return $paths
+}
+
+function Repair-CloudInterruptedPulls {
+    param([Parameter(Mandatory = $true)]$Config, [string]$DataFolder = '')
+    # Settles the pulls of this library that a killed process left half done. The .partial is
+    # this program's own download and is deleted. The .prepull-backup is the user's previous
+    # file and is never deleted: it goes back under the file's name when that name is free,
+    # otherwise to the recovery folder. Each step follows from the files that exist, so a
+    # repair that is itself interrupted is finished by the next one. DataFolder is accepted
+    # for the supervisor's call; the journal is per user (Get-CloudPullJournalFolder).
+    $counts = [ordered]@{ Settled = 0; PartialsDeleted = 0; Restored = 0; MovedToRecovery = 0; Running = 0; Kept = 0 }
+    $journalFolder = Get-CloudPullJournalFolder
+    if (-not [IO.Directory]::Exists($journalFolder)) { return [pscustomobject]$counts }
+    $root = Get-CloudLocalRoot -Config $Config
+    foreach ($entryPath in [IO.Directory]::GetFiles($journalFolder, '*.json')) {
+        # Names starting with a dot are Write-CloudJsonFile temporaries: the pull never began.
+        if ([IO.Path]::GetFileName($entryPath).StartsWith('.')) { continue }
+        $entry = $null
+        try { $entry = Read-CloudJsonFile -Path $entryPath }
+        catch {
+            # Busy (an antivirus scan) or damaged: try again at the next start, and say so.
+            Write-CloudLog "WARN could not read pull journal entry ${entryPath}: $($_.Exception.Message)"
+            continue
+        }
+        if ($null -eq $entry -or -not ([string]$entry.Root).Equals($root, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (Test-CloudPullOwnerRunning -Entry $entry) { $counts.Running++; continue }
+        $paths = $null
+        try { $paths = Resolve-CloudPullJournalEntry -Config $Config -Entry $entry } catch { }
+        if ($null -eq $paths) {
+            Write-CloudLog "WARN pull journal entry $entryPath does not describe work files in $root; it was left for review."
+            $counts.Kept++
+            continue
+        }
+        $relative = $paths.RelativePath
+        try {
+            if ([IO.File]::Exists($paths.Partial)) { [IO.File]::Delete($paths.Partial); $counts.PartialsDeleted++ }
+            if ([IO.File]::Exists($paths.Backup)) {
+                if (-not [IO.File]::Exists($paths.Final) -and -not [IO.Directory]::Exists($paths.Final)) {
+                    [IO.File]::Move($paths.Backup, $paths.Final)
+                    $counts.Restored++
+                    Write-CloudLog "RECOVERY interrupted pull of $relative`: the previous local file was put back."
+                }
+                else {
+                    Save-CloudPrePullBackup -BackupPath $paths.Backup -RelativePath $relative
+                    if (-not [IO.File]::Exists($paths.Backup)) { $counts.MovedToRecovery++ }
+                }
+            }
+        }
+        catch { Write-CloudLog "WARN could not settle the interrupted pull of $relative`: $($_.Exception.Message)" }
+        if (-not [IO.File]::Exists($paths.Partial) -and -not [IO.File]::Exists($paths.Backup)) {
+            [IO.File]::Delete($entryPath)
+            $counts.Settled++
+        }
+        else { $counts.Kept++ }
+    }
+    return [pscustomobject]$counts
 }
 
 function New-CloudFileStateEntry {
@@ -1245,8 +1558,12 @@ function Invoke-CloudPathRepair {
         [switch]$DeferCloudDownload,
         # Parallel workers: start from the caller's baseline entry and return the new entry
         # instead of rewriting the whole state file; the caller saves once per batch.
-        [switch]$NoStateSave, $KnownEntry = $null)
+        [switch]$NoStateSave, $KnownEntry = $null,
+        # A local file with no baseline and no cloud item waits for OneDrive (Action
+        # WaitingForOneDrive) instead of going to review, unless AutoCreateIfRemoteMissing.
+        [switch]$DeferMissingRemote)
     $deferred = 0
+    $action = ''
     if ($NoStateSave) {
         $workerFiles = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
         if ($null -ne $KnownEntry) { $workerFiles[$RelativePath] = $KnownEntry }
@@ -1348,6 +1665,12 @@ function Invoke-CloudPathRepair {
                 if($uploaded){$pushed++; Write-CloudLog "CREATED $RelativePath"}
                 else{$adopted++; Write-CloudLog "ADOPTED-RACE $RelativePath"}
             }
+            elseif ($null -ne $local -and $DeferMissingRemote) {
+                # The cloud has no item at this path: deleted, renamed or moved there, or not
+                # uploaded yet. OneDrive settles it; nothing here changes either side.
+                $action = 'WaitingForOneDrive'
+                Write-CloudLog "WAITING-FOR-ONEDRIVE $RelativePath"
+            }
             elseif ($null -ne $local) { throw 'Local-only file has no verified baseline; use an explicit migration review before upload.' }
             elseif ($null -ne $RemoteItem) { throw 'Cloud-only file has no verified baseline; use OneDrive or an explicit restore review before download.' }
         }
@@ -1416,7 +1739,7 @@ function Invoke-CloudPathRepair {
         $errors.Add($message)
         Write-CloudLog "ERROR $message"
     }
-    if (-not $NoStateSave) {
+    if (-not $NoStateSave -and -not $action) {
         if($errors.Count -eq 0 -and $state.ReviewPaths -contains $RelativePath){
             $state.ReviewPaths=@($state.ReviewPaths | Where-Object {$_ -ne $RelativePath})
             $state.ReviewReasons.Remove($RelativePath) | Out-Null
@@ -1424,7 +1747,7 @@ function Invoke-CloudPathRepair {
         Save-CloudState -State $state
     }
     return [pscustomobject]@{ Pushed = $pushed; Pulled = $pulled; Adopted = $adopted; Deferred = $deferred; Failed = $errors.Count; Errors = @($errors)
-        Path = $RelativePath; FileTracked = $state.Files.ContainsKey($RelativePath); FileEntry = $state.Files[$RelativePath] }
+        Path = $RelativePath; FileTracked = $state.Files.ContainsKey($RelativePath); FileEntry = $state.Files[$RelativePath]; Action = $action }
 }
 
 function Test-CloudBidirectionalRepairEnabled {
@@ -1466,59 +1789,274 @@ function Get-CloudDeltaRelativePath {
     return ''
 }
 
+function Get-CloudFolderCache {
+    param([string]$DriveId)
+    # Delta items name only their parent folder's id. What is known about folders is kept per
+    # drive for the life of the process: Nodes maps a folder id to its name and parent id (from
+    # the feed or a lookup), Anchors maps a folder id to the path a lookup gave for it, and
+    # Paths memoizes the paths built from both. A folder that is new or changed in the feed may
+    # be an ancestor of any of them, so it clears Paths and Anchors; Nodes stay true.
+    if ($null -eq $script:CloudFolderCaches) { $script:CloudFolderCaches = @{} }
+    $cache = $script:CloudFolderCaches[$DriveId]
+    if ($null -eq $cache) {
+        $cache = @{ RootId = ''
+            Nodes = New-Object 'System.Collections.Generic.Dictionary[string,string[]]' ([StringComparer]::OrdinalIgnoreCase)
+            Anchors = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+            Paths = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase) }
+        $script:CloudFolderCaches[$DriveId] = $cache
+    }
+    return $cache
+}
+
+function Update-CloudFolderCache {
+    param($Cache, $Item, [switch]$Deleted)
+    $id = [string]$Item.id
+    if (-not $id) { return }
+    if ($Deleted) {
+        [void]$Cache.Anchors.Remove($id)
+        if ($Cache.Nodes.Remove($id)) { $Cache.Paths.Clear() }
+        return
+    }
+    if ($null -ne $Item.PSObject.Properties['root']) { $Cache.RootId = $id; return }
+    $parentId = ''
+    try { $parentId = [string]$Item.parentReference.id } catch { }
+    $name = [string]$Item.name
+    if (-not $parentId -or -not $name) { return }
+    $known = $null
+    if ($Cache.Nodes.TryGetValue($id, [ref]$known) -and $known[0] -ceq $name -and $known[1] -eq $parentId) { return }
+    $Cache.Nodes[$id] = [string[]]@($name, $parentId)
+    $Cache.Paths.Clear()
+    $Cache.Anchors.Clear()
+}
+
+function ConvertFrom-CloudParentReferencePath {
+    param([string]$Path)
+    # "/drives/<id>/root:/A/B" -> "A\B"; "/drives/<id>/root:" -> ''; $null when not a drive path.
+    $decoded = [Uri]::UnescapeDataString($Path)
+    $marker = $decoded.IndexOf('root:', [StringComparison]::OrdinalIgnoreCase)
+    if ($marker -lt 0) { return $null }
+    return $decoded.Substring($marker + 5).Trim('/').Replace('/', '\')
+}
+
+function Resolve-CloudFolderPath {
+    param($Config, $Cache, [string]$Id, [hashtable]$Inferred, [hashtable]$FailedLookups, [scriptblock]$ShouldStop = $null,
+        [switch]$NoLookup, [int]$Depth = 0)
+    # Relative path of a folder id ('' for the root): from what the cache knows, else from a
+    # tracked file seen unchanged in it during this pass (Inferred), else one GET by id whose
+    # answer is kept for the process. $null when it cannot be built.
+    if (-not $Id) { return $null }
+    if ($Id -eq $Cache.RootId) { return '' }
+    $path = $null
+    if ($Cache.Paths.TryGetValue($Id, [ref]$path)) { return $path }
+    if ($Depth -gt 64) { return $null }
+    $node = $null
+    if ($Cache.Nodes.TryGetValue($Id, [ref]$node)) {
+        $parentPath = Resolve-CloudFolderPath -Config $Config -Cache $Cache -Id $node[1] -Inferred $Inferred -FailedLookups $FailedLookups -ShouldStop $ShouldStop -NoLookup:$NoLookup -Depth ($Depth + 1)
+        if ($null -eq $parentPath) { return $null }
+        $path = if ($parentPath) { $parentPath + '\' + $node[0] } else { $node[0] }
+        $Cache.Paths[$Id] = $path
+        return $path
+    }
+    if ($Cache.Anchors.TryGetValue($Id, [ref]$path)) { return $path }
+    if ($Inferred.ContainsKey($Id)) { return [string]$Inferred[$Id] }
+    if ($NoLookup -or $FailedLookups.ContainsKey($Id)) { return $null }
+    $uri = 'https://graph.microsoft.com/v1.0/drives/{0}/items/{1}?$select=id,name,parentReference,root' -f
+        [Uri]::EscapeDataString([string]$Config.DriveId), [Uri]::EscapeDataString($Id)
+    $folder = $null
+    try { $folder = Invoke-CloudGraph -Method GET -Uri $uri -ShouldStop $ShouldStop }
+    catch {
+        if (Test-CloudStopRequest $_.Exception) { throw }
+        $FailedLookups[$Id] = $true
+        Write-CloudLog "WARN could not read cloud folder $Id for the change feed: $($_.Exception.Message)"
+        return $null
+    }
+    if ($null -ne $folder.PSObject.Properties['root']) { $Cache.RootId = $Id; return '' }
+    $parentPath = $null; $parentId = ''
+    try { $parentPath = ConvertFrom-CloudParentReferencePath ([string]$folder.parentReference.path); $parentId = [string]$folder.parentReference.id } catch { }
+    if ($null -eq $parentPath -or -not $folder.name) { $FailedLookups[$Id] = $true; return $null }
+    $path = if ($parentPath) { $parentPath + '\' + [string]$folder.name } else { [string]$folder.name }
+    if ($parentId) { $Cache.Nodes[$Id] = [string[]]@([string]$folder.name, $parentId); $Cache.Anchors[$parentId] = $parentPath }
+    else { $Cache.Anchors[$Id] = $path }
+    $Cache.Paths[$Id] = $path
+    return $path
+}
+
+function ConvertTo-CloudUtcDate {
+    param($Value)
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) { return [DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc) }
+        return $Value.ToUniversalTime()
+    }
+    $parsed = [DateTime]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+    if ([DateTime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) { return $parsed }
+    return [DateTime]::MinValue
+}
+
 function Get-CloudRemoteChangedPaths {
-    param($Config, [int]$MaxPages = 10, $State = $null)
+    param($Config, [int]$MaxPages = 10, $State = $null, [switch]$Drain, [scriptblock]$ShouldStop = $null,
+        [int]$CheckpointSeconds = 60, [System.Collections.Generic.List[object]]$UntrackedSink = $null, [hashtable]$Result = $null)
+    # Reads the cloud change feed from the saved cursor. Tracked files that changed are queued
+    # in State.PendingPaths and returned. -Drain reads to the delta link and saves a checkpoint
+    # at least every CheckpointSeconds. -UntrackedSink receives files the state does not track.
+    # The cursor stays in local variables until it is committed to the state together with
+    # the paths found before it, so no save, here or by the caller, stores a cursor ahead of
+    # its paths. ShouldStop runs after each page, after that page's sink entries were added
+    # and before the checkpoint that covers it.
     # A caller that already holds the state passes it in, so a large state is not loaded twice.
     $state = if ($null -ne $State) { $State } else { Read-CloudState }
-    $freshDelta = 'https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,parentReference,lastModifiedDateTime' -f [Uri]::EscapeDataString([string]$Config.DriveId)
-    $fromSavedLink = [bool]($state.RemoteDeltaNextLink -or $state.RemoteDeltaLink)
-    $next = if ($state.RemoteDeltaNextLink) { [string]$state.RemoteDeltaNextLink } elseif ($state.RemoteDeltaLink) { [string]$state.RemoteDeltaLink } else { $freshDelta }
-    $changed = [ordered]@{}
+    $freshDelta = 'https://graph.microsoft.com/v1.0/drives/{0}/root/delta?$select=id,name,eTag,size,file,folder,deleted,root,parentReference,lastModifiedDateTime,fileSystemInfo' -f [Uri]::EscapeDataString([string]$Config.DriveId)
+    $nextLink = [string]$state.RemoteDeltaNextLink
+    $deltaLink = [string]$state.RemoteDeltaLink
+    $fromSavedLink = [bool]($nextLink -or $deltaLink)
+    $next = if ($nextLink) { $nextLink } elseif ($deltaLink) { $deltaLink } else { $freshDelta }
+    $changed = New-Object 'System.Collections.Generic.List[string]'
+    $changedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $committed = 0
+    $commit = {
+        # Append only new paths; Select-Object -Unique is quadratic on a long queue.
+        if ($changed.Count -gt $committed) {
+            $queued = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($state.PendingPaths), [StringComparer]::OrdinalIgnoreCase)
+            $state.PendingPaths = @(@($state.PendingPaths) + @($changed.GetRange($committed, $changed.Count - $committed) | Where-Object { $queued.Add($_) }))
+            $committed = $changed.Count
+        }
+        $state.RemoteDeltaNextLink = $nextLink
+        $state.RemoteDeltaLink = $deltaLink
+    }
     $idIndex = @{}
-    for ($pageNumber = 0; $next -and $pageNumber -lt $MaxPages; $pageNumber++) {
-        try { $page = Invoke-CloudGraph -Method GET -Uri $next }
-        catch {
-            # An expired saved delta link answers 410 Gone (resyncRequired) forever. Drop the
-            # saved links and start once from a fresh delta; that pass only queues files whose
-            # eTag differs from the verified baseline. A failing fresh request still throws.
-            $status = Get-CloudResponseStatus $_.Exception
-            if (-not $fromSavedLink -or -not ($status -in @(400, 404, 410) -or
-                ("$($_.Exception.Message) $($_.ErrorDetails)" -match 'resyncRequired|Gone'))) { throw }
-            Write-CloudLog "WARN saved cloud delta link was rejected (HTTP $status); restarting the cloud change scan from a fresh delta: $($_.Exception.Message)"
+    $folders = if ($null -ne $UntrackedSink) { Get-CloudFolderCache -DriveId ([string]$Config.DriveId) } else { $null }
+    $inferred = @{}; $failedLookups = @{}
+    $pages = 0; $complete = $false; $stopped = $false; $untracked = 0; $unresolved = 0
+    $sinceCheckpoint = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        for ($pageNumber = 0; $next -and ($Drain -or $pageNumber -lt $MaxPages); $pageNumber++) {
+            try { $page = Invoke-CloudGraph -Method GET -Uri $next -ShouldStop $ShouldStop }
+            catch {
+                if (Test-CloudStopRequest $_.Exception) { throw }
+                # An expired saved delta link answers 410 Gone (resyncRequired) forever. Drop the
+                # saved links and start once from a fresh delta; that pass only queues files whose
+                # eTag differs from the verified baseline. A failing fresh request still throws.
+                $status = Get-CloudResponseStatus $_.Exception
+                if (-not $fromSavedLink -or -not ($status -in @(400, 404, 410) -or
+                    ("$($_.Exception.Message) $($_.ErrorDetails)" -match 'resyncRequired|Gone'))) { throw }
+                Write-CloudLog "WARN saved cloud delta link was rejected (HTTP $status); restarting the cloud change scan from a fresh delta: $($_.Exception.Message)"
+                $fromSavedLink = $false
+                $nextLink = ''
+                $deltaLink = ''
+                $next = $freshDelta
+                $page = Invoke-CloudGraph -Method GET -Uri $next -ShouldStop $ShouldStop
+            }
             $fromSavedLink = $false
-            $state.RemoteDeltaNextLink = ''
-            $state.RemoteDeltaLink = ''
-            $next = $freshDelta
-            $page = Invoke-CloudGraph -Method GET -Uri $next
-        }
-        $fromSavedLink = $false
-        foreach ($item in @($page.value)) {
-            # Ignore folders and only process known paths. Initial delta must never hydrate or bulk-copy a library.
-            $isDeleted = $null -ne $item.PSObject.Properties['deleted']
-            if ($null -eq $item.file -and -not $isDeleted) { continue }
-            $relative = Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item -IdIndex $idIndex
-            if (-not $relative -or -not $state.Files.ContainsKey($relative)) { continue }
-            # The first delta pass lists every file in the drive. Queue only real changes: a
-            # deletion, or a cloud version (eTag) different from the verified baseline.
-            $known = $state.Files[$relative]
-            if (-not $isDeleted -and $item.eTag -and $known -and [string]$known.ETag -eq [string]$item.eTag) { continue }
-            $changed[$relative] = $true
-        }
-        $next = [string]$page.'@odata.nextLink'
-        if ($next) { $state.RemoteDeltaNextLink = $next }
-        else {
-            $state.RemoteDeltaNextLink = ''
-            $state.RemoteDeltaLink = [string]$page.'@odata.deltaLink'
+            $pages++
+            $items = @($page.value)
+            $relatives = $null
+            if ($null -ne $folders) {
+                # Folders first, since a page can list a folder after files in it. Every tracked
+                # file on the page that is unchanged since its baseline is still at its tracked
+                # path, so it names its folder too.
+                $relatives = New-Object 'string[]' $items.Count
+                for ($index = 0; $index -lt $items.Count; $index++) {
+                    $item = $items[$index]
+                    if ($null -ne $item.PSObject.Properties['deleted']) { continue }
+                    if ($null -ne $item.folder -or $null -ne $item.PSObject.Properties['root']) { Update-CloudFolderCache -Cache $folders -Item $item; continue }
+                    if ($null -eq $item.file) { continue }
+                    $relative = Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item -IdIndex $idIndex
+                    $relatives[$index] = $relative
+                    if ($relative -and $item.eTag -and $state.Files.ContainsKey($relative) -and [string]$state.Files[$relative].ETag -eq [string]$item.eTag) {
+                        $parentId = [string]$item.parentReference.id
+                        $cut = $relative.LastIndexOf('\')
+                        if ($parentId -and -not $folders.Nodes.ContainsKey($parentId)) { $inferred[$parentId] = if ($cut -gt 0) { $relative.Substring(0, $cut) } else { '' } }
+                    }
+                }
+            }
+            for ($index = 0; $index -lt $items.Count; $index++) {
+                $item = $items[$index]
+                # Initial delta must never hydrate or bulk-copy a library: files are only queued or reported.
+                $isDeleted = $null -ne $item.PSObject.Properties['deleted']
+                if ($null -eq $item.file -and -not $isDeleted) { continue }
+                if ($isDeleted -and $null -ne $folders -and ($null -ne $item.folder -or $folders.Nodes.ContainsKey([string]$item.id))) {
+                    # A deleted folder; its files arrive as items of their own.
+                    Update-CloudFolderCache -Cache $folders -Item $item -Deleted
+                    continue
+                }
+                $relative = if ($null -ne $relatives -and $null -ne $relatives[$index]) { $relatives[$index] } else { Get-CloudDeltaRelativePath -Config $Config -State $state -Item $item -IdIndex $idIndex }
+                $trackedPath = if ($relative -and $state.Files.ContainsKey($relative)) { $relative } else { '' }
+                if ($trackedPath) {
+                    # The first delta pass lists every file in the drive. Queue only real changes: a
+                    # deletion, or a cloud version (eTag) different from the verified baseline.
+                    $known = $state.Files[$trackedPath]
+                    if (-not $isDeleted -and $item.eTag -and $known -and [string]$known.ETag -eq [string]$item.eTag) { continue }
+                    if ($changedSet.Add($trackedPath)) { $changed.Add($trackedPath) }
+                    if ($null -eq $folders -or $isDeleted) { continue }
+                    # A rename or move changes the eTag too. Where the folders already known say
+                    # the file is now elsewhere, that new path is reported as untracked as well;
+                    # finding out by a lookup would cost one GET per changed file.
+                    $relative = ''
+                }
+                elseif ($null -eq $folders) { continue }
+                if (-not $relative -and $item.name) {
+                    $parentPath = Resolve-CloudFolderPath -Config $Config -Cache $folders -Id ([string]$item.parentReference.id) -Inferred $inferred -FailedLookups $failedLookups -ShouldStop $ShouldStop -NoLookup:($isDeleted -or [bool]$trackedPath)
+                    if ($null -ne $parentPath) {
+                        $relative = if ($parentPath) { $parentPath + '\' + [string]$item.name } else { [string]$item.name }
+                        try { [void](Resolve-CloudLocalFilePath -Config $Config -RelativePath $relative) }
+                        catch { Write-CloudLog "WARN ignored unsafe Graph delta path: $relative"; $relative = '' }
+                    }
+                }
+                if ($trackedPath -and (-not $relative -or $relative.Equals($trackedPath, [StringComparison]::OrdinalIgnoreCase))) { continue }
+                $modified = $item.lastModifiedDateTime
+                try { if ($item.fileSystemInfo.lastModifiedDateTime) { $modified = $item.fileSystemInfo.lastModifiedDateTime } } catch { }
+                if ($isDeleted) {
+                    # Not tracked: the caller matches it by RemoteId; Path is '' when it is not known without a lookup.
+                    $UntrackedSink.Add([pscustomobject]@{ Path = [string]$relative; RemoteId = [string]$item.id; Size = [long]$item.size
+                        LastModifiedUtc = (ConvertTo-CloudUtcDate $modified); Deleted = $true })
+                    $untracked++
+                    continue
+                }
+                if (-not $relative) { $unresolved++; continue }
+                if ($state.Files.ContainsKey($relative)) {
+                    # A tracked path now held by another cloud item (replaced in the cloud).
+                    if (-not ($item.eTag -and [string]$state.Files[$relative].ETag -eq [string]$item.eTag) -and $changedSet.Add($relative)) { $changed.Add($relative) }
+                    continue
+                }
+                $UntrackedSink.Add([pscustomobject]@{ Path = $relative; RemoteId = [string]$item.id; Size = [long]$item.size
+                    LastModifiedUtc = (ConvertTo-CloudUtcDate $modified); Deleted = $false })
+                $untracked++
+            }
+            $next = [string]$page.'@odata.nextLink'
+            if ($next) { $nextLink = $next }
+            else {
+                $nextLink = ''
+                $deltaLink = [string]$page.'@odata.deltaLink'
+                $complete = $true
+            }
+            if ($null -ne $ShouldStop -and (& $ShouldStop)) { $stopped = $true; break }
+            if ($Drain -and $next -and $sinceCheckpoint.Elapsed.TotalSeconds -ge $CheckpointSeconds) {
+                . $commit
+                Save-CloudState -State $state
+                $sinceCheckpoint.Restart()
+            }
         }
     }
-    # Persist pending paths together with the cursor: a crash must not lose remote changes.
-    # Append only new paths; Select-Object -Unique is quadratic on a long queue.
-    if ($changed.Count) {
-        $queued = New-Object 'System.Collections.Generic.HashSet[string]' ([string[]]@($state.PendingPaths), [StringComparer]::OrdinalIgnoreCase)
-        $state.PendingPaths = @(@($state.PendingPaths) + @($changed.Keys | Where-Object { $queued.Add([string]$_) }))
+    catch {
+        # Pages read before the failure are still a consistent pair of paths and cursor; a
+        # drain keeps them, so its next run resumes after the last page read.
+        $failure = $_
+        . $commit
+        if (-not (Test-CloudStopRequest $failure.Exception)) {
+            if ($Drain -and $pages -gt 0) { Save-CloudState -State $state }
+            throw $failure
+        }
+        $stopped = $true
     }
+    finally {
+        if ($null -ne $Result) {
+            $Result.Pages = $pages; $Result.Complete = $complete; $Result.Tracked = $changed.Count
+            $Result.Untracked = $untracked; $Result.Unresolved = $unresolved; $Result.Stopped = $stopped
+        }
+    }
+    . $commit
     Save-CloudState -State $state
-    return @($changed.Keys)
+    return @($changed)
 }
 
 function Get-CloudReconciliationPaths {
@@ -1832,7 +2370,7 @@ if (-not $mutex.WaitOne(0)) {
     return
 }
 $versionPath = Join-Path $PSScriptRoot 'version.json'
-$runningVersion = if (Test-Path -LiteralPath $versionPath) { (Get-Content -LiteralPath $versionPath -Raw | ConvertFrom-Json).version } else { '' }
+$runningVersion = if (Test-Path -LiteralPath $versionPath) { (Read-CloudJsonFile -Path $versionPath).version } else { '' }
 $startupState = Read-CloudState
 $startupState.LastCycleUtc = [DateTime]::UtcNow.ToString('o')
 Save-CloudState -State $startupState
@@ -1927,7 +2465,7 @@ try {
             $state.LastSuccessfulCycleUtc = [DateTime]::UtcNow.ToString('o')
             Save-CloudState -State $state
         }
-        $diskVersion = if (Test-Path -LiteralPath $versionPath) { (Get-Content -LiteralPath $versionPath -Raw | ConvertFrom-Json).version } else { '' }
+        $diskVersion = if (Test-Path -LiteralPath $versionPath) { (Read-CloudJsonFile -Path $versionPath).version } else { '' }
         if ($diskVersion -ne $runningVersion) {
             $restart = $true
             break

@@ -32,4 +32,12 @@ If this computer only has a legacy personal/one-way cloud-backup config, the ins
 
 `OneClick-Uninstall.cmd` removes this user's app/startup entries and keeps config, logs, state and certificates. Entra certificate registration and site permissions remain until IT explicitly revokes them.
 
-The EXE is unsigned. If company policy blocks it, use IT-approved software deployment; do not disable Defender or other security controls. The ZIP is an alternative container, not a security-policy bypass.
+`Uninstall-OneDriveSyncMonitor.ps1 -RemoveFiles` deletes the data folder too. It refuses to run while `recovery\` holds files, because those can be the only copy of a local file a sync replaced. Copy them elsewhere first, or add `-IncludeRecoveredFiles` to delete them with everything else.
+
+## Updates
+
+This package uses certificate-based backup, so automatic code updates are off, even when the auto-update setting is on. A release checksum is published in the same release as its package, so it does not authenticate code that runs with a private key. **Cập nhật ngay** on the dashboard is refused and records `Failed` in `update-status.json`. To update, IT verifies the release and runs its installer as the same Windows user.
+
+The daily forced sync, its report and the 06:30 "no report" alert rule belong to the multi-library package. See `README-MultiLibrary.md`. This package does not run them.
+
+Releases are not code-signed. Nothing in 1.8.0 was exercised against a live Microsoft 365 tenant before release. The EXE is unsigned. If company policy blocks it, use IT-approved software deployment; do not disable Defender or other security controls. The ZIP is an alternative container, not a security-policy bypass.

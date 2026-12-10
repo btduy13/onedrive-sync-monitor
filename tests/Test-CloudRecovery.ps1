@@ -1,5 +1,8 @@
 param([string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
+# The engine's log and recovery folder live under LOCALAPPDATA: keep them in a temporary folder.
+$appData = Join-Path $env:TEMP ('OdsmCloudRecovery-' + [guid]::NewGuid().ToString('N'))
+$env:LOCALAPPDATA = $appData
 . (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function New-HttpFailure([int]$Status) {
@@ -141,4 +144,5 @@ function New-HttpFailure([int]$Status) {
     $missing = @(Select-LibraryMissingReports -Prior $prior -Mappings $mappings)
     Assert ($missing.Count -eq 1 -and $missing[0].Id -eq 'gone' -and $missing[0].Status -eq 'MappingMissing') ('Replaced mappings still reported as missing: ' + (@($missing.Id) -join ', '))
 }
+Remove-Item -LiteralPath $appData -Recurse -Force -ErrorAction SilentlyContinue
 'PASS: 12 cloud recovery regression scenarios (no live data changed).'

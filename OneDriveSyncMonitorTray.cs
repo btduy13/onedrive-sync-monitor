@@ -11,6 +11,7 @@ using System.Security.Principal;
 using System.Collections.Generic;
 using System.Collections;
 using System.Web.Script.Serialization;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal sealed class TrayApplicationContext : ApplicationContext
@@ -22,10 +23,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly string statePath;
     private Process monitorProcess;
     private DashboardForm dashboard;
-    private bool exiting;
+    private volatile bool exiting;
+    private bool ticking;
     private readonly Control invoker;
     private readonly System.Threading.EventWaitHandle showEvent;
+    // Continuations of background work run here. Taken once the first control exists: the
+    // current synchronization context is not reliable later (a message loop that ends resets it).
+    private readonly TaskScheduler ui;
     internal const string ShowEventName = "OneDriveSyncMonitorTray-ShowDashboard-CurrentUser";
+    private const string AppTitle = "OneDrive Sync Monitor";
+
+    // One WMI query answers "is the monitor running" and "is the supervisor running" for the tray
+    // and the dashboard within the same 10-second tick.
+    private readonly object probeLock = new object();
+    private DateTime probeUtc = DateTime.MinValue;
+    private bool probedMonitor, probedSupervisor;
 
     public TrayApplicationContext(bool showDashboard = false)
     {
@@ -34,27 +46,31 @@ internal sealed class TrayApplicationContext : ApplicationContext
         statePath = Path.Combine(installPath, "state.json");
 
         var menu = new ContextMenuStrip();
+        ui = TaskScheduler.FromCurrentSynchronizationContext();
         var status = new ToolStripMenuItem("Đang kiểm tra...") { Enabled = false };
         var openDashboard = new ToolStripMenuItem("Mở bảng theo dõi", null, (s, e) => ShowDashboard());
         var openLog = new ToolStripMenuItem("Mở log monitor", null, (s, e) => OpenFile(Path.Combine(installPath, "monitor.log")));
         var openFolder = new ToolStripMenuItem("Mở thư mục dữ liệu", null, (s, e) => OpenFile(installPath));
         var testAlert = new ToolStripMenuItem("Gửi test alert", null, (s, e) => {
-            if (MessageBox.Show("Gửi một cảnh báo thử qua Power Automate?", "OneDrive Sync Monitor", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            if (MessageBox.Show("Gửi một cảnh báo thử qua Power Automate?", AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                 RunMonitor("-TestAlert");
         });
         bool updatingEmailMenu = false;
         var emailToggle = new ToolStripMenuItem("Gửi email IT") { CheckOnClick = true, Checked = ReadItEmailEnabled() };
         emailToggle.CheckedChanged += (s, e) => {
             if (updatingEmailMenu) return;
-            SetItEmail(emailToggle.Checked);
-            updatingEmailMenu = true;
-            emailToggle.Checked = ReadItEmailEnabled();
-            updatingEmailMenu = false;
+            emailToggle.Enabled = false;
+            SetItEmail(emailToggle.Checked, () => {
+                updatingEmailMenu = true;
+                emailToggle.Checked = ReadItEmailEnabled();
+                updatingEmailMenu = false;
+                emailToggle.Enabled = true;
+            });
         };
         menu.Opening += (s, e) => { updatingEmailMenu = true; emailToggle.Checked = ReadItEmailEnabled(); updatingEmailMenu = false; };
-        var restart = new ToolStripMenuItem("Khởi động lại monitor", null, (s, e) => { StopMonitor(); StartMonitor(); RefreshStatus(status); });
-        var exitUi = new ToolStripMenuItem("Ẩn icon và tiếp tục chạy nền", null, (s, e) => ExitThread());
-        var exitAll = new ToolStripMenuItem("Thoát cảnh báo và icon (tự sync vẫn chạy)", null, (s, e) => { StopMonitor(); ExitThread(); });
+        var restart = new ToolStripMenuItem("Khởi động lại monitor", null, (s, e) => RestartMonitor());
+        var exitUi = new ToolStripMenuItem("Ẩn icon và tiếp tục chạy nền", null, (s, e) => Exit(false));
+        var exitAll = new ToolStripMenuItem("Dừng monitor và thoát icon", null, (s, e) => Exit(true));
         menu.Items.Add(status);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(openDashboard);
@@ -71,32 +87,37 @@ internal sealed class TrayApplicationContext : ApplicationContext
         notifyIcon = new NotifyIcon
         {
             Icon = CreateIcon(),
-            Text = "OneDrive Sync Monitor",
+            Text = AppTitle,
             Visible = true,
             ContextMenuStrip = menu
         };
         notifyIcon.DoubleClick += (s, e) => ShowDashboard();
 
         timer = new Timer { Interval = 10000 };
-        // A dashboard hidden while a bulk action finishes is refreshed when it is shown again.
-        timer.Tick += (s, e) => { RefreshStatus(status); if (dashboard != null && !dashboard.IsDisposed && dashboard.Visible) dashboard.RefreshData(); };
+        timer.Tick += (s, e) => Tick(status);
         timer.Start();
         StartMonitor();
-        RefreshStatus(status);
+        Tick(status);
 
         // The desktop/Start menu shortcut launches a second copy with --dashboard; that copy
         // signals this event and exits, and this instance opens the dashboard on its UI thread.
+        // The listener owns the event and disposes it when it stops, so exit never disposes it
+        // under a pending wait.
         invoker = new Control();
         invoker.CreateControl();
         showEvent = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ShowEventName);
         var listener = new System.Threading.Thread(() =>
         {
-            while (!exiting)
+            try
             {
-                if (!showEvent.WaitOne(1000)) continue;
-                if (exiting) break;
-                try { invoker.BeginInvoke((Action)ShowDashboard); } catch (InvalidOperationException) { }
+                while (!exiting)
+                {
+                    if (!showEvent.WaitOne(1000)) continue;
+                    if (exiting) break;
+                    try { invoker.BeginInvoke((Action)ShowDashboard); } catch (InvalidOperationException) { }
+                }
             }
+            finally { showEvent.Dispose(); }
         }) { IsBackground = true };
         listener.Start();
         if (showDashboard) ShowDashboard();
@@ -106,7 +127,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (dashboard == null || dashboard.IsDisposed)
         {
-            dashboard = new DashboardForm(installPath, () => IsMonitorRunning(), () => IsLibrarySupervisorRunning(), () => ReadItEmailEnabled(), () => { StopMonitor(); StartMonitor(); });
+            dashboard = new DashboardForm(installPath, () => IsMonitorRunning(), () => IsLibrarySupervisorRunning(), () => ReadItEmailEnabled(), RestartMonitor);
             dashboard.FormClosed += (s, e) => dashboard = null;
         }
         dashboard.Show();
@@ -116,27 +137,54 @@ internal sealed class TrayApplicationContext : ApplicationContext
         dashboard.RefreshData();
     }
 
-    private void RefreshStatus(ToolStripMenuItem status)
+    // Every 10 seconds: probe processes and read the monitor state off the UI thread, then
+    // update the menu and a visible dashboard. A tick still running is not started twice.
+    private void Tick(ToolStripMenuItem status)
+    {
+        if (ticking || exiting) return;
+        ticking = true;
+        Task.Factory.StartNew(() => ReadTrayStatus()).ContinueWith(t =>
+        {
+            ticking = false;
+            if (exiting) return;
+            var text = t.IsFaulted ? "không đọc được state.json" : t.Result;
+            status.Text = "Trạng thái: " + text;
+            var tip = "OneDrive: " + text;
+            notifyIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            // A dashboard hidden while a bulk action finishes is refreshed when it is shown again.
+            if (dashboard != null && !dashboard.IsDisposed && dashboard.Visible) dashboard.RefreshData();
+        }, ui);
+    }
+
+    private string ReadTrayStatus()
     {
         string state = "Unknown";
         string detail = "chưa có state.json";
-        try
+        if (File.Exists(statePath))
         {
-            if (File.Exists(statePath))
+            IDictionary<string, object> document = null;
+            // Half-written while the monitor saves it: the status stays Unknown until the next tick.
+            try { document = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(statePath)) as IDictionary<string, object>; }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            object value;
+            if (document != null && document.TryGetValue("Status", out value) && value != null) state = Convert.ToString(value);
+            // A bare "Critical" says nothing: show what the first critical issue says.
+            var issues = document != null && document.TryGetValue("Issues", out value) ? value as IList : null;
+            foreach (object entry in issues ?? new object[0])
             {
-                var text = File.ReadAllText(statePath);
-                var match = Regex.Match(text, "\"Status\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-                if (!match.Success) match = Regex.Match(text, "\"status\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-                if (match.Success) state = match.Groups[1].Value;
-                var time = File.GetLastWriteTime(statePath);
-                detail = "cập nhật " + time.ToString("HH:mm:ss");
-                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(statePath) > TimeSpan.FromMinutes(5)) state = "Stale";
+                var issue = entry as IDictionary<string, object>;
+                object severity, message;
+                if (issue != null && issue.TryGetValue("Severity", out severity) && Convert.ToString(severity) == "Critical" &&
+                    issue.TryGetValue("Message", out message) && !string.IsNullOrWhiteSpace(Convert.ToString(message)))
+                { state = Convert.ToString(message).Trim(); break; }
             }
-            if (!IsMonitorRunning()) state = "Stopped";
-            status.Text = "Trạng thái: " + state + " (" + detail + ")";
-            notifyIcon.Text = "OneDrive: " + state;
+            if (state.Length > 120) state = state.Substring(0, 120) + "…";
+            detail = "cập nhật " + File.GetLastWriteTime(statePath).ToString("HH:mm:ss");
+            if (DateTime.UtcNow - File.GetLastWriteTimeUtc(statePath) > TimeSpan.FromMinutes(5)) state = "Stale";
         }
-        catch { status.Text = "Trạng thái: không đọc được state.json"; }
+        if (!IsMonitorRunning()) state = "Stopped";
+        return state + " (" + detail + ")";
     }
 
     private void StartMonitor()
@@ -147,26 +195,50 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private bool IsMonitorRunning()
     {
-        try { return OwnedMonitorIds().Count > 0; }
-        catch { return monitorProcess != null && !monitorProcess.HasExited; }
-    }
-
-    private List<int> OwnedMonitorIds()
-    {
-        return OwnedScriptIds(monitorScript);
+        bool monitor, supervisor;
+        if (Probe(out monitor, out supervisor)) return monitor;
+        return monitorProcess != null && !monitorProcess.HasExited;
     }
 
     private bool IsLibrarySupervisorRunning()
     {
-        try { return OwnedScriptIds(Path.Combine(installPath, "MultiLibrarySync.ps1")).Count > 0; }
-        catch { return false; }
+        bool monitor, supervisor;
+        return Probe(out monitor, out supervisor) && supervisor;
     }
 
-    private List<int> OwnedScriptIds(string scriptPath)
+    private bool Probe(out bool monitor, out bool supervisor)
     {
-        var ids = new List<int>();
+        lock (probeLock)
+        {
+            if (DateTime.UtcNow - probeUtc > TimeSpan.FromSeconds(5))
+            {
+                var supervisorScript = Path.Combine(installPath, "MultiLibrarySync.ps1");
+                try
+                {
+                    var ids = OwnedScriptIds(monitorScript, supervisorScript);
+                    probedMonitor = ids[monitorScript].Count > 0;
+                    probedSupervisor = ids[supervisorScript].Count > 0;
+                    probeUtc = DateTime.UtcNow;
+                }
+                catch (Exception)
+                {
+                    monitor = supervisor = false;
+                    return false;
+                }
+            }
+            monitor = probedMonitor;
+            supervisor = probedSupervisor;
+            return true;
+        }
+    }
+
+    // PowerShell processes of this user running each script with -File, in one WMI query.
+    private static Dictionary<string, List<int>> OwnedScriptIds(params string[] scriptPaths)
+    {
+        var ids = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var script in scriptPaths) ids[script] = new List<int>();
         var sid = WindowsIdentity.GetCurrent().User.Value;
-        using (var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_Process WHERE Name='powershell.exe'"))
+        using (var searcher = new ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='powershell.exe'"))
         using (var results = searcher.Get())
         foreach (ManagementObject item in results)
         {
@@ -175,16 +247,17 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (!match.Success) continue;
             if (Regex.IsMatch(command.Substring(0, match.Index), @"(?i)(?:^|\s)-(?:Command|EncodedCommand|C|Enc)(?:\s|$)")) continue;
             var path = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
-            if (!string.Equals(path, scriptPath, StringComparison.OrdinalIgnoreCase)) continue;
+            List<int> list;
+            if (!ids.TryGetValue(path, out list)) continue;
             using (var owner = item.InvokeMethod("GetOwnerSid", null, null))
-                if (owner != null && (string)owner["Sid"] == sid) ids.Add(Convert.ToInt32(item["ProcessId"]));
+                if (owner != null && (string)owner["Sid"] == sid) list.Add(Convert.ToInt32(item["ProcessId"]));
         }
         return ids;
     }
 
     private void RunMonitor(string arguments, bool hidden = false)
     {
-        if (!File.Exists(monitorScript)) { MessageBox.Show("Không tìm thấy monitor: " + monitorScript, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+        if (!File.Exists(monitorScript)) { MessageBox.Show("Không tìm thấy monitor: " + monitorScript, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
         try
         {
             var ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
@@ -193,7 +266,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
             if (arguments == "-TestAlert")
                 Process.Start(new ProcessStartInfo(ps, args) { UseShellExecute = false, CreateNoWindow = true });
             else
+            {
                 monitorProcess = Process.Start(new ProcessStartInfo(ps, args) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
+                lock (probeLock) probeUtc = DateTime.MinValue;
+            }
         }
         catch (Exception ex) { MessageBox.Show(ex.Message, "Không thể khởi động monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
@@ -211,42 +287,87 @@ internal sealed class TrayApplicationContext : ApplicationContext
         catch { return true; }
     }
 
-    private void SetItEmail(bool enabled)
+    // Saved through the UI helper (same settings lock as the dashboard), off the UI thread.
+    private void SetItEmail(bool enabled, Action done)
     {
-        try
+        var helper = Path.Combine(installPath, "Manage-OneDriveSyncMonitorUi.ps1");
+        Task.Factory.StartNew(() =>
         {
             var ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
-            var switchName = enabled ? "-EnableItEmail" : "-DisableItEmail";
-            var args = "-NoProfile -ExecutionPolicy Bypass -File \"" + monitorScript + "\" -ConfigPath \"" + Path.Combine(installPath, "config.json") + "\" " + switchName;
+            var args = "-NoProfile -ExecutionPolicy Bypass -File \"" + helper + "\" -Action SetPreference -Name Email -Value " + (enabled ? "true" : "false");
             using (var process = Process.Start(new ProcessStartInfo(ps, args) { UseShellExecute = false, CreateNoWindow = true }))
             {
-                if (!process.WaitForExit(10000)) throw new TimeoutException("Lưu thiết lập quá thời gian. Kiểm tra log.");
+                if (!process.WaitForExit(30000)) throw new TimeoutException("Lưu thiết lập quá thời gian. Kiểm tra log.");
                 if (process.ExitCode != 0) throw new InvalidOperationException("Không thể lưu thiết lập email IT.");
             }
-        }
-        catch (Exception ex)
+        }).ContinueWith(t =>
         {
-            MessageBox.Show(ex.Message, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+            if (t.IsFaulted) MessageBox.Show(t.Exception.GetBaseException().Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            done();
+        }, ui);
+    }
+
+    // Stopping the monitor is not harmless: it also sends IT alerts and the forced-sync report,
+    // installs updates, restarts a stuck OneDrive and lifts an abandoned manual pause.
+    private const string MonitorDuties = "Khi monitor dừng: không gửi cảnh báo và báo cáo đồng bộ ép buộc cho IT, không tự cập nhật, " +
+        "không tự khởi động lại OneDrive khi kẹt và không tự bật lại đồng bộ bị bỏ dở sau thao tác thủ công.";
+
+    private void RestartMonitor()
+    {
+        if (MessageBox.Show("Khởi động lại monitor?\n\nMonitor dừng vài giây rồi chạy lại. " + MonitorDuties + "\nĐồng bộ thư viện vẫn chạy.",
+            AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        Task.Factory.StartNew(() => { StopMonitor(); StartMonitor(); }).ContinueWith(t =>
+        {
+            if (t.IsFaulted) MessageBox.Show(t.Exception.GetBaseException().Message, "Không thể khởi động lại monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (dashboard != null && !dashboard.IsDisposed) dashboard.RefreshData();
+        }, ui);
     }
 
     private void StopMonitor()
     {
-        try {
-            foreach (int id in OwnedMonitorIds()) {
-                try {
-                    using (var process = Process.GetProcessById(id)) {
-                        process.Kill();
-                        if (!process.WaitForExit(5000)) throw new TimeoutException("Monitor chưa dừng.");
-                    }
-                } catch (ArgumentException) { } catch (InvalidOperationException) { } // already exited
+        foreach (int id in OwnedScriptIds(monitorScript)[monitorScript])
+        {
+            try
+            {
+                using (var process = Process.GetProcessById(id))
+                {
+                    process.Kill();
+                    if (!process.WaitForExit(5000)) throw new TimeoutException("Monitor chưa dừng.");
+                }
             }
-        } catch (Exception ex) { MessageBox.Show(ex.Message, "Không thể dừng monitor"); }
+            catch (ArgumentException) { } // already exited
+            catch (InvalidOperationException) { }
+        }
+        lock (probeLock) probeUtc = DateTime.MinValue;
+    }
+
+    // Exit refuses while dashboard helpers are still working: their sync pause belongs to this
+    // process. A pause this process still owns is lifted before it goes away.
+    internal static string PrepareExit(string installPath, int processId)
+    {
+        int busy = DashboardForm.ActionsInFlight();
+        if (busy > 0) return "Đang xử lý " + busy + " thao tác. Chờ xong rồi thoát, nếu không đồng bộ có thể bị tạm dừng.";
+        DashboardForm.ResumeOwnedPause(installPath, processId);
+        return null;
+    }
+
+    private void Exit(bool stopMonitor)
+    {
+        var refusal = PrepareExit(installPath, Process.GetCurrentProcess().Id);
+        if (refusal != null) { MessageBox.Show(refusal, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+        if (!stopMonitor) { ExitThread(); return; }
+        if (MessageBox.Show("Dừng monitor và thoát icon?\n\n" + MonitorDuties + "\nĐồng bộ thư viện vẫn chạy. Monitor chạy lại khi mở lại ứng dụng.",
+            AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        Task.Factory.StartNew(StopMonitor).ContinueWith(t =>
+        {
+            if (t.IsFaulted) MessageBox.Show(t.Exception.GetBaseException().Message, "Không thể dừng monitor");
+            ExitThread();
+        }, ui);
     }
 
     private static void OpenFile(string path)
     {
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch (Exception ex) { MessageBox.Show(ex.Message, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch (Exception ex) { MessageBox.Show(ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
     internal static Icon CreateIcon()
@@ -261,7 +382,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         timer.Stop();
         notifyIcon.Visible = false;
         notifyIcon.Dispose();
-        showEvent.Dispose();
         invoker.Dispose();
         base.ExitThreadCore();
     }
@@ -274,6 +394,8 @@ internal sealed partial class DashboardForm : Form
     private readonly Func<bool> supervisorRunning;
     private readonly Func<bool> emailEnabled;
     private readonly Action restartMonitor;
+    // See TrayApplicationContext.ui.
+    private readonly TaskScheduler ui;
     private readonly Label headline;
     private readonly Label summary;
     private readonly Label activity;
@@ -296,9 +418,16 @@ internal sealed partial class DashboardForm : Form
     private static readonly Color Warn = Color.FromArgb(161, 105, 14);
     private static readonly Color Bad = Color.FromArgb(185, 45, 45);
     private static readonly Color Muted = Color.FromArgb(75, 91, 109);
+    private static readonly Color Info = Color.FromArgb(30, 90, 160);
+    // Headline colours on the dark header.
+    private static readonly Color HeadGood = Color.FromArgb(150, 236, 188);
+    private static readonly Color HeadInfo = Color.FromArgb(192, 215, 240);
+    private static readonly Color HeadAttention = Color.FromArgb(255, 208, 140);
+    private static readonly Color HeadBad = Color.FromArgb(255, 150, 150);
 
     public DashboardForm(string installPath, Func<bool> monitorRunning, Func<bool> supervisorRunning, Func<bool> emailEnabled, Action restartMonitor)
     {
+        ui = TaskScheduler.FromCurrentSynchronizationContext();
         this.installPath = installPath;
         this.monitorRunning = monitorRunning;
         this.supervisorRunning = supervisorRunning;
@@ -326,7 +455,7 @@ internal sealed partial class DashboardForm : Form
         header.Controls.Add(new Label { Text = "OneDrive Sync Monitor", ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 15F), Location = new Point(72, 8), AutoSize = true });
         headline = new Label { Text = "Đang đọc trạng thái…", ForeColor = Color.FromArgb(192, 215, 240), Font = new Font("Segoe UI Semibold", 10.5F), Location = new Point(74, 42), AutoSize = true };
         header.Controls.Add(headline);
-        pauseButton = new Button { Text = "Tạm dừng đồng bộ", Width = 170, Height = 34, FlatStyle = FlatStyle.Flat, ForeColor = Color.White,
+        pauseButton = new Button { Text = "Tạm dừng đồng bộ", Width = 215, Height = 34, FlatStyle = FlatStyle.Flat, ForeColor = Color.White,
             BackColor = Color.FromArgb(44, 78, 117), Anchor = AnchorStyles.Top | AnchorStyles.Right };
         pauseButton.FlatAppearance.BorderColor = Color.FromArgb(120, 150, 185);
         pauseButton.Click += (s, e) => ToggleSync();
@@ -343,8 +472,9 @@ internal sealed partial class DashboardForm : Form
 
         tabs = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 10F) };
         var overviewTab = new TabPage("Tổng quan") { BackColor = Color.White };
-        overviewLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(5) };
+        overviewLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(5) };
         overviewLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 140));
+        overviewLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));
         overviewLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         overviewTab.Controls.Add(overviewLayout);
         tabs.TabPages.Add(overviewTab);
@@ -384,7 +514,7 @@ internal sealed partial class DashboardForm : Form
             ScrollBars = ScrollBars.Vertical, Text = "Chọn một thư viện để xem chi tiết." };
         var leftButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
         openLocal = new Button { Text = "Mở thư mục", Width = 105, Height = 30, Enabled = false };
-        openLocal.Click += (s, e) => { var id = SelectedId(); if (id != null && roots.ContainsKey(id)) OpenPath(roots[id]); };
+        openLocal.Click += (s, e) => { var id = SelectedId(); if (id != null && roots.ContainsKey(id)) OpenFolder(roots[id]); };
         var refresh = new Button { Text = "Làm mới", Width = 85, Height = 30 };
         refresh.Click += (s, e) => RefreshData();
         var syncLog = new Button { Text = "Mở log sync", Width = 105, Height = 30 };
@@ -394,7 +524,8 @@ internal sealed partial class DashboardForm : Form
         left.Controls.Add(leftButtons);
         bottom.Controls.Add(left, 0, 0);
         bottom.Controls.Add(BuildReviewPanel(), 1, 0);
-        overviewLayout.Controls.Add(bottom, 0, 1);
+        overviewLayout.Controls.Add(BuildForcedPanel(), 0, 1);
+        overviewLayout.Controls.Add(bottom, 0, 2);
 
         InitializeOperationsTabs(tabs);
         RefreshData();
@@ -428,15 +559,35 @@ internal sealed partial class DashboardForm : Form
             case "WriteVerified": return "Đã xác minh ghi";
             case "MappingMissing": return "Mất ánh xạ";
             case "Discovered": return "Đã phát hiện";
-            default: return string.IsNullOrEmpty(status) ? "Chưa rõ" : status;
+            case "MappingConflict": return "Xung đột ánh xạ";
+            case "SourceUnavailable": return "Không dùng được thư mục nguồn";
+            case "MappingUnverified": return "Chưa xác minh ánh xạ";
+            default: return string.IsNullOrEmpty(status) ? "Chưa rõ" : "Chưa rõ (" + status + ")";
+        }
+    }
+
+    // What each library status the supervisor publishes means for the headline. Only a state
+    // known to be healthy is good; a status this version does not know is never good.
+    private enum Health { Good, Working, Retrying, NeedsWriteCheck, NeedsReview, Broken, Unknown }
+
+    private static Health HealthOf(string status)
+    {
+        switch (status)
+        {
+            case "Monitoring": return Health.Good;
+            case "InProgress": case "Scanning": case "Pending": case "Discovered": case "WriteVerified": return Health.Working;
+            case "Retrying": return Health.Retrying;
+            case "ReadVerified_WriteNotVerified": return Health.NeedsWriteCheck;
+            case "NeedsReview": return Health.NeedsReview;
+            case "Blocked": case "MappingMissing": case "BaselineRequired": case "MappingConflict": case "SourceUnavailable": case "MappingUnverified": return Health.Broken;
+            default: return Health.Unknown;
         }
     }
 
     private static Color StatusColor(string status)
     {
-        if (status == "Monitoring") return Ok;
-        if (status == "NeedsReview" || status == "Blocked" || status == "MappingMissing") return Bad;
-        return Warn;
+        var health = HealthOf(status);
+        return health == Health.Good ? Ok : health == Health.Broken || health == Health.NeedsReview ? Bad : Warn;
     }
 
     private static string StatusText(IDictionary<string, object> row)
@@ -508,7 +659,7 @@ internal sealed partial class DashboardForm : Form
         try
         {
             var id = SelectedId();
-            openLocal.Enabled = id != null && roots.ContainsKey(id) && Directory.Exists(roots[id]);
+            openLocal.Enabled = id != null && roots.ContainsKey(id) && !string.IsNullOrEmpty(roots[id]);
             if (id == null || !rowData.ContainsKey(id)) { details.Text = "Chọn một thư viện để xem chi tiết."; RefreshReview(); return; }
             var row = rowData[id];
             var lines = new List<string>();
@@ -557,59 +708,82 @@ internal sealed partial class DashboardForm : Form
         catch (Exception ex) { details.Text = "Không đọc được chi tiết: " + ex.Message; }
     }
 
+    // Everything that touches the disk or WMI runs on one background task; only its result is
+    // applied on the UI thread. A refresh asked for while one runs is done once afterwards.
+    private bool refreshRunning, refreshAgain;
+
     public void RefreshData()
     {
-        var statusPath = Path.Combine(installPath, "libraries", "status.json");
+        if (IsDisposed) return;
+        if (refreshRunning) { refreshAgain = true; return; }
+        refreshRunning = true;
+        var request = NewSnapshot();
+        Task.Factory.StartNew(() => Collect(request), TaskCreationOptions.LongRunning).ContinueWith(t =>
+        {
+            refreshRunning = false;
+            if (IsDisposed) return;
+            if (t.IsFaulted) { SetHeadline("Không đọc được trạng thái thư viện", HeadAttention); activity.Text = t.Exception.GetBaseException().Message; }
+            else Apply(t.Result);
+            if (refreshAgain) { refreshAgain = false; RefreshData(); }
+        }, ui);
+    }
+
+    // Synchronous refresh, for the --dashboard-smoke check only.
+    internal void RefreshNow()
+    {
+        Apply(Collect(NewSnapshot()));
+    }
+
+    private void Apply(Snapshot s)
+    {
+        lastSnapshot = s;
         try
         {
             DataLoadSucceeded = false;
-            bool running = monitorRunning();
-            bool syncing = supervisorRunning();
-            bool paused = File.Exists(Path.Combine(installPath, "libraries", "supervisor.stop"));
-            pauseButton.Text = syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
-            var oversize = OversizeJsonWarning(statusPath);
-            if (oversize != null)
+            bool running = s.MonitorRunning, syncing = s.SupervisorRunning;
+            pauseButton.Text = s.StopKind != null && syncing ? "Sẽ dừng sau chu kỳ hiện tại" : syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
+            var forced = ShowForced(s);
+            if (s.StatusOversize != null)
             {
-                // Never parse it on the UI thread: keep the last rows and say why they are not updating.
-                SetHeadline(oversize, Color.FromArgb(255, 208, 140));
-                RefreshOperationsData();
+                // Never parsed: keep the last rows and say why they are not updating.
+                SetHeadline(s.StatusOversize, HeadAttention);
+                RefreshVisibleTab();
                 return;
             }
-            var document = ReadJson(statusPath);
-            object rawLibraries;
-            var items = document != null && document.TryGetValue("Libraries", out rawLibraries) ? rawLibraries as IEnumerable : null;
-            if (items == null)
+            if (s.Status == null && s.StatusExists) return; // torn read while the supervisor writes: keep the last rows
+            object rawLibraries = null;
+            if (s.Status == null || !s.Status.TryGetValue("Libraries", out rawLibraries))
             {
-                if (document == null && File.Exists(statusPath)) return; // torn read while the supervisor writes: keep the last rows
-                SetHeadline(!syncing ? "Đồng bộ chưa chạy" : "Đang chờ kết quả kiểm tra đầu tiên…", Color.FromArgb(255, 208, 140));
+                SetHeadline(!syncing ? "Đồng bộ chưa chạy" : "Đang chờ kết quả kiểm tra đầu tiên…", HeadAttention);
                 summary.Text = "Chưa có dữ liệu thư viện";
                 activity.Text = "Kiểm tra đăng nhập cloud trong tab Cài đặt.";
                 libraries.Rows.Clear();
                 return;
             }
+            // A string, a number or an object where the list should be is a damaged or newer file.
+            var items = rawLibraries as IList;
             var selected = SelectedId();
             rebuildingLibraries = true;
             roots.Clear(); urls.Clear(); rowData.Clear();
             libraries.Rows.Clear();
-            int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, blocked = 0, needsWriteCheck = 0, inProgress = 0, staleProgress = 0;
-            foreach (object item in items)
+            int total = 0, pending = 0, review = 0, pushedToday = 0, pulledToday = 0, staleProgress = 0, unknown = items == null ? 1 : 0;
+            var health = new Dictionary<Health, int>();
+            foreach (Health h in Enum.GetValues(typeof(Health))) health[h] = 0;
+            foreach (object item in items ?? new object[0])
             {
                 var row = item as IDictionary<string, object>;
-                if (row == null) continue;
+                if (row == null) { unknown++; continue; }
                 var id = Value(row, "Id");
                 var state = Value(row, "Status");
                 var checkedUtc = ParseUtc(Value(row, "CheckedUtc"));
                 if (state == "InProgress")
                 {
-                    inProgress++;
                     var progress = ParseUtc(Value(row, "LastProgressUtc"));
-                    if (progress.HasValue && DateTime.UtcNow - progress.Value > TimeSpan.FromMinutes(5)) staleProgress++;
+                    if (progress.HasValue && s.NowUtc - progress.Value > TimeSpan.FromMinutes(5)) staleProgress++;
                 }
-                else if (state == "Scanning" || state == "WriteVerified" || state == "Discovered") inProgress++;
-                // Parsing state.json (tens of MB) for every library froze the UI: only the selected
-                // library (or the first row, selected by default) gets the up-to-date count.
-                bool isSelected = selected != null ? string.Equals(id, selected, StringComparison.Ordinal) : total == 0;
-                int reviewCount = isSelected ? EffectiveReviewCount(id, Count(row, "ReviewRequired")) : Count(row, "ReviewRequired");
+                // Only the library whose state.json was read this refresh gets the up-to-date count.
+                bool hasState = s.State != null && string.Equals(id, s.StateId, StringComparison.Ordinal);
+                int reviewCount = hasState ? EffectiveReviewCount(s.State, s.Ignored, Count(row, "ReviewRequired")) : Count(row, "ReviewRequired");
                 if (reviewCount == 0 && state == "NeedsReview") state = "Pending"; // resolved since the last cycle
                 row["ReviewRequired"] = reviewCount;
                 row["Status"] = state;
@@ -621,67 +795,86 @@ internal sealed partial class DashboardForm : Form
                 gridRow.Cells[1].Style.ForeColor = reviewCount > 0 && state == "Monitoring" ? Warn : StatusColor(state);
                 gridRow.Cells[1].Style.Font = statusFont;
                 if (reviewCount > 0) { gridRow.Cells[2].Style.ForeColor = Bad; gridRow.Cells[2].Style.Font = statusFont; }
-                if (checkedUtc.HasValue && DateTime.UtcNow - checkedUtc.Value > TimeSpan.FromMinutes(5)) gridRow.Cells[6].Style.ForeColor = Warn;
+                if (checkedUtc.HasValue && s.NowUtc - checkedUtc.Value > TimeSpan.FromMinutes(5)) gridRow.Cells[6].Style.ForeColor = Warn;
                 roots[id] = Value(row, "SourceRoot");
                 urls[id] = Value(row, "LibraryWebUrl");
                 rowData[id] = row;
                 total++;
+                health[HealthOf(state)]++;
                 pending += Count(row, "Pending");
                 review += reviewCount;
-                if (state == "Blocked" || state == "MappingMissing" || state == "BaselineRequired") blocked++;
-                if (state == "ReadVerified_WriteNotVerified") needsWriteCheck++;
                 pushedToday += Count(row, "PushedToday");
                 pulledToday += Count(row, "PulledToday");
             }
             // Size the table to its rows so the details and review panel get the rest of the space.
             overviewLayout.RowStyles[0].Height = Math.Min(libraries.ColumnHeadersHeight + Math.Max(1, total) * libraries.RowTemplate.Height + 6, 300);
-            var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(statusPath);
-            // Only real problems raise the banner: a stopped or paused supervisor, or one that
-            // has not published anything for 15 minutes. A long cycle alone is not a fault.
-            if (!syncing && paused) SetHeadline("Đồng bộ đang tạm dừng", Color.FromArgb(255, 208, 140));
-            else if (!syncing) SetHeadline("Đồng bộ đã dừng — bấm Tiếp tục đồng bộ", Color.FromArgb(255, 150, 150));
-            else if (staleProgress > 0) SetHeadline(staleProgress + " thư viện chưa có tiến triển hơn 5 phút — xem bước xử lý bên dưới", Color.FromArgb(255, 208, 140));
-            else if (age > TimeSpan.FromMinutes(15)) SetHeadline("Đồng bộ chậm, chưa cập nhật " + (int)age.TotalMinutes + " phút", Color.FromArgb(255, 208, 140));
-            else if (blocked > 0) SetHeadline(blocked + " thư viện chưa đồng bộ được — xem lỗi bên dưới", Color.FromArgb(255, 150, 150));
-            else if (needsWriteCheck > 0) SetHeadline(needsWriteCheck + " thư viện cần kiểm tra quyền ghi — Cài đặt → Kiểm tra quyền ghi", Color.FromArgb(255, 208, 140));
-            else if (inProgress > 0) SetHeadline("Đang kiểm tra / xử lý " + inProgress + " thư viện — chưa hoàn tất chu kỳ", Color.FromArgb(192, 215, 240));
-            else if (review > 0) SetHeadline(review + " file cần bạn quyết định", Color.FromArgb(255, 208, 140));
-            else if (pending > 0) SetHeadline("Đang xử lý " + pending.ToString("N0") + " file", Color.FromArgb(192, 215, 240));
-            else if (!running) SetHeadline("Đồng bộ ổn · Monitor cảnh báo chưa chạy", Color.FromArgb(255, 208, 140));
-            else SetHeadline("Mọi thứ đã đồng bộ", Color.FromArgb(150, 236, 188));
+            var age = s.NowUtc - s.StatusWriteUtc;
+            string forcedStatus = Value(forced, "Status");
+            bool forcedActive = ForcedRunActive(forced, s.NowUtc);
+            // Green only when every library is in a known healthy state and nothing else is wrong.
+            // A long cycle alone is not a fault; a stopped or paused supervisor, silence, a
+            // library that cannot sync, an unknown state or a failed forced sync are.
+            if (s.StopKind != null && syncing) SetHeadline("Sẽ dừng đồng bộ sau chu kỳ hiện tại", HeadAttention);
+            else if (!syncing && s.StopKind == "interactive") SetHeadline("Đồng bộ tạm dừng trong lúc xử lý file thủ công", HeadAttention);
+            else if (!syncing && s.StopKind != null) SetHeadline("Đồng bộ đang tạm dừng", HeadAttention);
+            else if (!syncing) SetHeadline("Đồng bộ đã dừng — bấm Tiếp tục đồng bộ", HeadBad);
+            else if (staleProgress > 0) SetHeadline(staleProgress + " thư viện chưa có tiến triển hơn 5 phút — xem bước xử lý bên dưới", HeadAttention);
+            else if (age > TimeSpan.FromMinutes(15)) SetHeadline("Đồng bộ chậm, chưa cập nhật " + (int)age.TotalMinutes + " phút", HeadAttention);
+            else if (health[Health.Broken] > 0) SetHeadline(health[Health.Broken] + " thư viện chưa đồng bộ được — xem lỗi bên dưới", HeadBad);
+            else if (unknown > 0 || health[Health.Unknown] > 0) SetHeadline("Chưa rõ trạng thái " + (unknown + health[Health.Unknown]) + " thư viện — xem bảng bên dưới", HeadAttention);
+            else if (total == 0) SetHeadline("Chưa có thư viện nào được đồng bộ", HeadAttention);
+            else if (forcedStatus == "Running" && !forcedActive) SetHeadline("Đồng bộ ép buộc mất tín hiệu — xem mục Đồng bộ ép buộc", HeadBad);
+            else if (forced != null && forcedStatus != "Running" && forcedStatus != "Completed")
+                SetHeadline("Đồng bộ ép buộc gần nhất " + (forcedStatus == "Failed" ? "thất bại" : forcedStatus == "Incomplete" ? "chưa hoàn tất" : "chưa rõ kết quả") + " — xem mục Đồng bộ ép buộc", HeadAttention);
+            else if (health[Health.NeedsWriteCheck] > 0) SetHeadline(health[Health.NeedsWriteCheck] + " thư viện cần kiểm tra quyền ghi — Cài đặt → Kiểm tra quyền ghi", HeadAttention);
+            else if (health[Health.Retrying] > 0) SetHeadline(health[Health.Retrying] + " thư viện đang thử lại file lỗi — xem log sync", HeadAttention);
+            else if (forcedActive) SetHeadline("Đang đồng bộ ép buộc · " + TranslateOrUnknown(StageNames, Value(forced, "Stage")), HeadInfo);
+            else if (health[Health.Working] > 0) SetHeadline("Đang kiểm tra / xử lý " + health[Health.Working] + " thư viện — chưa hoàn tất chu kỳ", HeadInfo);
+            else if (review > 0) SetHeadline(review + " file cần bạn quyết định", HeadAttention);
+            else if (pending > 0) SetHeadline("Đang xử lý " + pending.ToString("N0") + " file", HeadInfo);
+            else if (!running) SetHeadline("Đồng bộ ổn · Monitor cảnh báo chưa chạy", HeadAttention);
+            else SetHeadline("Mọi thứ đã đồng bộ", HeadGood);
             summary.Text = total + " thư viện  ·  " + review + " file cần xử lý  ·  " + pending.ToString("N0") + " đang chờ  ·  ↑" + pushedToday + " ↓" + pulledToday + " hôm nay";
-            activity.Text = "Monitor: " + (running ? "đang chạy" : "đã dừng") + "  ·  Đồng bộ: " + (syncing ? "đang chạy" : paused ? "tạm dừng" : "đã dừng") +
-                "  ·  Email IT: " + (emailEnabled() ? "bật" : "tắt") + "  ·  Cập nhật lúc " + File.GetLastWriteTime(statusPath).ToString("HH:mm:ss");
+            activity.Text = "Monitor: " + (running ? "đang chạy" : "đã dừng") + "  ·  Đồng bộ: " + (syncing ? "đang chạy" : s.StopKind != null ? "tạm dừng" : "đã dừng") +
+                "  ·  Email IT: " + (s.EmailEnabled ? "bật" : "tắt") + "  ·  Cập nhật lúc " + s.StatusWriteUtc.ToLocalTime().ToString("HH:mm:ss");
             libraries.ClearSelection();
             foreach (DataGridViewRow row in libraries.Rows)
                 if (string.Equals(row.Tag as string, selected, StringComparison.Ordinal)) { row.Selected = true; break; }
             if (libraries.SelectedRows.Count == 0 && libraries.Rows.Count > 0) libraries.Rows[0].Selected = true;
             rebuildingLibraries = false;
             ShowSelection();
-            RefreshOperationsData();
+            RefreshVisibleTab();
             DataLoadSucceeded = total > 0;
         }
         catch (Exception ex)
         {
-            SetHeadline("Không đọc được trạng thái thư viện", Color.FromArgb(255, 208, 140));
+            SetHeadline("Không đọc được trạng thái thư viện", HeadAttention);
             activity.Text = ex.Message;
         }
         finally { rebuildingLibraries = false; }
     }
-
     private void SetHeadline(string text, Color color)
     {
         headline.Text = text;
         headline.ForeColor = color;
     }
 
+    // For the install folder and its logs (local disk). Library files go through OpenLibraryFile.
     private static void OpenPath(string path)
     {
-        try {
-            // Never shell-execute a synced file: reveal it in Explorer instead of running it.
-            if (File.Exists(path)) Process.Start(new ProcessStartInfo("explorer.exe", "/select,"+(char)34+path+(char)34) { UseShellExecute = true });
-            else Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
+        if (File.Exists(path)) RevealFile(path); else OpenFolder(path);
+    }
+
+    private static void OpenFolder(string path)
+    {
+        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+        catch (Exception ex) { MessageBox.Show(ex.Message, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    // Never shell-execute a synced file: reveal it in Explorer instead of running it.
+    private static void RevealFile(string path)
+    {
+        try { Process.Start(new ProcessStartInfo("explorer.exe", "/select,"+(char)34+path+(char)34) { UseShellExecute = true }); }
         catch (Exception ex) { MessageBox.Show(ex.Message, "OneDrive Sync Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
@@ -703,7 +896,10 @@ internal static class Program
             Application.SetCompatibleTextRenderingDefault(false);
             var root = args.Length > 1 ? args[1] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OneDriveSyncMonitor");
             using (var form = new DashboardForm(root, () => true, () => true, () => false, () => {}))
+            {
+                form.RefreshNow();
                 Environment.ExitCode = form.DataLoadSucceeded && form.LibraryCount > 0 ? 0 : 2;
+            }
             return;
         }
         bool showDashboard = args.Any(a => string.Equals(a, "--dashboard", StringComparison.OrdinalIgnoreCase));

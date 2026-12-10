@@ -192,9 +192,19 @@ function Get-MonitorConfig {
 if ($EnableItEmail -and $DisableItEmail) { throw 'Choose only one IT email setting.' }
 if ($EnableItEmail -or $DisableItEmail) {
     if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "Monitor config is missing: $ConfigPath" }
-    $preference = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
-    $preference | Add-Member -NotePropertyName NotifyItEmailEnabled -NotePropertyValue ([bool]$EnableItEmail) -Force
-    $preference | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
+    # Same lock as the dashboard helper's settings writes, so two writers cannot lose a change.
+    $settingsMutex = New-Object Threading.Mutex($false, ('Local\OneDriveSyncMonitorSettings-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
+    $settingsLocked = $false
+    try {
+        try { $settingsLocked = $settingsMutex.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $settingsLocked = $true }
+        if (-not $settingsLocked) { throw 'Settings are being changed by another window; try again.' }
+        $preference = Read-MonitorJsonFile -Path $ConfigPath
+        $preference | Add-Member -NotePropertyName NotifyItEmailEnabled -NotePropertyValue ([bool]$EnableItEmail) -Force
+        $temporary = $ConfigPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        [IO.File]::WriteAllText($temporary, ($preference | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($true)))
+        [IO.File]::Replace($temporary, $ConfigPath, [NullString]::Value)
+    }
+    finally { if ($settingsLocked) { $settingsMutex.ReleaseMutex() }; $settingsMutex.Dispose() }
     Write-Host ("IT email notifications: " + $(if ($EnableItEmail) { 'enabled' } else { 'disabled' }))
     return
 }
@@ -507,6 +517,8 @@ function Invoke-UpdatePolicy {
     }
     $trigger = ''
     if (Test-Path -LiteralPath $script:UpdateRequestPath -PathType Leaf) { $trigger = 'Manual' }
+    # The installer deferred a manual update (a forced sync began during the download): still owed.
+    elseif ($status.Result -eq 'Deferred' -and $status.Trigger -eq 'Manual') { $trigger = 'Manual' }
     elseif ($script:UpdateStartPending) { $trigger = 'Start' }
     elseif ($automatic) {
         $slot = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.UpdateTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
