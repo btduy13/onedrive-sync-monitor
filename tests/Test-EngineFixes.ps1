@@ -211,7 +211,7 @@ try {
         Assert ($recovered.LastFailure -eq 'first') 'Zero-filled state did not fall back to .last-good.'
         Assert (@($script:logs | Where-Object { $_ -like 'WARN*last-good*' }).Count -eq 1) 'State fallback was not logged as a warning.'
 
-        Assert ((Read-CloudState -Path $path).LastFailure -eq 'first') 'Fallback did not restore the good copy to the live file.'
+        Assert ((Read-CloudStateDocument -Path $path).LastFailure -eq 'first') 'Fallback did not restore the good copy to the live file.'
         Assert ((Get-Item -LiteralPath ($path + '.corrupt')).Length -eq 4096) 'Damaged state was not kept as .corrupt.'
 
         [IO.File]::WriteAllBytes($path, (New-Object byte[] 4096))
