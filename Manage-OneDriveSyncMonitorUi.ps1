@@ -166,7 +166,9 @@ function Resume-SyncAfterInteractiveAction {
     }
     # -KeepSyncPaused: the dashboard runs more files of a batch and turns sync back on itself
     # after the last one (it read the sync state before the first file).
-    if($script:resumeSync -and -not $KeepPaused){& $sync -Enable}
+    # An operator who paused sync while the action ran keeps that pause.
+    $current=Read-StopRequest
+    if($script:resumeSync -and -not $KeepPaused -and -not($current -and $current.Kind -eq 'operator')){& $sync -Enable}
 }
 
 function Assert-InteractiveReviewPath {

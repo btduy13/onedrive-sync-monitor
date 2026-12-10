@@ -136,7 +136,7 @@ try {
 
     # ---- Helper functions: stop-file ownership and forced-sync freshness --------------
     $ast=[Management.Automation.Language.Parser]::ParseFile($helper,[ref]$null,[ref]$null)
-    foreach($name in 'Read-LibraryJson','Write-AtomicText','Read-StopRequest','Enter-InteractivePause','Test-ForcedSyncActive'){
+    foreach($name in 'Read-LibraryJson','Write-AtomicText','Read-StopRequest','Enter-InteractivePause','Resume-SyncAfterInteractiveAction','Test-ForcedSyncActive'){
         $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
         Assert $definition "Helper function $name is missing."
         . ([scriptblock]::Create($definition.Extent.Text))
@@ -167,6 +167,14 @@ try {
     Set-Stop $null
     Assert (-not (Enter-InteractivePause -RunEntryPresent $false -Owner 4242) -and (Get-Content -LiteralPath $syncLog) -eq 'Disable') 'Sync that was off must be paused as an operator pause.'
     Set-Stop $null
+    # The end of an action resumes its own pause, never one the operator made meanwhile.
+    Remove-Item -LiteralPath $syncLog
+    $interactiveMutex=$null; $resumeSync=$true
+    Set-Stop $operator; Resume-SyncAfterInteractiveAction -KeepPaused $false
+    Assert ((Get-Stop) -eq $operator -and -not (Test-Path -LiteralPath $syncLog)) 'Finishing an action lifted an operator pause.'
+    Set-Stop ('interactive 4242 '+[DateTime]::UtcNow.ToString('o')); Resume-SyncAfterInteractiveAction -KeepPaused $false
+    Assert (-not (Get-Stop) -and (Get-Content -LiteralPath $syncLog) -contains 'Enable') 'Finishing an action did not lift its own pause.'
+    Remove-Item -LiteralPath $syncLog
 
     $libraries=$libraries # Test-ForcedSyncActive reads forced-sync.json from $libraries
     Write-Forced (New-Run 'Running'); Assert (Test-ForcedSyncActive) 'A fresh forced run was not active.'
@@ -218,6 +226,22 @@ public static class ForcedHooks {
     $watch=[Diagnostics.Stopwatch]::StartNew()
     while((Get-Stop) -and $watch.Elapsed.TotalSeconds -lt 30){Start-Sleep -Milliseconds 200}
     Assert (-not (Get-Stop) -and (Get-Content -LiteralPath $syncLog) -contains 'Enable') 'Exit did not resume the pause it owned.'
+
+    # The end of a dashboard batch turns sync back on, unless the operator paused it meanwhile.
+    $batchForm=[Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
+    [GC]::SuppressFinalize($batchForm) # never constructed: its finalizer must not run
+    $type.GetField('installPath',$instance).SetValue($batchForm,[string]$appRoot)
+    $batchCalls=New-Object Collections.Generic.List[string]
+    $type.GetField('reviewRequest',$instance).SetValue($batchForm,[Func[string,string,string]]{param($action,$extra) $batchCalls.Add($action); $null})
+    $probeCalls=0
+    $type.GetField('syncEnabledProbe',$instance).SetValue($batchForm,[Func[bool]]{$script:probeCalls++; $script:probeCalls -eq 1})
+    $runBatch={$type.GetMethod('RunReviewRequests',$instance).Invoke($batchForm,[object[]]@('ResolveCloud',$libraryId,[Collections.Generic.List[string]]@('a.dwg','b.dwg'),0,[Action[int]]{param($done)}))}
+    Set-Stop $operator; [void](& $runBatch)
+    Assert ($batchCalls -notcontains 'StartSync') 'A batch lifted an operator pause made while it ran.'
+    $batchCalls.Clear(); $probeCalls=0
+    Set-Stop ('interactive '+$PID+' '+[DateTime]::UtcNow.ToString('o')); [void](& $runBatch)
+    Assert ($batchCalls[-1] -eq 'StartSync' -and $batchCalls.Count -eq 3) "A batch did not lift its own pause: $($batchCalls -join ',')"
+    Set-Stop $null
 
     # Direction sent by the dashboard for each action.
     foreach($pair in @(@('ResolveLocal','LocalToCloud'),@('ResolveCloud','CloudToLocal'),@('ResolveBoth','KeepBoth'))){

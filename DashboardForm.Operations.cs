@@ -1366,8 +1366,9 @@ internal sealed partial class DashboardForm
         {
             foreach (var path in paths) ClearInFlight(id, path);
             // A batch that stopped early, or a helper killed on timeout (its cleanup never ran),
-            // leaves sync off: turn it back on once if it was on before the batch.
-            if (resumeSync && !SyncEnabled())
+            // leaves sync off: turn it back on once if it was on before the batch, unless the
+            // operator paused sync meanwhile.
+            if (resumeSync && !SyncEnabled() && StopKind(Path.Combine(installPath, "libraries", "supervisor.stop")) != "operator")
             {
                 var error = run("StartSync", "");
                 if (!string.IsNullOrEmpty(error)) syncNote = " Đồng bộ vẫn đang tạm dừng (" + error + ") — bấm Tiếp tục đồng bộ.";
