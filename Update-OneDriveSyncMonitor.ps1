@@ -113,6 +113,9 @@ function Save-UpdateStatus {
     foreach ($default in @(@('AttemptUtc', $startedUtc), @('TargetVersion', $targetVersion), @('Trigger', 'Manual'))) {
         if ([string]::IsNullOrWhiteSpace([string]$status[$default[0]])) { $status[$default[0]] = $default[1] }
     }
+    # A deferred install changed nothing, so it is no attempt: the monitor's 6-hour back-off after a
+    # failed attempt must not hold it back.
+    if ($Result -eq 'Deferred') { $status['AttemptUtc'] = '' }
     $status['CheckedUtc'] = [DateTime]::UtcNow.ToString('o')
     $status['CurrentVersion'] = Get-InstalledVersion
     $status['Result'] = $Result

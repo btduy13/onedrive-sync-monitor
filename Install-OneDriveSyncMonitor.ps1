@@ -61,8 +61,17 @@ $version = [string](Get-Content -LiteralPath (Join-Path $PSScriptRoot 'version.j
 
 # An update never stops a forced sync that is still running. A person running the installer by hand is not held back.
 if ($FromUpdater) {
+    # A record that exists but cannot be read on any try (being replaced, or torn) may be a running
+    # forced sync, so the update waits for it as well.
+    $forcedPath = Join-Path $InstallPath 'libraries\forced-sync.json'
     $forced = $null
-    try { $forced = [IO.File]::ReadAllText((Join-Path $InstallPath 'libraries\forced-sync.json')) | ConvertFrom-Json } catch { }
+    for ($try = 1; $try -le 5 -and $null -eq $forced -and (Test-Path -LiteralPath $forcedPath -PathType Leaf); $try++) {
+        try { $forced = [IO.File]::ReadAllText($forcedPath, [Text.Encoding]::UTF8) | ConvertFrom-Json }
+        catch { Start-Sleep -Milliseconds 200 }
+    }
+    if ($null -eq $forced -and (Test-Path -LiteralPath $forcedPath -PathType Leaf)) {
+        throw [OperationCanceledException]::new('forced-sync.json cannot be read; the update waits until it can.')
+    }
     $heartbeat = [DateTime]::MinValue
     if ($forced -and [string]$forced.Status -eq 'Running' -and
         [DateTime]::TryParse([string]$forced.HeartbeatUtc, [Globalization.CultureInfo]::InvariantCulture,
@@ -173,7 +182,9 @@ try {
     $configTemporary = $configPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $newConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configTemporary -Encoding UTF8
-        Move-Item -LiteralPath $configTemporary -Destination $configPath -Force
+        # Replace swaps the file in one step; a reader never finds config.json missing or half written.
+        if (Test-Path -LiteralPath $configPath) { [IO.File]::Replace($configTemporary, $configPath, [NullString]::Value) }
+        else { [IO.File]::Move($configTemporary, $configPath) }
     } finally { Remove-Item -LiteralPath $configTemporary -Force -ErrorAction SilentlyContinue }
 
     # Sync comes back as it was: a pause stays paused, and sync that was on is on again before the
@@ -231,6 +242,9 @@ try {
 catch {
     $installError = $_
     $restoreFailures = @()
+    # Before the old monitor comes back: a version before 1.8.0 would start this install again at once.
+    try { Disable-OneDriveMonitorLegacyAutoUpdate -InstallPath $InstallPath -Version ([string]$journal.Version) -Reason ("the update to $version failed: " + $installError.Exception.Message) }
+    catch { Write-Warning "Automatic updates could not be turned off: $($_.Exception.Message)" }
     try { $restoreFailures = @(Undo-OneDriveMonitorUpdate -InstallPath $InstallPath -SupervisorWaitSeconds $SupervisorWaitSeconds) }
     catch { $restoreFailures = @($_.Exception.Message) }
     $restoreText = if ($restoreFailures.Count) { 'restore incomplete: ' + ($restoreFailures -join '; ') } else { 'previous version, monitor and sync restored' }

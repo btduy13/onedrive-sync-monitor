@@ -403,6 +403,28 @@ function Undo-OneDriveMonitorUpdate {
     return $failures
 }
 
+function Disable-OneDriveMonitorLegacyAutoUpdate {
+    # A monitor before 1.8.0 keeps no record of a failed update and checks again at every start, so
+    # after a rollback to it the same install would run again at once, and again. Turns its automatic
+    # updates off (config.json AutoUpdateEnabled) and logs why; the dashboard turns them back on.
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [string]$Version, [string]$Reason)
+    $parsed = $null
+    if (-not [Version]::TryParse($Version, [ref]$parsed) -or $parsed -ge [Version]'1.8.0') { return }
+    $path = Join-Path $InstallPath 'config.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $config = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($null -ne $config.AutoUpdateEnabled -and -not [bool]$config.AutoUpdateEnabled) { return }
+    $config | Add-Member -NotePropertyName AutoUpdateEnabled -NotePropertyValue $false -Force
+    $temporary = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($temporary, ($config | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $true))
+        [IO.File]::Replace($temporary, $path, [NullString]::Value)
+    }
+    finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    $line = '{0} WARN installer: automatic updates turned off: {1}. Version {2} would retry the update at every monitor start; turn automatic updates back on from the dashboard once the cause is fixed.' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Reason, $Version
+    try { Add-Content -LiteralPath (Join-Path $InstallPath 'monitor.log') -Value $line -Encoding UTF8 } catch { }
+}
+
 function Read-OneDriveMonitorLog {
     param([Parameter(Mandatory = $true)][string]$Path, [long]$Offset)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
