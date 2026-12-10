@@ -770,7 +770,8 @@ try {
         $sim = $global:OdsmSim; $record = Read-SimRecord
         Check 'installer-check-passed' ($sim.Installs.Count -eq 1 -and (Test-SimBetween $sim.Installs[0].AtUtc "$Day 04:59" "$Day 05:00") -and $sim.InstallerSaw -eq 'Completed') ("install at $(if ($sim.Installs.Count) { Format-SimVietnam $sim.Installs[0].AtUtc }), the installer saw '$($sim.InstallerSaw)'")
         Check 'run-running-at-stop' ($sim.RecordAtStop.RunId -eq '20261209-0500' -and $sim.RecordAtStop.Status -eq 'Running') ('at 05:00:40: ' + (Show-SimRecord $sim.RecordAtStop))
-        Check 'day-run-completes' ($record.RunId -eq '20261209-0500' -and $record.Status -eq 'Completed') ((Show-SimRecord $record) + '; run starts ' + (@($sim.RunStarts | ForEach-Object { Format-SimVietnam $_.AtUtc }) -join ', ')) 'B3'
+        # Contract 3: the update's pause stops the run; it continues as '<RunId>-2' once the update is done.
+        Check 'day-run-completes' ($record.RunId -match '^20261209-0500(-\d+)?$' -and $record.Status -eq 'Completed') ((Show-SimRecord $record) + '; run starts ' + (@($sim.RunStarts | ForEach-Object { Format-SimVietnam $_.AtUtc }) -join ', ')) 'B3'
         $reports = Get-SimReports
         Check 'report-not-paused' ($reports.Count -eq 1 -and $reports[0].Text -notmatch 'paused for a manual action') ('reports: ' + (@($reports | ForEach-Object { $_.Text }) -join '; ')) 'B3'
     }
