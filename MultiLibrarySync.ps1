@@ -121,6 +121,14 @@ function Get-LibraryStopReason {
 
 function Test-LibraryStopRequested { return [bool](Get-LibraryStopReason) }
 
+function Write-LibraryOperatorPause {
+    param([string]$Root)
+    # The operator's pause, also over a dashboard's temporary "interactive" pause: the operator's
+    # intent wins. The dashboard writes its own "interactive <pid> <utc>" after calling -Disable.
+    New-Item -ItemType Directory -Path $Root -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Root 'supervisor.stop'),'operator '+[DateTime]::UtcNow.ToString('o'))
+}
+
 # The summary holds a few KB per library; anything this large is leftover bloat, not data.
 $script:LibrarySummaryMaxBytes=16MB
 
@@ -1417,11 +1425,12 @@ function Save-LibraryAwaiting {
 function Test-LibraryAwaitingCurrent {
     param($Target,$Entry)
     # Applied: the local file or placeholder exists and is not older than the cloud change.
+    # When the feed did not know the cloud time (MinValue), existing is enough.
     try{
         $info=New-Object IO.FileInfo (ConvertTo-CloudExtendedPath (Resolve-CloudLocalFilePath -Config $Target -RelativePath ([string]$Entry.Path)))
         if(-not $info.Exists){return $false}
         $modified=ConvertTo-LibraryUtc $Entry.LastModifiedUtc
-        return ($null -eq $modified -or $info.LastWriteTimeUtc -ge $modified.AddSeconds(-2))
+        return ($null -eq $modified -or $modified -eq [DateTime]::MinValue -or $info.LastWriteTimeUtc -ge $modified.AddSeconds(-2))
     }catch{return $false}
 }
 
@@ -1994,9 +2003,9 @@ function Read-LibraryForcedFile {
 }
 
 function New-LibraryForcedEntry {
-    param([string]$Id, [string]$Name, [string]$Status = 'Pending', [string]$Message = '')
-    # Status while the run is active: Pending (not reached yet) or Running; when it is done:
-    # Completed, Incomplete, Blocked or Skipped.
+    param([string]$Id, [string]$Name, [string]$Status = 'Incomplete', [string]$Message = '')
+    # Status: Incomplete until the run decides Completed (the dashboard shows it as "not done
+    # yet"; CurrentLibrary names the one being worked on), Blocked, or Skipped.
     return [ordered]@{ Id = $Id; Name = $Name; Status = $Status; CloudChanges = 0; LocalSwept = 0; Pulled = 0; Pushed = 0; Verified = 0
         WaitingForOneDrive = 0; Stuck = 0; Review = 0; Pending = 0; Failed = 0; CloudNotApplied = 0; NotAppliedPaths = @()
         DeltaComplete = $false; SweepComplete = $false; Error = $Message }
@@ -2121,7 +2130,7 @@ function Update-LibraryForcedEntry {
     $Entry.Review = @($State.ReviewPaths).Count
     if ($Selection) { $Entry.WaitingForOneDrive = [int]$Selection.Waiting; $Entry.Stuck = [int]$Selection.StuckCount }
     $Entry.CloudNotApplied = $Awaiting.Count
-    $Entry.NotAppliedPaths = Get-LibraryAwaitingPaths -Awaiting $Awaiting
+    $Entry.NotAppliedPaths = @(Get-LibraryAwaitingPaths -Awaiting $Awaiting)
     $failing = Get-LibraryForcedMap $Run.Failing ([string]$Entry.Id)
     $Entry.Failed = $failing.Count
     $Entry.Error = if ($failing.Count) { [string]@($failing.Values)[0] } else { '' }
@@ -2219,7 +2228,6 @@ function Invoke-LibraryForcedLibrary {
         Publish-LibraryForcedRecord $Run
         return
     }
-    $Entry.Status = 'Running'
     $Run.Record.OneDriveRunning = ($null -ne (Get-LibraryOneDriveStartedUtc))
     Set-LibraryForcedStage -Run $Run -Entry $Entry -Stage $FromStage
     $report = Invoke-LibraryCycle -Mapping $mapping -Root $Root -Run $Run -FromStage $FromStage
@@ -2242,7 +2250,7 @@ function Invoke-LibraryForcedSettle {
     # the deadline. Returns $true when it ended on the settle limit with work left.
     $until = ConvertTo-LibraryUtc $Run.Record.SettleUntilUtc
     while ($true) {
-        $open = @($Run.Record.Libraries | Where-Object { $_.Status -eq 'Running' -and ([int]$_.WaitingForOneDrive -gt 0 -or [int]$_.CloudNotApplied -gt 0) })
+        $open = @($Run.Record.Libraries | Where-Object { $_.Status -eq 'Incomplete' -and ([int]$_.WaitingForOneDrive -gt 0 -or [int]$_.CloudNotApplied -gt 0) })
         if (-not $open.Count -or (Test-LibraryStopRequested)) { return $false }
         if ($null -eq $until -or (Get-LibraryUtcNow) -ge $until) { return $true }
         Wait-LibraryForcedSettle -Seconds $script:ForcedSyncSettleIntervalSeconds
@@ -2429,14 +2437,15 @@ function Invoke-LibraryForcedSyncCheck {
 function Repair-LibraryInterruptedPulls {
     param($Mappings, [string]$Root)
     # A pull cut off by a crash or power cut leaves its partial and backup files beside the
-    # file. The engine's pull journal settles them before any cycle touches the library.
+    # file. The engine's pull journal (one per user) settles this library's before any cycle
+    # touches it; what it did is logged.
     foreach ($mapping in @($Mappings | Where-Object Status -eq 'Discovered')) {
-        $folder = Join-Path $Root $mapping.Id
-        $configFile = Join-Path $folder 'config.json'
+        $configFile = Join-Path (Join-Path $Root $mapping.Id) 'config.json'
         if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) { continue }
         try {
-            $settled = Repair-CloudInterruptedPulls -Config (Read-LibraryJson $configFile) -DataFolder $folder
-            Write-CloudLog ('PULL-JOURNAL {0} {1}' -f $mapping.Name, (ConvertTo-Json -InputObject $settled -Compress -Depth 4))
+            $settled = Repair-CloudInterruptedPulls -Config (Read-LibraryJson $configFile)
+            $counts = @(foreach ($count in $settled.PSObject.Properties) { if ([int]$count.Value) { '{0} {1}' -f $count.Name, $count.Value } })
+            if ($counts.Count) { Write-CloudLog ('PULL-JOURNAL {0}: {1}' -f $mapping.Name, ($counts -join ', ')) }
         } catch { Write-LibrarySupervisorFault $_ }
     }
 }
@@ -2558,14 +2567,7 @@ if($Authenticate){
 }
 $runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $stop=Join-Path $DataRoot 'supervisor.stop'
-if($Disable){
-    # The operator's pause, also over a dashboard's temporary "interactive" pause: the operator's
-    # intent wins. The dashboard writes its own "interactive <pid> <utc>" after calling -Disable.
-    New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
-    [IO.File]::WriteAllText($stop,'operator '+[DateTime]::UtcNow.ToString('o'))
-    Remove-ItemProperty $runKey -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue
-    return
-}
+if($Disable){Write-LibraryOperatorPause $DataRoot; Remove-ItemProperty $runKey -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue; return}
 if($DiscoverOnly){Get-SyncMappings; return}
 if($Enable){
     New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null

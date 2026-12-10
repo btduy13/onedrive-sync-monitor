@@ -1,10 +1,14 @@
 param([string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 $testSourceRoot = $SourceRoot
-. (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
-function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 $testRoot = Join-Path $env:TEMP ('OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+# Logs and data go to the temporary folder, never to the real OneDriveSyncMonitor folder.
+$realMonitorFolder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OneDriveSyncMonitor'
+$env:LOCALAPPDATA = Join-Path $testRoot 'localappdata'
+. (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
+if ((Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor') -ieq $realMonitorFolder -or $DataRoot.StartsWith($realMonitorFolder, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to run: the test points at the real OneDriveSyncMonitor folder.' }
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 
 try {
 # 1. A file path of 248+ characters carries the \\?\ prefix; the busy check must not throw on it.
@@ -244,17 +248,18 @@ try {
     Assert ($seconds -lt 6) "Clearing 2,000 reviews against a 20,000-file queue took $seconds seconds."
 }
 # 3, 4 and 11. Manual actions: review-only resolve, supervisor mutex held for the whole action,
-# and -KeepSyncPaused leaves sync paused for the next file of a batch.
+# and -KeepSyncPaused leaves sync paused for the next file of a batch. (Who owns a pause is
+# tested in Test-DashboardForced.) The Run key is never touched: the registry calls are stubbed.
 & {
     $tokens = $null; $errors = $null
     $ui = [Management.Automation.Language.Parser]::ParseFile((Join-Path $testSourceRoot 'Manage-OneDriveSyncMonitorUi.ps1'), [ref]$tokens, [ref]$errors)
     Assert ($errors.Count -eq 0) 'Manage-OneDriveSyncMonitorUi.ps1 does not parse.'
     Assert ($ui.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'KeepSyncPaused') 'KeepSyncPaused parameter is missing.'
+    $wanted = @('Suspend-SyncForInteractiveAction', 'Resume-SyncAfterInteractiveAction', 'Assert-InteractiveReviewPath', 'Enter-InteractivePause', 'Read-StopRequest', 'Write-AtomicText')
     foreach ($function in $ui.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-        if ($function.Name -in @('Suspend-SyncForInteractiveAction', 'Resume-SyncAfterInteractiveAction', 'Assert-InteractiveReviewPath')) {
-            . ([scriptblock]::Create($function.Extent.Text))
-        }
+        if ($function.Name -in $wanted) { . ([scriptblock]::Create($function.Extent.Text)) }
     }
+    foreach ($name in $wanted) { Assert (Test-Path "Function:\$name") "Helper function $name is missing." }
     # 3. Only review items can be resolved by hand.
     $state = @{ PendingPaths = @('changed.dwg'); ReviewPaths = @('Folder\Review.dwg') }
     Assert-InteractiveReviewPath -State $state -Path 'folder\review.dwg'
@@ -274,30 +279,46 @@ try {
         # BeginInvoke runs on another thread: a mutex is reentrant on the thread that holds it.
         try { return [bool](@($shell.EndInvoke($shell.BeginInvoke()))[0]) } finally { $shell.Dispose() }
     }
+    $stopPath = Join-Path $testRoot 'ui\supervisor.stop'
+    $runKey = 'HKCU:\Software\OdsmSupervisorTest-unused'
+    $pauseOwner = $PID
+    $interactiveMutexName = 'Local\OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N')
     $script:calls = New-Object 'System.Collections.Generic.List[string]'
     $script:registered = 'powershell.exe -File MultiLibrarySync.ps1'
     function Get-ItemProperty { if ($script:registered) { return [pscustomobject]@{ OneDriveMultiLibrarySync = $script:registered } } }
-    $sync = { param([switch]$Disable, [switch]$Enable) if ($Disable) { $script:calls.Add('Disable'); $script:registered = '' }; if ($Enable) { $script:calls.Add('Enable' + $(if (-not (Test-MutexFree $interactiveMutexName)) { '-while-mutex-held' })); $script:registered = 'x' } }
-    $interactiveMutexName = 'Local\OdsmSupervisorTest-' + [guid]::NewGuid().ToString('N')
+    function Remove-ItemProperty { $script:registered = '' }
+    # MultiLibrarySync.ps1 -Disable writes an operator pause; -Enable removes the pause.
+    $sync = {
+        param([switch]$Disable, [switch]$Enable)
+        if ($Disable) { $script:calls.Add('Disable'); $script:registered = ''; Write-AtomicText $stopPath 'operator 2026-12-10T01:00:00.0000000Z' }
+        if ($Enable) { $script:calls.Add('Enable' + $(if (-not (Test-MutexFree $interactiveMutexName)) { '-while-mutex-held' })); $script:registered = 'x'; Remove-Item -LiteralPath $stopPath -ErrorAction SilentlyContinue }
+    }
+    function Get-Stop { if (Test-Path -LiteralPath $stopPath) { [IO.File]::ReadAllText($stopPath) } else { '' } }
 
     # Sync running, -KeepSyncPaused: the mutex is held during the action, and the finally
-    # releases it without restarting sync.
+    # releases it without restarting sync; the pause stays for the next file.
     Suspend-SyncForInteractiveAction
     Assert (-not (Test-MutexFree $interactiveMutexName)) 'Supervisor mutex was released before the manual action ran.'
+    Assert ((Get-Stop) -like "interactive $PID *") 'The action did not pause sync as an interactive pause.'
     Resume-SyncAfterInteractiveAction -KeepPaused $true
     Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released after the action.'
-    Assert (($script:calls -join ',') -eq 'Disable') ('KeepSyncPaused still restarted sync: ' + ($script:calls -join ','))
+    Assert ($script:calls.Count -eq 0 -and (Get-Stop) -like "interactive $PID *") ('KeepSyncPaused still restarted sync: ' + ($script:calls -join ','))
     # Sync running, no switch: released, then sync is restarted.
-    $script:calls.Clear(); $script:registered = 'x'
+    Remove-Item -LiteralPath $stopPath; $script:registered = 'x'
     Suspend-SyncForInteractiveAction
     Resume-SyncAfterInteractiveAction -KeepPaused $false
     Assert (Test-MutexFree $interactiveMutexName) 'Supervisor mutex was not released before sync restarted.'
-    Assert (($script:calls -join ',') -eq 'Disable,Enable') ('Sync was not restarted: ' + ($script:calls -join ','))
-    # Sync already paused before the action: unchanged with or without the switch.
+    Assert (($script:calls -join ',') -eq 'Enable' -and -not (Get-Stop)) ('Sync was not restarted after the mutex was released: ' + ($script:calls -join ','))
+    # Sync paused by the operator before the action: unchanged with or without the switch.
     $script:calls.Clear(); $script:registered = ''
+    Write-AtomicText $stopPath 'operator 2026-12-10T01:00:00.0000000Z'
     Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $true
     Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $false
-    Assert (($script:calls -join ',') -eq 'Disable,Disable') 'A paused sync was restarted by a manual action.'
+    Assert ($script:calls.Count -eq 0 -and (Get-Stop) -like 'operator *') 'A paused sync was restarted by a manual action.'
+    # Sync off without a pause file: paused the way the operator would, and never turned on.
+    Remove-Item -LiteralPath $stopPath
+    Suspend-SyncForInteractiveAction; Resume-SyncAfterInteractiveAction -KeepPaused $false
+    Assert (($script:calls -join ',') -eq 'Disable' -and (Get-Stop) -like 'operator *') ('Sync that was off was turned on: ' + ($script:calls -join ','))
 }
 }
 finally { try { [IO.Directory]::Delete('\\?\' + $testRoot, $true) } catch { } }

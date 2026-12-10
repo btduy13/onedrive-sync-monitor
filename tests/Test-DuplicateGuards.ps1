@@ -1,7 +1,15 @@
 param([string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
+# Logs and data go to a temporary folder, never to the real OneDriveSyncMonitor folder: a
+# refused conflict copy is logged. Fixtures use a neutral machine name.
+$guardRoot = Join-Path $env:TEMP ('OdsmDuplicateGuards-' + [guid]::NewGuid().ToString('N'))
+$realMonitorFolder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OneDriveSyncMonitor'
+$env:LOCALAPPDATA = Join-Path $guardRoot 'localappdata'
+$env:COMPUTERNAME = 'PC01'
 . (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
+if ((Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor') -ieq $realMonitorFolder -or $DataRoot.StartsWith($realMonitorFolder, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to run: the test points at the real OneDriveSyncMonitor folder.' }
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+try {
 
 # Shared stubs for the hand-off decision: one local file that OneDrive has not synced for an hour.
 function Use-UnsyncedFile([long]$CloudState = 0) {
@@ -121,7 +129,7 @@ finally { Remove-Item -LiteralPath $testFile -Force -ErrorAction SilentlyContinu
 #    up), so a fresh start cannot turn every file unsynced for 10 minutes into a rescue upload.
 & {
     Use-UnsyncedFile
-    $DataRoot = Join-Path $env:TEMP ('OdsmStallGrace-' + [guid]::NewGuid().ToString('N'))
+    $DataRoot = Join-Path $guardRoot 'stall'
     New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
     try {
         $signal = Join-Path $DataRoot 'onedrive-stall.json'
@@ -141,4 +149,6 @@ finally { Remove-Item -LiteralPath $testFile -Force -ErrorAction SilentlyContinu
         Assert (-not (Test-LibraryOneDriveStall -NowUtc $now)) 'A stall signal older than 5 minutes was counted.'
     } finally { Remove-Item -LiteralPath $DataRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
+}
+finally { Remove-Item -LiteralPath $guardRoot -Recurse -Force -ErrorAction SilentlyContinue }
 'PASS: 8 duplicate-file guard scenarios (no live data changed).'
