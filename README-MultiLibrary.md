@@ -52,7 +52,11 @@ If GitHub CLI (`gh.exe` with a valid GitHub, Inc. signature) is installed and th
 
 ## Daily forced sync
 
-Goal: the team finds current SharePoint data on the share every morning. The supervisor runs one forced sync a day at `ForcedSyncTime` (default 05:00 Vietnam time). If the supervisor was not running then, the run starts at its first cycle, but only within `ForcedSyncCatchUpHours` (default 3) of the due time. Later, the day is recorded as `Failed` with the summary "missed" and is not run. **Đồng bộ ép buộc ngay** on the dashboard runs one at the next cycle, at any hour.
+Goal: the team finds current SharePoint data on the share every morning. The supervisor runs one forced sync a day at `ForcedSyncTime` (default 05:00 Vietnam time). The run starts at the supervisor's first cycle after the due time, and always only within `ForcedSyncCatchUpHours` (default 3) of it, even when the supervisor was running at the due time. Later, the day is recorded as `Failed` with the summary "missed" and is not run. While sync is paused (`supervisor.stop` exists) the supervisor starts no forced run, scheduled, catch-up or manual; it waits, and waiting alone does not use up the day. **Đồng bộ ép buộc ngay** on the dashboard runs one at the next cycle, at any hour. It is refused while `forced-sync.json` says Running, even with a stale heartbeat. A request older than a run's start is satisfied by that run and deleted when it ends.
+
+Cloud changes OneDrive has not applied for over 24 hours no longer keep a run `Incomplete`. The library entry counts them in `StaleAwaiting` (the first 20 paths stay in `NotAppliedPaths`), and the dashboard shows "N thay đổi trên cloud quá 24 giờ chưa về máy".
+
+The dashboard headline is green only when nothing is wrong. It turns red for a Critical issue in the monitor's `state.json` (for example OneDrive.exe not running), and amber for a monitor warning, a monitor `state.json` older than 5 minutes, a `status.json` that fails to read 3 times in a row, or a forced sync that has not run today on schedule.
 
 For each library the run reads every cloud change, sweeps the whole local library, transfers everything that is ready, then waits for OneDrive for up to `ForcedSyncSettleMinutes` and reports. It uses the same decision rules as a normal cycle. It never uploads a file OneDrive has not synced (the only exception is the stall rescue), never overwrites a local file without a verified baseline hash, never downloads online-only files, never deletes on either side and never resolves `NeedsReview` items. It cannot make OneDrive download a file. It reports cloud changes OneDrive has not applied.
 
@@ -76,7 +80,7 @@ The product runs in the logged-on Windows session. The server account must stay 
 
 ## Pausing sync
 
-An operator pause (the dashboard **Tạm dừng đồng bộ** button) stays until someone presses **Tiếp tục đồng bộ**. It survives updates. The monitor warns IT (`Library.Paused`) when it lasts over 60 minutes, and no forced sync runs during it: IT receives a `Failed` report, "No forced sync ran: sync is paused." A temporary pause from a manual action (resolve a file, sign in, verify write) ends by itself. If the process that paused sync has exited, the monitor resumes sync.
+An operator pause (the dashboard **Tạm dừng đồng bộ** button) stays until someone presses **Tiếp tục đồng bộ**. It survives updates. The monitor warns IT (`Library.Paused`) when it lasts over 60 minutes, and no forced sync runs during it: IT receives a `Failed` report, "No forced sync ran: sync is paused." A temporary pause from a manual action (resolve a file, sign in, verify write) ends by itself. If the process that paused sync has exited, the monitor resumes sync. A temporary pause (dashboard action, installer, updater) during a forced sync ends that run `Incomplete` with a summary saying it was paused, and does not use up the day: when the pause lifts before the run's original deadline, the supervisor starts a continuation run `<RunId>-2` (then `-3`), Trigger `Resume`, with the same deadline.
 
 ## Alerts
 

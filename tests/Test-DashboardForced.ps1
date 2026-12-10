@@ -21,7 +21,8 @@ function Read-Json([string]$Path){[IO.File]::ReadAllText($Path,[Text.Encoding]::
 $testKey='HKCU:\Software\OdsmDashboardTest-'+[guid]::NewGuid().ToString('N')
 $helperText=[IO.File]::ReadAllText((Join-Path $SourceRoot 'Manage-OneDriveSyncMonitorUi.ps1'))
 foreach($pair in @(@("`$runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'","`$runKey='$testKey'"),
-                   @("'Local\OneDriveMultiLibrarySync-'","'Local\OdsmDashboardTestSupervisor-'"))){
+                   @("'Local\OneDriveMultiLibrarySync-'","'Local\OdsmDashboardTestSupervisor-'"),
+                   @("'Local\OneDriveSyncMonitorSettings-'","'Local\OdsmDashboardTestSettings-'"))){
     Assert (([regex]::Matches($helperText,[regex]::Escape($pair[0]))).Count -eq 1) "Cannot sandbox the helper: $($pair[0]) not found once."
     $helperText=$helperText.Replace($pair[0],$pair[1])
 }
@@ -40,6 +41,10 @@ if(`$Enable){Remove-Item -LiteralPath `$stop -ErrorAction SilentlyContinue}
 "@ | Set-Content -LiteralPath (Join-Path $appRoot 'MultiLibrarySync.ps1') -Encoding ASCII
 'param([switch]$Serve) if($Serve){Start-Sleep -Seconds 120}' | Set-Content -LiteralPath (Join-Path $appRoot 'OneDriveSyncMonitor.ps1') -Encoding ASCII
 Write-Json (Join-Path $appRoot 'config.json') ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15'})
+# Today's 06:15 run is handled (as the supervisor's first start after the due time records it),
+# so a missing forced record does not make the headline depend on the time the test runs.
+$vietnamToday=[TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow,[TimeZoneInfo]::FindSystemTimeZoneById('SE Asia Standard Time')).ToString('yyyyMMdd')
+Write-Json (Join-Path $libraries 'forced-sync-schedule.json') @{LastScheduledRunId="$vietnamToday-0615"}
 Write-Json (Join-Path $appRoot 'version.json') @{version='1.8.0'}
 $libraryId='0123456789abcdef01234567'
 New-Item -ItemType Directory -Force -Path (Join-Path $libraries $libraryId) | Out-Null
@@ -119,6 +124,12 @@ try {
     $busy=Invoke-Helper ($resolve+@('-ConfirmDirection','CloudToLocal'))
     Assert ($busy.Code -ne 0 -and $busy.Text -like '*Sync is busy: a forced sync is running*') "A manual action was not refused during a forced sync: $($busy.Text)"
     Assert (-not (Test-Path -LiteralPath (Join-Path $libraries 'supervisor.stop')) -and -not (Test-Path -LiteralPath $syncLog)) 'A refused action still paused sync.'
+    # A record that says Running, live or with a stale heartbeat, refuses a new forced sync request.
+    foreach($heartbeatMinutes in 0,20){
+        Write-Forced (New-Run 'Running' $heartbeatMinutes)
+        $refused=Invoke-Helper @('-Action','ForceSyncNow')
+        Assert ($refused.Code -ne 0 -and $refused.Text -like '*A forced sync is already running*' -and -not (Test-Path -LiteralPath $request)) "ForceSyncNow was accepted while the record says Running ($heartbeatMinutes min): $($refused.Text)"
+    }
     Remove-Item -LiteralPath (Join-Path $libraries 'forced-sync.json')
 
     # ---- Helper: settings through the preference mechanism, under the settings lock ----
@@ -127,11 +138,18 @@ try {
     Assert ((Invoke-Helper @('-Action','SetPreference','-Name','ForcedSync','-Value','false')).Code -eq 0 -and (Read-Json $config).ForcedSyncEnabled -eq $false) 'ForcedSyncEnabled was not saved.'
     $badTime=Invoke-Helper @('-Action','SetPreference','-Name','ForcedSyncTime','-Value','25:00')
     Assert ($badTime.Code -ne 0 -and (Read-Json $config).ForcedSyncTime -eq '06:30') 'An invalid time was saved.'
-    $settingsLock=[Threading.Mutex]::new($false,'Local\OneDriveSyncMonitorSettings-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
-    [void]$settingsLock.WaitOne()
+    # The sandboxed helper's own settings mutex: a real settings save on this machine cannot block the test.
+    $settingsLock=[Threading.Mutex]::new($false,'Local\OdsmDashboardTestSettings-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    Assert ($settingsLock.WaitOne(10000)) 'The test settings mutex is held by another process.'
     try { $locked=Invoke-Helper @('-Action','SetPreference','-Name','ForcedSync','-Value','true') }
     finally { $settingsLock.ReleaseMutex(); $settingsLock.Dispose() }
     Assert ($locked.Code -ne 0 -and $locked.Text -like '*Another settings change*' -and (Read-Json $config).ForcedSyncEnabled -eq $false) 'A settings write ran without the settings lock.'
+    # config.json is replaced in place (File.Replace), never deleted then moved, so a reader never
+    # finds it missing. File.Replace keeps the old file's named streams; delete-then-move loses them.
+    Set-Content -LiteralPath $config -Stream 'replace-probe' -Value 'kept'
+    Assert ((Invoke-Helper @('-Action','SetPreference','-Name','ForcedSync','-Value','true')).Code -eq 0 -and (Read-Json $config).ForcedSyncEnabled -eq $true) 'ForcedSyncEnabled was not saved.'
+    $probe=Get-Content -LiteralPath $config -Stream 'replace-probe' -ErrorAction SilentlyContinue
+    Assert ($probe -eq 'kept' -and @(Get-ChildItem -LiteralPath $appRoot -Filter '*.tmp').Count -eq 0) 'config.json was deleted and re-created instead of replaced in place.'
     Write-Json $config ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15'})
 
     # ---- Helper functions: stop-file ownership and forced-sync freshness --------------
@@ -249,6 +267,10 @@ public static class ForcedHooks {
         Assert ($arguments -like "* -ConfirmDirection $($pair[1]) -OwnerProcessId $PID") "Wrong request for $($pair[0]): $arguments"
     }
 
+    # The helper's refusal of a second forced sync reaches the operator in Vietnamese.
+    $helperError=$type.GetMethod('HelperError',$static).Invoke($null,@("Manage-OneDriveSyncMonitorUi.ps1 : $($refused.Text)"))
+    Assert ($helperError -like ((V '\u0110\u1ed3ng b\u1ed9 \u00e9p bu\u1ed9c \u0111ang ch\u1ea1y')+'*')) "ForceSyncNow refusal not translated: $helperError"
+
     # ---- Dashboard -----------------------------------------------------------------------
     $statusPath=Join-Path $libraries 'status.json'
     function Write-Libraries($Rows){Write-Json $statusPath @{Libraries=$Rows}}
@@ -263,12 +285,12 @@ public static class ForcedHooks {
         $answer=$true
         $asked=New-Object Collections.Generic.List[string]
         $type.GetField('askHook',$instance).SetValue($form,[Func[string,bool]]{param($text) $asked.Add($text); $answer})
-        $refreshRunning=$type.GetField('refreshRunning',$instance); $refreshAgain=$type.GetField('refreshAgain',$instance)
+        $refreshRunning=$type.GetField('refreshRunning',$instance); $refreshAgain=$type.GetField('refreshAgain',$instance); $stateLoading=$type.GetField('stateLoading',$instance)
         function Sync-Dashboard {
             $form.RefreshData()
             $watch=[Diagnostics.Stopwatch]::StartNew()
             do { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 }
-            while(($refreshRunning.GetValue($form) -or $refreshAgain.GetValue($form)) -and $watch.Elapsed.TotalSeconds -lt 30)
+            while(($refreshRunning.GetValue($form) -or $refreshAgain.GetValue($form) -or $stateLoading.GetValue($form)) -and $watch.Elapsed.TotalSeconds -lt 30)
             [Windows.Forms.Application]::DoEvents()
         }
         function Wait-Until([scriptblock]$Condition,[string]$Message){
@@ -322,6 +344,12 @@ public static class ForcedHooks {
         $incomplete.Libraries[0].CloudNotApplied=3; $incomplete.Libraries[0].NotAppliedPaths=@('Projects\A\plan.dwg','Projects\B\x.pdf'); $incomplete.Libraries[0].Failed=2
         Write-Forced $incomplete; Sync-Dashboard
         Assert ($title.Text -like ('*'+(V 'Ch\u01b0a ho\u00e0n t\u1ea5t')+'*') -and $title.ForeColor.ToArgb() -eq $warn -and $headline.ForeColor.ToArgb() -eq $headAttention) "Incomplete: $($title.Text) / $($headline.Text)"
+        # Cloud changes older than 24 hours no longer hold a run Incomplete, but are shown (contract 7).
+        $stale=New-Run 'Completed'; $stale.Libraries[0].StaleAwaiting=7; $stale.Libraries[0].NotAppliedPaths=@('Projects\Old\a.dwg')
+        Write-Forced $stale; Sync-Dashboard
+        Assert ($libraryLine.Text -like ('*7 '+(V 'thay \u0111\u1ed5i tr\u00ean cloud qu\u00e1 24 gi\u1edd ch\u01b0a v\u1ec1 m\u00e1y')+'*') -and $libraryLine.ForeColor.ToArgb() -eq $warn) "StaleAwaiting not shown: $($libraryLine.Text)"
+        Assert (($form.GetType().GetField('forcedTips',$instance).GetValue($form)).GetToolTip($libraryLine) -like '*Projects\Old\a.dwg*') 'Stale awaiting paths not listed.'
+        Write-Forced $incomplete; Sync-Dashboard
         Assert ($libraryLine.Text -like ('*'+(V 'Thay \u0111\u1ed5i tr\u00ean cloud OneDrive ch\u01b0a t\u1ea3i v\u1ec1: 3')+'*') -and $libraryLine.Text -like '* 2*') "CloudNotApplied/Failed not shown: $($libraryLine.Text)"
         Assert (($form.GetType().GetField('forcedTips',$instance).GetValue($form)).GetToolTip($libraryLine) -like '*Projects\A\plan.dwg*Projects\B\x.pdf*') 'NotAppliedPaths not listed.'
         $failed=New-Run 'Failed'; $failed.Summary='missed'; Write-Forced $failed; Sync-Dashboard
@@ -338,13 +366,28 @@ public static class ForcedHooks {
         Write-Forced (New-Run 'Completed')
         Write-Json $config ([ordered]@{ForcedSyncEnabled=$false}); Sync-Dashboard
         Assert ($next.Text -like ('*'+(V '\u0111ang t\u1eaft')) -and $next.ForeColor.ToArgb() -eq $warn) "Disabled schedule: $($next.Text)"
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "A schedule turned off on purpose changed the headline: $($headline.Text)"
         Write-Json $config ([ordered]@{ForcedSyncTime='25:99'}); Sync-Dashboard
-        Assert ($next.Text -like "*$unknown*" -and $next.ForeColor.ToArgb() -eq $warn) "Invalid time: $($next.Text)"
+        Assert ($next.Text -like "*$unknown*" -and $next.ForeColor.ToArgb() -eq $warn -and $headline.ForeColor.ToArgb() -eq $headAttention) "Invalid time: $($next.Text) / $($headline.Text)"
         Write-Json $config ([ordered]@{ForcedSyncTime='00:00';ForcedSyncTimeZone='UTC'}); Sync-Dashboard
         Assert ($next.Text -like ((V 'L\u1ea7n t\u1edbi: ')+[DateTime]::UtcNow.Date.AddDays(1).ToString('dd/MM')+' 00:00*') -and $next.ForeColor.ToArgb() -ne $warn) "Next run after today's run: $($next.Text)"
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "Today's run done, but the headline is not green: $($headline.Text)"
         Remove-Item -LiteralPath (Join-Path $libraries 'forced-sync.json')
         Write-Json $config ([ordered]@{ForcedSyncTime='00:00';ForcedSyncTimeZone='UTC';ForcedSyncCatchUpHours=0}); Sync-Dashboard
         Assert ($next.Text -like ((V 'H\u00f4m nay ch\u01b0a ch\u1ea1y')+'*') -and $next.ForeColor.ToArgb() -eq $warn) "Missed run: $($next.Text)"
+        $lateHeadline=V '\u0110\u1ed3ng b\u1ed9 \u00e9p bu\u1ed9c h\u00f4m nay ch\u01b0a ch\u1ea1y \u0111\u00fang l\u1ecbch'
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention -and $headline.Text -like "$lateHeadline*") "A missed forced run left the headline: $($headline.Text)"
+        # Due a minute ago, catch-up window open: the supervisor must start it within 3 hours (contract 4).
+        $dueUtc=[DateTime]::UtcNow.AddMinutes(-1)
+        if($dueUtc.Date -eq [DateTime]::UtcNow.Date){
+            Write-Json $config ([ordered]@{ForcedSyncTime=$dueUtc.ToString('HH:mm');ForcedSyncTimeZone='UTC'}); Sync-Dashboard
+            Assert ($next.Text -like ('*'+(V 'ph\u1ea3i b\u1eaft \u0111\u1ea7u tr\u01b0\u1edbc ')+$dueUtc.AddHours(3).ToString('HH:mm')+'*') -and $next.ForeColor.ToArgb() -eq $warn -and $headline.Text -like "$lateHeadline*") "Run due, not started: $($next.Text) / $($headline.Text)"
+        }
+        # The supervisor's first start after the due time marks the day handled without a run: not missed.
+        Write-Json (Join-Path $libraries 'forced-sync-schedule.json') @{LastScheduledRunId=([DateTime]::UtcNow.ToString('yyyyMMdd')+'-0000')}
+        Write-Json $config ([ordered]@{ForcedSyncTime='00:00';ForcedSyncTimeZone='UTC';ForcedSyncCatchUpHours=0}); Sync-Dashboard
+        Assert ($next.ForeColor.ToArgb() -ne $warn -and $headline.ForeColor.ToArgb() -eq $headGood) "A day the supervisor skipped was shown as missed: $($next.Text) / $($headline.Text)"
+        Write-Json (Join-Path $libraries 'forced-sync-schedule.json') @{LastScheduledRunId="$vietnamToday-0615"}
         Write-Json $config ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15'})
 
         # Update state.
@@ -410,6 +453,37 @@ public static class ForcedHooks {
         Write-Json $statusPath @{Libraries=@{Id='x'}}; Sync-Dashboard
         Assert ($headline.ForeColor.ToArgb() -ne $headGood) 'An object where the list should be was green.'
 
+        # A status.json that stays unreadable, or is old, does not keep the last (green) headline;
+        # one torn read while the supervisor writes does.
+        Write-Libraries @((New-Library 'Monitoring')); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "Healthy library: $($headline.Text)"
+        $torn='{"Libraries":[{"Id":"'+$libraryId+'","Status":"Blocked"'
+        [IO.File]::WriteAllText($statusPath,$torn); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "One torn status.json read changed the headline: $($headline.Text)"
+        Sync-Dashboard; Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention -and $headline.Text -like '*status.json*') "status.json unreadable three times in a row: $($headline.Text)"
+        Write-Libraries @((New-Library 'Monitoring')); Sync-Dashboard
+        [IO.File]::WriteAllText($statusPath,$torn); (Get-Item -LiteralPath $statusPath).LastWriteTimeUtc=[DateTime]::UtcNow.AddHours(-3); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention) "An unreadable status.json 3 hours old kept the headline: $($headline.Text)"
+        Write-Libraries @((New-Library 'Monitoring')); Sync-Dashboard
+
+        # The monitor's state.json: Critical is red with its message; Warning, or no update for
+        # 5 minutes, is amber; a half-written file keeps the last good one.
+        $monitorState=Join-Path $appRoot 'state.json'
+        $critical=@{Status='Critical';Issues=@(@{Code='Process.Stopped';Severity='Critical';Message='OneDrive.exe is not running.'})}
+        Write-Json $monitorState $critical; Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headBad -and $headline.Text -like '*OneDrive.exe is not running.*') "Monitor Critical: $($headline.Text)"
+        [IO.File]::WriteAllText($monitorState,'{"Status":"Heal'); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headBad) "A half-written monitor state.json dropped the Critical issue: $($headline.Text)"
+        Write-Json $monitorState @{Status='Warning';Issues=@(@{Code='Account.DiagnosticsStale';Severity='Warning';Message='OneDrive diagnostics have not changed for 45 minutes.'})}; Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention -and $headline.Text -like '*diagnostics have not changed*') "Monitor Warning: $($headline.Text)"
+        Write-Json $monitorState @{Status='Healthy';Issues=@()}; Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "Healthy monitor: $($headline.Text)"
+        Write-Json $monitorState $critical; (Get-Item -LiteralPath $monitorState).LastWriteTimeUtc=[DateTime]::UtcNow.AddMinutes(-10); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention) "Monitor state.json 10 minutes old: $($headline.Text)"
+        Remove-Item -LiteralPath $monitorState; Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headGood) "No monitor state.json: $($headline.Text)"
+
         # The pause button follows the stop file, not the process.
         Write-Libraries @((New-Library 'Monitoring'))
         $pauseButton=& $field 'pauseButton'
@@ -437,6 +511,17 @@ public static class ForcedHooks {
         $handoff.Value=55
         $tabs.SelectedIndex=0; Sync-Dashboard; $tabs.SelectedTab=$settingsTab; Sync-Dashboard
         Assert ($handoff.Value -eq 10) 'Re-entering the settings tab did not reload the saved values.'
+        # An unreadable config.json fills no inputs with defaults and allows no save; every
+        # refresh reads it again.
+        Write-Json $config ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15';HandoffMinutes=33})
+        $tabs.SelectedIndex=0; Sync-Dashboard
+        [IO.File]::WriteAllText($config,'{"HandoffMin')
+        $tabs.SelectedTab=$settingsTab; Sync-Dashboard
+        $writers=& $field 'configWriters'
+        Assert ($writers.Count -eq 7 -and @($writers | Where-Object {$_.Enabled}).Count -eq 0) 'Save buttons enabled while config.json cannot be read.'
+        Write-Json $config ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15';HandoffMinutes=33}); Sync-Dashboard
+        Assert ($handoff.Value -eq 33 -and @($writers | Where-Object {-not $_.Enabled}).Count -eq 0) "Settings not loaded once config.json could be read again: $($handoff.Value)"
+        Write-Json $config ([ordered]@{NotifyItEmailEnabled=$true;ForcedSyncTime='06:15'})
 
         # The log tab reads only the end of a large log.
         $log=Join-Path $appRoot 'cloud-backup.log'
@@ -450,7 +535,7 @@ public static class ForcedHooks {
     'PANEL (Running):'; $dumpRunning; ''
     'PANEL (Completed):'; $dumpCompleted; ''
     'PANEL (absent forced-sync.json):'; $dumpAbsent; ''
-    'PASS: ForceSyncNow/UpdateNow (request files, idempotent, no pause, paused/not-running/running messages), direction guard, forced-sync refusal, settings lock and schedule preferences, interactive stop-file ownership, forced-run freshness, tray exit refusal and owned-pause resume, forced panel (absent, running, lost, completed, half-written, incomplete, failed, unknown values, not-applied paths), next run, update state, buttons, headline for every published library status, pause button, settings inputs, log tail (Desktop).'
+    'PASS: ForceSyncNow/UpdateNow (request files, idempotent, no pause, paused/not-running/running messages), direction guard, forced-sync refusal, settings lock and schedule preferences, interactive stop-file ownership, forced-run freshness, tray exit refusal and owned-pause resume, forced panel (absent, running, lost, completed, half-written, incomplete, failed, unknown values, not-applied paths), next run, update state, buttons, headline for every published library status, unreadable or old status.json, monitor state.json (Critical, Warning, silent, half-written), late/missed/skipped forced run in the headline, StaleAwaiting, ForceSyncNow refused while Running, config.json replaced in place, pause button, settings inputs and saves held while config.json is unreadable, log tail (Desktop).'
 } finally {
     $env:LOCALAPPDATA=$realLocalAppData
     foreach($process in $served){ try { $process.Kill() } catch {} }

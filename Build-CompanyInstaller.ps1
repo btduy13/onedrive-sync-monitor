@@ -21,8 +21,13 @@ $payload = @('OneClick-Setup.cmd','OneClick-Setup.ps1','OneClick-Uninstall.cmd',
     'Register-CompanyBackupCredential.ps1',
     'README-CompanyInstaller.md','README-MultiLibrary.md')
 foreach ($name in $payload) {
+    # The tray is compiled from the current sources below, never copied: an exe left in the
+    # source folder can be any older build.
+    if ($name -eq 'OneDriveSyncMonitorTray.exe') { continue }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $stage $name) -ErrorAction Stop
 }
+& (Join-Path $PSScriptRoot 'Build-TrayApp.ps1') -OutputPath (Join-Path $stage 'OneDriveSyncMonitorTray.exe') | Out-Null
+if (-not (Test-Path -LiteralPath (Join-Path $stage 'OneDriveSyncMonitorTray.exe') -PathType Leaf)) { throw 'The tray app was not built.' }
 $dependencyRoot = Join-Path $stage 'dependency'
 $moduleRoot = Join-Path $dependencyRoot 'Microsoft.Graph.Authentication'
 New-Item -ItemType Directory -Path $moduleRoot -Force | Out-Null
