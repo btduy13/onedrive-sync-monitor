@@ -763,7 +763,7 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     Assert ((Read-TestRecord $env13).RunId -eq $paused.RunId) 'A continuation started while sync was still paused.'
     $runs = New-Object 'System.Collections.Generic.List[object]'
     foreach ($round in 2, 3) {
-        Remove-Item -LiteralPath $stopFile
+        Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue   # absent when no continuation ran
         $script:Now = $script:Now.AddMinutes(5)
         Invoke-LibraryForcedSyncCheck -Mappings $env13.Mappings -Root $env13.Root
         $runs.Add((Read-TestRecord $env13))
