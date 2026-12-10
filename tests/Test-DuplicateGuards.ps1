@@ -1,7 +1,15 @@
 param([string]$SourceRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
+# Logs and data go to a temporary folder, never to the real OneDriveSyncMonitor folder: a
+# refused conflict copy is logged. Fixtures use a neutral machine name.
+$guardRoot = Join-Path $env:TEMP ('OdsmDuplicateGuards-' + [guid]::NewGuid().ToString('N'))
+$realMonitorFolder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OneDriveSyncMonitor'
+$env:LOCALAPPDATA = Join-Path $guardRoot 'localappdata'
+$env:COMPUTERNAME = 'PC01'
 . (Join-Path $SourceRoot 'MultiLibrarySync.ps1') -LoadFunctionsOnly
+if ((Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor') -ieq $realMonitorFolder -or $DataRoot.StartsWith($realMonitorFolder, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to run: the test points at the real OneDriveSyncMonitor folder.' }
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+try {
 
 # Shared stubs for the hand-off decision: one local file that OneDrive has not synced for an hour.
 function Use-UnsyncedFile([long]$CloudState = 0) {
@@ -47,6 +55,7 @@ function New-HandoffState([string]$Path) {
     function Test-LibraryOneDriveStall { return $true }
     $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10
     Assert ($decision.Action -eq 'Proceed') 'Stalled OneDrive no longer gets a rescue upload.'
+    Assert ($decision.AllowCreate) 'The stall rescue may not create the cloud file.'
 }
 # 4. A conflict copy OneDrive has not synced is never uploaded here, even during a stall.
 & {
@@ -61,6 +70,7 @@ function New-HandoffState([string]$Path) {
     function Test-LibraryOneDriveStall { return $false }
     $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState ('docs\a-' + $env:COMPUTERNAME + '.txt')) -Path ('docs\a-' + $env:COMPUTERNAME + '.txt') -Minutes 10
     Assert ($decision.Action -eq 'Proceed' -and $decision.Reason -eq 'in sync') 'In-sync conflict copy could not be verified.'
+    Assert (-not $decision.AllowCreate -and $decision.DeferMissing) 'An in-sync file may create a missing cloud copy.'
 }
 # 6. The transfer worker refuses to create a conflict copy in the cloud.
 & {
@@ -115,4 +125,30 @@ try {
     }
 }
 finally { Remove-Item -LiteralPath $testFile -Force -ErrorAction SilentlyContinue }
-'PASS: 7 duplicate-file guard scenarios (no live data changed).'
+# 8. A stall signal is ignored for 30 minutes after the OneDrive client started (it is catching
+#    up), so a fresh start cannot turn every file unsynced for 10 minutes into a rescue upload.
+& {
+    Use-UnsyncedFile
+    $DataRoot = Join-Path $guardRoot 'stall'
+    New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
+    try {
+        $signal = Join-Path $DataRoot 'onedrive-stall.json'
+        [IO.File]::WriteAllText($signal, '{}')
+        $now = [DateTime]::UtcNow
+        function Get-LibraryOneDriveStartedUtc { return $script:oneDriveStarted }
+        $script:oneDriveStarted = $now.AddMinutes(-5)
+        Assert (-not (Test-LibraryOneDriveStall -NowUtc $now)) 'A stall signal counted 5 minutes after OneDrive started.'
+        $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10 -NowUtc $now
+        Assert ($decision.Action -eq 'Wait' -and -not $decision.AllowCreate) 'OneDrive catching up after its start got a rescue upload.'
+        $script:oneDriveStarted = $now.AddMinutes(-31)
+        $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10 -NowUtc $now
+        Assert ($decision.Action -eq 'Proceed' -and $decision.AllowCreate) 'A stall 31 minutes after OneDrive started got no rescue.'
+        $script:oneDriveStarted = $null
+        Assert (Test-LibraryOneDriveStall -NowUtc $now) 'A stall signal while OneDrive is not running was ignored.'
+        (Get-Item -LiteralPath $signal).LastWriteTimeUtc = $now.AddMinutes(-6)
+        Assert (-not (Test-LibraryOneDriveStall -NowUtc $now)) 'A stall signal older than 5 minutes was counted.'
+    } finally { Remove-Item -LiteralPath $DataRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+}
+finally { Remove-Item -LiteralPath $guardRoot -Recurse -Force -ErrorAction SilentlyContinue }
+'PASS: 8 duplicate-file guard scenarios (no live data changed).'
