@@ -376,6 +376,19 @@ try {
 
         $created = Invoke-CloudPathRepair -Config $config -RelativePath 'docs\local.txt' -DeferMissingRemote -AutoCreateIfRemoteMissing -NoStateSave
         Assert ($script:sent -eq 1 -and $created.Action -eq '') 'AutoCreateIfRemoteMissing no longer takes precedence over -DeferMissingRemote.'
+
+        # A5. A tracked file whose cloud copy was deleted or renamed waits for OneDrive too, and
+        # keeps its baseline; without the switch it goes to review. It is never uploaded.
+        [IO.File]::WriteAllText((Join-Path $root 'docs\tracked.txt'), 'tracked here')
+        $known = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature (Get-Item -LiteralPath (Join-Path $root 'docs\tracked.txt'))) -RemoteItem ([pscustomobject]@{ id = 'i1'; eTag = 'e1' }) -ContentHash 'H'
+        $script:sent = 0; $script:saved = 0
+        foreach ($create in @($false, $true)) {
+            $waiting = Invoke-CloudPathRepair -Config $config -RelativePath 'docs\tracked.txt' -DeferMissingRemote -AutoCreateIfRemoteMissing:$create -NoStateSave -KnownEntry $known
+            Assert ($waiting.Action -eq 'WaitingForOneDrive' -and $waiting.Failed -eq 0 -and $waiting.Pushed -eq 0 -and $waiting.FileTracked -and [object]::ReferenceEquals($waiting.FileEntry, $known)) "Tracked file, cloud copy missing (AutoCreate $create): $($waiting | ConvertTo-Json -Compress -Depth 3)"
+        }
+        $review = Invoke-CloudPathRepair -Config $config -RelativePath 'docs\tracked.txt' -NoStateSave -KnownEntry $known
+        Assert ($review.Failed -eq 1 -and (Test-LibraryReviewRequired ([string]$review.Errors[0])) -and [string]$review.Errors[0] -match 'deleted independently') "Tracked file without the switch: $($review | ConvertTo-Json -Compress -Depth 3)"
+        Assert ($script:sent -eq 0 -and $script:saved -eq 0) 'A tracked file whose cloud copy is gone was uploaded or saved.'
     }
     $scenarios++
 
@@ -698,6 +711,17 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         Assert ($kept.Count -eq 1 -and [IO.File]::ReadAllText($kept[0].FullName) -eq 'old-a') 'The previous local file did not reach the recovery folder.'
         Assert ([IO.File]::ReadAllText((Join-Path $pullRoot 'docs\after.txt')) -eq 'cloud' -and @(Get-WorkFiles).Count -eq 0 -and @(Get-JournalEntries).Count -eq 0) 'Repair after the final rename left the library unsettled.'
 
+        # A8. Killed after the final rename, then the file was deleted (by a user, or by OneDrive
+        # applying a cloud deletion) before the repair: the previous copy goes to the recovery
+        # folder and the deleted file is not brought back.
+        [IO.File]::WriteAllText((Join-Path $pullRoot 'docs\gone-after.txt'), 'old-g')
+        Invoke-InterruptedPull -Mode AfterReplace -Paths @('docs\gone-after.txt')
+        [IO.File]::Delete((Join-Path $pullRoot 'docs\gone-after.txt'))
+        Assert-Counts (Repair-CloudInterruptedPulls -Config $config -DataFolder $dataFolder) 'Settled=1 PartialsDeleted=0 Restored=0 MovedToRecovery=1 Running=0 Kept=0' 'Deleted after the final rename'
+        Assert (-not [IO.File]::Exists((Join-Path $pullRoot 'docs\gone-after.txt'))) 'A file deleted after its pull finished was brought back (A8).'
+        $kept = @(Get-ChildItem -LiteralPath $recovery -Recurse -File | Where-Object { $_.Name -eq 'gone-after.txt' })
+        Assert ($kept.Count -eq 1 -and [IO.File]::ReadAllText($kept[0].FullName) -eq 'old-g' -and @(Get-WorkFiles).Count -eq 0 -and @(Get-JournalEntries).Count -eq 0) 'The previous copy of a deleted file did not reach the recovery folder.'
+
         # A pull of a running process is left alone; an entry naming other files is kept for
         # review; an entry of another library is not this library's to settle.
         $livePartial = Join-Path $docs ('.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial')
@@ -791,6 +815,29 @@ $null = Invoke-CloudPullFile -Config @{ SourceRoot = $Root; DriveId = 'd' } -Rel
         $state = New-TestDrainState 60
         try { $null = Get-CloudRemoteChangedPaths -Config $feedConfig -State $state -Drain } catch { }
         Assert ($script:saves -eq 1 -and $state.RemoteDeltaNextLink -eq 'https://feed.invalid/page/5' -and (Test-SameSet $state.PendingPaths (Get-ExpectedChanges 20))) 'A failing drain did not keep the pages read before the failure.'
+    }
+    $scenarios++
+
+    # A3. The caller's BeforeCursorSave runs before every save of the cursor (each checkpoint, the
+    # failure save and the final save), so what the caller keeps from the sink is on disk first.
+    # When it fails, the cursor is not saved.
+    & {
+        . $feedStubs
+        $script:order = New-Object 'System.Collections.Generic.List[string]'
+        function Save-CloudState { param($State, $Path) $script:order.Add('state ' + [string]$State.RemoteDeltaNextLink) }
+        $script:feed = New-TestFeed 4
+        $null = Get-CloudRemoteChangedPaths -Config $feedConfig -State (New-TestDrainState 20) -Drain -CheckpointSeconds 0 -BeforeCursorSave { $script:order.Add('caller') }
+        Assert (($script:order -join ',') -eq 'caller,state https://feed.invalid/page/2,caller,state https://feed.invalid/page/3,caller,state https://feed.invalid/page/4,caller,state ') "Drain saves: $($script:order -join ',')"
+        $script:order.Clear(); $script:failOnPage = 3
+        try { $null = Get-CloudRemoteChangedPaths -Config $feedConfig -State (New-TestDrainState 20) -Drain -CheckpointSeconds 0 -BeforeCursorSave { $script:order.Add('caller') } } catch { }
+        Assert (($script:order -join ',') -eq 'caller,state https://feed.invalid/page/2,caller,state https://feed.invalid/page/3,caller,state https://feed.invalid/page/3') "Failing drain saves: $($script:order -join ',')"
+        $script:order.Clear(); $script:failOnPage = 0
+        $failure = $null
+        try { $null = Get-CloudRemoteChangedPaths -Config $feedConfig -State (New-TestDrainState 20) -Drain -CheckpointSeconds 0 -BeforeCursorSave { throw 'disk full' } } catch { $failure = $_ }
+        Assert ($null -ne $failure -and $script:order.Count -eq 0) 'The cursor was saved although the caller could not save what it found.'
+        $script:order.Clear()
+        $null = Get-CloudRemoteChangedPaths -Config $feedConfig -State (New-TestDrainState 20) -MaxPages 1 -BeforeCursorSave { $script:order.Add('caller') }
+        Assert (($script:order -join ',') -eq 'caller,state https://feed.invalid/page/2') "One-page read saves: $($script:order -join ',')"
     }
     $scenarios++
 
