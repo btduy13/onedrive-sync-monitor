@@ -1,4 +1,24 @@
-# Shared, current-user instance cleanup for install and uninstall. Dot-source only.
+# Shared, current-user instance handling for install, update and uninstall. Dot-source only.
+#
+# An update records the previous program files and what was running in <install>\.previous\journal.json,
+# so this version or the next one can undo a failed or interrupted update. Keep this shape stable:
+#   Phase      Backed | Stopping | Copying | Installed | RollingBack
+#   Version    version.json of the backed-up files
+#   Files      { <program file>: <SHA-256>, or null when the file did not exist }
+#   Instances  what ran before the update (Get-OneDriveMonitorInstances), from Stopping on
+
+function Get-OneDriveMonitorProgramFiles {
+    # Everything the installer copies, in copy order. This helper goes first, so an installed updater
+    # never finds an older helper beside it. version.json goes last, so a crash mid-copy still reports
+    # the old version and the monitor asks for the update again, whose installer undoes the copy first.
+    @('Manage-OneDriveSyncMonitorInstances.ps1', 'OneDriveSyncMonitor.ps1', 'Update-OneDriveSyncMonitor.ps1',
+        'Install-OneDriveSyncMonitor.ps1', 'Uninstall-OneDriveSyncMonitor.ps1', 'OneDriveCloudBackup.ps1',
+        'MultiLibrarySync.ps1', 'Find-CompanyBackupSource.ps1', 'Manage-OneDriveSyncMonitorUi.ps1',
+        'New-CloudBackupCertificate.ps1', 'Setup-MultiLibrarySync.ps1', 'Setup-MultiLibrarySync.cmd',
+        'OneClick-Setup.ps1', 'OneClick-Setup.cmd', 'OneClick-Uninstall.cmd', 'OneDriveSyncMonitorTray.exe',
+        'version.json')
+}
+
 function Test-SafeMonitorInstallPath {
     param([string]$InstallPath)
     if ([string]::IsNullOrWhiteSpace($InstallPath) -or -not [IO.Path]::IsPathRooted($InstallPath)) { return $false }
@@ -48,76 +68,137 @@ function Test-MonitorStartupCommand {
     catch { return $false }
 }
 
-function Stop-OneDriveMonitorInstances {
+function Get-OwnedScriptProcesses {
+    param([Parameter(Mandatory = $true)][string[]]$ScriptPath)
+    @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop | Where-Object {
+        $commandLine = [string]$_.CommandLine
+        @($ScriptPath | Where-Object { Test-MonitorScriptCommand -CommandLine $commandLine -ScriptPath $_ }).Count -gt 0
+    })
+}
+
+function Get-OwnedTrayProcesses {
     param([Parameter(Mandatory = $true)][string]$InstallPath)
-    if (-not (Test-SafeMonitorInstallPath -InstallPath $InstallPath)) {
-        throw 'Refusing to clean instances outside the current-user LOCALAPPDATA install folder.'
+    $tray = Join-Path $InstallPath 'OneDriveSyncMonitorTray.exe'
+    @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue | Where-Object {
+        try { [IO.Path]::GetFullPath($_.Path) -ieq $tray } catch { $false }
+    })
+}
+
+function Get-OwnedMonitorTask {
+    param([Parameter(Mandatory = $true)][string]$InstallPath)
+    $taskName = 'OneDrive Sync Monitor'
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if (-not $task) { return $null }
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $taskUser = [string]$task.Principal.UserId
+    $taskOwned = $false
+    if ($taskUser) {
+        try {
+            $taskSid = if ($taskUser -match '^S-1-') { $taskUser } else {
+                ([Security.Principal.NTAccount]::new($taskUser)).Translate([Security.Principal.SecurityIdentifier]).Value
+            }
+            $taskOwned = $taskSid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        } catch { $taskOwned = $false }
     }
+    if (-not $taskOwned) { throw "Task '$taskName' belongs to '$taskUser', not '$currentUser'; refusing to change it." }
+    $monitor = Join-Path $InstallPath 'OneDriveSyncMonitor.ps1'
+    if (-not @($task.Actions | Where-Object { Test-MonitorScriptCommand -CommandLine ([string]$_.Arguments) -ScriptPath $monitor }).Count) {
+        throw "Task '$taskName' points elsewhere; refusing to change it."
+    }
+    return $task
+}
+
+function Read-OneDriveMonitorStopFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return [IO.File]::ReadAllText($Path) }
+    return $null
+}
+
+function Set-OneDriveMonitorStopFile {
+    # $Content $null removes the file. Untyped on purpose: [string] would turn $null into ''.
+    param([Parameter(Mandatory = $true)][string]$Path, $Content)
+    if ($null -eq $Content) {
+        if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    }
+    else { [IO.File]::WriteAllText($Path, [string]$Content) }
+}
+
+function Get-OneDriveMonitorInstances {
+    # What this install runs now. Throws, before anything changes, if the task or a startup entry
+    # belongs to another user or install.
+    param([Parameter(Mandatory = $true)][string]$InstallPath)
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $task = Get-OwnedMonitorTask -InstallPath $root
+    $values = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+    $run = [ordered]@{}
+    foreach ($entry in @(
+        @{ Name = 'OneDriveSyncMonitor'; Path = (Join-Path $root 'OneDriveSyncMonitor.ps1'); IsScript = $true },
+        @{ Name = 'OneDriveCloudBackup'; Path = (Join-Path $root 'OneDriveCloudBackup.ps1'); IsScript = $true },
+        @{ Name = 'OneDriveMultiLibrarySync'; Path = (Join-Path $root 'MultiLibrarySync.ps1'); IsScript = $true },
+        @{ Name = 'OneDriveSyncMonitorTray'; Path = (Join-Path $root 'OneDriveSyncMonitorTray.exe'); IsScript = $false }
+    )) {
+        $value = [string]$values.($entry.Name)
+        $run[$entry.Name] = $null
+        if (-not $value) { continue }
+        $owned = if ($entry.IsScript) { Test-MonitorScriptCommand -CommandLine $value -ScriptPath $entry.Path }
+            else { Test-MonitorStartupCommand -CommandLine $value -TargetPath $entry.Path }
+        if (-not $owned) { throw "Startup entry '$($entry.Name)' points elsewhere; refusing to change it." }
+        $run[$entry.Name] = $value
+    }
+    [pscustomobject]@{
+        TaskName = 'OneDrive Sync Monitor'
+        TaskPath = if ($task) { [string]$task.TaskPath } else { '\' }
+        TaskXml = if ($task) { [string](Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath) } else { $null }
+        Run = [pscustomobject]$run
+        SupervisorStop = Read-OneDriveMonitorStopFile -Path (Join-Path $root 'libraries\supervisor.stop')
+        BackupStop = Read-OneDriveMonitorStopFile -Path (Join-Path $root 'cloud-backup.stop')
+        TrayRunning = @(Get-OwnedTrayProcesses -InstallPath $root).Count -gt 0
+    }
+}
+
+function Test-SupervisorMutexFree {
+    # The supervisor owns this mutex from start to exit; the monitor probes it the same way.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $mutex = [Threading.Mutex]::new($false, $Name)
+    try {
+        $acquired = $false
+        try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if ($acquired) { $mutex.ReleaseMutex() }
+        return $acquired
+    }
+    finally { $mutex.Dispose() }
+}
+
+function Stop-OneDriveMonitorProcesses {
+    # Asks sync to stop and gives the supervisor time to finish its batch before anything is killed.
+    # A stop file that already exists (an operator or helper pause) is left exactly as it is.
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallPath,
+        [int]$SupervisorWaitSeconds = 180,
+        [string]$SupervisorMutexName = ('Local\OneDriveMultiLibrarySync-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    )
     $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
     $monitor = Join-Path $root 'OneDriveSyncMonitor.ps1'
     $backup = Join-Path $root 'OneDriveCloudBackup.ps1'
-    $tray = Join-Path $root 'OneDriveSyncMonitorTray.exe'
-    $taskName = 'OneDrive Sync Monitor'
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if ($task) {
-        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $taskUser = [string]$task.Principal.UserId
-        $taskOwned = $false
-        if ($taskUser) {
-            try {
-                $taskSid = if ($taskUser -match '^S-1-') { $taskUser } else {
-                    ([Security.Principal.NTAccount]::new($taskUser)).Translate([Security.Principal.SecurityIdentifier]).Value
-                }
-                $taskOwned = $taskSid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            } catch { $taskOwned = $false }
-        }
-        if (-not $taskOwned) {
-            throw "Task '$taskName' belongs to '$taskUser', not '$currentUser'; refusing to remove it."
-        }
-        $owned = @($task.Actions | Where-Object { Test-MonitorScriptCommand -CommandLine ([string]$_.Arguments) -ScriptPath $monitor }).Count -gt 0
-        if (-not $owned) { throw "Task '$taskName' points elsewhere; refusing to remove or replace it." }
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+    $supervisor = Join-Path $root 'MultiLibrarySync.ps1'
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return }
+    $backupStop = Join-Path $root 'cloud-backup.stop'
+    if (-not (Test-Path -LiteralPath $backupStop)) { Set-OneDriveMonitorStopFile -Path $backupStop -Content 'disabled' }
+    $supervisorStop = Join-Path $root 'libraries\supervisor.stop'
+    if ((Test-Path -LiteralPath (Join-Path $root 'libraries') -PathType Container) -and -not (Test-Path -LiteralPath $supervisorStop)) {
+        # Names this process, so the monitor resumes sync if this process dies before it does.
+        Set-OneDriveMonitorStopFile -Path $supervisorStop -Content ('interactive {0} {1}' -f $PID, [DateTime]::UtcNow.ToString('o'))
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($SupervisorWaitSeconds)
+    while ([DateTime]::UtcNow -lt $deadline -and @(Get-OwnedScriptProcesses -ScriptPath $supervisor).Count -and
+        -not (Test-SupervisorMutexFree -Name $SupervisorMutexName)) {
+        Start-Sleep -Milliseconds 500
     }
 
-    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    $backupWasEnabled = $false
-    $multiWasEnabled = $false
-    $removedStartup = [ordered]@{}
-    if (Test-Path -LiteralPath $runKey) {
-        $run = Get-ItemProperty -LiteralPath $runKey
-        foreach ($entry in @(
-            @{ Name = 'OneDriveSyncMonitor'; Path = $monitor; IsScript = $true },
-            @{ Name = 'OneDriveCloudBackup'; Path = $backup; IsScript = $true },
-            @{ Name = 'OneDriveMultiLibrarySync'; Path = (Join-Path $root 'MultiLibrarySync.ps1'); IsScript = $true },
-            @{ Name = 'OneDriveSyncMonitorTray'; Path = $tray; IsScript = $false }
-        )) {
-            $value = [string]$run.($entry.Name)
-            if (-not $value) { continue }
-            $owned = if ($entry.IsScript) {
-                Test-MonitorScriptCommand -CommandLine $value -ScriptPath $entry.Path
-            } else {
-                Test-MonitorStartupCommand -CommandLine $value -TargetPath $entry.Path
-            }
-            if (-not $owned) { throw "Startup entry '$($entry.Name)' points elsewhere; refusing to remove or replace it." }
-            if ($entry.Name -eq 'OneDriveCloudBackup') { $backupWasEnabled = $true }
-            if ($entry.Name -eq 'OneDriveMultiLibrarySync') { $multiWasEnabled = $true }
-            Remove-ItemProperty -LiteralPath $runKey -Name $entry.Name -ErrorAction Stop
-            $removedStartup[$entry.Name] = $value
-        }
-    }
-
-    $stopPath = Join-Path $root 'cloud-backup.stop'
-    if (Test-Path -LiteralPath $root -PathType Container) {
-        Set-Content -LiteralPath $stopPath -Value 'disabled' -Encoding ASCII
-        if(Test-Path -LiteralPath (Join-Path $root 'libraries')) { Set-Content -LiteralPath (Join-Path $root 'libraries\supervisor.stop') -Value 'disabled' -Encoding ASCII }
-    }
+    $task = Get-OwnedMonitorTask -InstallPath $root
+    if ($task) { Stop-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction SilentlyContinue }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $stopped = 0
-    $trayWasRunning = $false
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop)
-    foreach ($process in $processes) {
-        if (-not (Test-MonitorProcessIdentity -CommandLine ([string]$process.CommandLine) -MonitorPath $monitor -BackupPath $backup)) { continue }
+    foreach ($process in @(Get-OwnedScriptProcesses -ScriptPath $monitor, $backup, $supervisor)) {
         try { $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop }
         catch {
             if (-not (Test-MonitorProcessStillRunning -ProcessId ([int]$process.ProcessId) -MonitorPath $monitor -BackupPath $backup)) { continue }
@@ -125,86 +206,235 @@ function Stop-OneDriveMonitorInstances {
         }
         if ($owner.Sid -ne $currentSid) { continue }
         Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
-        $deadline = [DateTime]::UtcNow.AddSeconds(5)
-        while ([DateTime]::UtcNow -lt $deadline -and (Test-MonitorProcessStillRunning -ProcessId ([int]$process.ProcessId) -MonitorPath $monitor -BackupPath $backup)) {
+        $stopDeadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([DateTime]::UtcNow -lt $stopDeadline -and (Test-MonitorProcessStillRunning -ProcessId ([int]$process.ProcessId) -MonitorPath $monitor -BackupPath $backup)) {
             Start-Sleep -Milliseconds 200
         }
         if (Test-MonitorProcessStillRunning -ProcessId ([int]$process.ProcessId) -MonitorPath $monitor -BackupPath $backup) {
             throw "Owned process $($process.ProcessId) did not stop; refusing incomplete cleanup."
         }
-        $stopped++
     }
-    foreach ($process in @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue)) {
-        try {
-            if ([IO.Path]::GetFullPath($process.Path) -ieq $tray) {
-                Stop-Process -Id $process.Id -Force -ErrorAction Stop
-                $stopped++
-                $trayWasRunning = $true
-            }
-        }
-        catch { Write-Warning "Could not stop tray process $($process.Id): $($_.Exception.Message)" }
+    # The tray exe stays locked until the old tray has fully exited.
+    foreach ($process in @(Get-OwnedTrayProcesses -InstallPath $root)) {
+        Stop-Process -Id $process.Id -Force -ErrorAction Stop
+        if (-not $process.WaitForExit(10000)) { throw "Tray process $($process.Id) did not exit." }
     }
-    return [pscustomobject]@{
-        StoppedProcesses = $stopped; BackupWasEnabled = $backupWasEnabled; MultiWasEnabled = $multiWasEnabled; RemovedTask = [bool]$task
-        PreviousTask = $task; RemovedStartup = $removedStartup; TrayWasRunning = $trayWasRunning
+}
+
+function Stop-OneDriveMonitorInstances {
+    # Uninstall: stop everything this install runs, then remove its scheduled task and startup entries.
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [int]$SupervisorWaitSeconds = 180)
+    if (-not (Test-SafeMonitorInstallPath -InstallPath $InstallPath)) {
+        throw 'Refusing to clean instances outside the current-user LOCALAPPDATA install folder.'
+    }
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $instances = Get-OneDriveMonitorInstances -InstallPath $root
+    Stop-OneDriveMonitorProcesses -InstallPath $root -SupervisorWaitSeconds $SupervisorWaitSeconds
+    if ($instances.TaskXml) { Unregister-ScheduledTask -TaskName $instances.TaskName -TaskPath $instances.TaskPath -Confirm:$false -ErrorAction Stop }
+    foreach ($entry in $instances.Run.PSObject.Properties) {
+        if ($entry.Value) { Remove-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $entry.Name -ErrorAction Stop }
+    }
+}
+
+function Start-OneDriveMonitor {
+    # Ensures one monitor runs, and waits until it does. A task start is ignored by Task Scheduler
+    # while the task already runs, and the wait keeps a caller from starting a second copy.
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [int]$WaitSeconds = 30)
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $monitor = Join-Path $root 'OneDriveSyncMonitor.ps1'
+    $config = Join-Path $root 'config.json'
+    if (-not (Test-Path -LiteralPath $monitor -PathType Leaf) -or -not (Test-Path -LiteralPath $config -PathType Leaf)) { return }
+    if (@(Get-OwnedScriptProcesses -ScriptPath $monitor).Count) { return }
+    $task = Get-OwnedMonitorTask -InstallPath $root
+    if ($task) { Start-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop }
+    else {
+        # Where Task Scheduler is refused, the startup entry holds the monitor's command line.
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitor, $config
+        $entry = [string](Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).OneDriveSyncMonitor
+        $recorded = [regex]::Match($entry, '^"[^"]+"\s+(.+)$')
+        if ($recorded.Success -and (Test-MonitorScriptCommand -CommandLine $entry -ScriptPath $monitor)) { $arguments = $recorded.Groups[1].Value }
+        Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
+    while (-not @(Get-OwnedScriptProcesses -ScriptPath $monitor).Count) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "The monitor did not start within $WaitSeconds s." }
+        Start-Sleep -Milliseconds 500
     }
 }
 
 function Restore-OneDriveMonitorInstances {
-    # Best-effort undo of Stop-OneDriveMonitorInstances after a failed install or update,
-    # so a failure does not leave monitoring and sync switched off. Returns what failed.
-    param(
-        [Parameter(Mandatory = $true)][string]$InstallPath,
-        [Parameter(Mandatory = $true)]$Previous,
-        [switch]$SkipCloudRestart
-    )
+    # Converges on recorded instances: stop files, startup entries and scheduled task exactly as
+    # recorded, then whatever was on is running again. Safe to repeat. Returns what failed.
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [Parameter(Mandatory = $true)]$Instances)
     $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
-    $monitor = Join-Path $root 'OneDriveSyncMonitor.ps1'
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-    $failed = @()
+    $failures = @()
+    try {
+        Set-OneDriveMonitorStopFile -Path (Join-Path $root 'libraries\supervisor.stop') -Content $Instances.SupervisorStop
+        Set-OneDriveMonitorStopFile -Path (Join-Path $root 'cloud-backup.stop') -Content $Instances.BackupStop
+    }
+    catch { $failures += "stop files: $($_.Exception.Message)" }
+    try {
+        $current = Get-ItemProperty -LiteralPath $runKey -ErrorAction Stop
+        foreach ($entry in $Instances.Run.PSObject.Properties) {
+            $have = [string]$current.($entry.Name)
+            if ($null -eq $entry.Value) { if ($have) { Remove-ItemProperty -LiteralPath $runKey -Name $entry.Name -ErrorAction Stop } }
+            elseif ($have -cne $entry.Value) { Set-ItemProperty -LiteralPath $runKey -Name $entry.Name -Value $entry.Value -ErrorAction Stop }
+        }
+    }
+    catch { $failures += "startup entries: $($_.Exception.Message)" }
+    try {
+        if ($Instances.TaskXml) {
+            Register-ScheduledTask -TaskName $Instances.TaskName -TaskPath $Instances.TaskPath -Xml $Instances.TaskXml -Force -ErrorAction Stop | Out-Null
+        }
+        else {
+            $task = Get-OwnedMonitorTask -InstallPath $root
+            if ($task) { Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction Stop }
+        }
+    }
+    catch { $failures += "scheduled task: $($_.Exception.Message)" }
 
     # Sync first, so the monitor's first check does not report a stopped supervisor.
-    if (-not $SkipCloudRestart) {
-        try {
-            if ($Previous.MultiWasEnabled) { & (Join-Path $root 'MultiLibrarySync.ps1') -Enable | Out-Null }
-            elseif ($Previous.BackupWasEnabled -and (Test-Path -LiteralPath (Join-Path $root 'cloud-backup.json'))) { & (Join-Path $root 'OneDriveCloudBackup.ps1') -Enable | Out-Null }
-        }
-        catch { $failed += "sync restart: $($_.Exception.Message)" }
+    foreach ($sync in @(
+        @{ Name = 'MultiLibrarySync.ps1'; On = ($Instances.Run.OneDriveMultiLibrarySync -and $null -eq $Instances.SupervisorStop) },
+        @{ Name = 'OneDriveCloudBackup.ps1'; On = ($Instances.Run.OneDriveCloudBackup -and $null -eq $Instances.BackupStop -and
+            (Test-Path -LiteralPath (Join-Path $root 'cloud-backup.json') -PathType Leaf)) }
+    )) {
+        $path = Join-Path $root $sync.Name
+        if (-not $sync.On -or @(Get-OwnedScriptProcesses -ScriptPath $path).Count) { continue }
+        try { & $path -Enable | Out-Null }
+        catch { $failures += "$($sync.Name) -Enable: $($_.Exception.Message)" }
     }
-
-    foreach ($name in @('OneDriveSyncMonitor', 'OneDriveSyncMonitorTray')) {
-        if (-not $Previous.RemovedStartup -or -not $Previous.RemovedStartup.Contains($name)) { continue }
-        try {
-            if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-            Set-ItemProperty -LiteralPath $runKey -Name $name -Value ([string]$Previous.RemovedStartup[$name]) -ErrorAction Stop
-        }
-        catch { $failed += "startup entry ${name}: $($_.Exception.Message)" }
+    if ($Instances.TaskXml -or $Instances.Run.OneDriveSyncMonitor) {
+        try { Start-OneDriveMonitor -InstallPath $root }
+        catch { $failures += "monitor: $($_.Exception.Message)" }
     }
+    if ($Instances.TrayRunning -and -not @(Get-OwnedTrayProcesses -InstallPath $root).Count) {
+        try { Start-Process -FilePath (Join-Path $root 'OneDriveSyncMonitorTray.exe') -WindowStyle Hidden -ErrorAction Stop | Out-Null }
+        catch { $failures += "tray: $($_.Exception.Message)" }
+    }
+    return $failures
+}
 
-    $task = $Previous.PreviousTask
+function Read-OneDriveMonitorJournal {
+    param([Parameter(Mandatory = $true)][string]$InstallPath)
+    $path = Join-Path $InstallPath '.previous\journal.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try { return [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+    catch { throw "The update journal cannot be read; inspect it before updating again: $path" }
+}
+
+function Save-OneDriveMonitorJournal {
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [Parameter(Mandatory = $true)]$Journal)
+    $path = Join-Path ([IO.Path]::GetFullPath($InstallPath)) '.previous\journal.json'
+    $temporary = $path + '.tmp'
+    [IO.File]::WriteAllText($temporary, ($Journal | ConvertTo-Json -Depth 6))
+    if (Test-Path -LiteralPath $path) { [IO.File]::Replace($temporary, $path, [NullString]::Value) } else { [IO.File]::Move($temporary, $path) }
+}
+
+function Remove-OneDriveMonitorPrevious {
+    param([Parameter(Mandatory = $true)][string]$InstallPath)
+    $previous = Join-Path $InstallPath '.previous'
+    $item = Get-Item -LiteralPath $previous -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing to remove a reparse point: $previous" }
+    Remove-Item -LiteralPath $previous -Recurse -Force
+}
+
+function Backup-OneDriveMonitorProgram {
+    # Copies the program files (never config, state, logs, libraries\, recovery\ or the Graph
+    # runtime) to .previous and records their hashes. The journal is written last: without it the
+    # backup is incomplete and nothing has been stopped or changed yet.
+    param([Parameter(Mandatory = $true)][string]$InstallPath)
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $previous = Join-Path $root '.previous'
+    Remove-OneDriveMonitorPrevious -InstallPath $root
+    New-Item -ItemType Directory -Path $previous -Force | Out-Null
+    $files = [ordered]@{}
+    foreach ($name in Get-OneDriveMonitorProgramFiles) {
+        $source = Join-Path $root $name
+        $files[$name] = $null
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $previous $name)
+        $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+        if ((Get-FileHash -LiteralPath (Join-Path $previous $name) -Algorithm SHA256).Hash -ne $hash) { throw "Backup of $name does not match the installed file." }
+        $files[$name] = $hash
+    }
+    $version = ''
+    try { $version = [string]([IO.File]::ReadAllText((Join-Path $root 'version.json')) | ConvertFrom-Json).version } catch { }
+    $journal = [pscustomobject]@{ Phase = 'Backed'; Version = $version; Files = [pscustomobject]$files; Instances = $null }
+    Save-OneDriveMonitorJournal -InstallPath $root -Journal $journal
+    return $journal
+}
+
+function Undo-OneDriveMonitorUpdate {
+    # Brings back the program files and the instances recorded before an update, whatever phase it
+    # stopped in. Safe to repeat after a crash at any point. Returns what could not be restored;
+    # .previous is removed only when everything was.
+    param([Parameter(Mandatory = $true)][string]$InstallPath, [int]$SupervisorWaitSeconds = 180)
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $previous = Join-Path $root '.previous'
+    if (-not (Test-Path -LiteralPath $previous)) { return @() }
+    $journal = Read-OneDriveMonitorJournal -InstallPath $root
+    $failures = @()
+    if ($journal -and $journal.Phase -in @('Copying', 'Installed', 'RollingBack')) {
+        $journal.Phase = 'RollingBack'
+        Save-OneDriveMonitorJournal -InstallPath $root -Journal $journal
+        # Files are restored only under stopped processes; if that fails, this throws and .previous stays.
+        Stop-OneDriveMonitorProcesses -InstallPath $root -SupervisorWaitSeconds $SupervisorWaitSeconds
+        foreach ($file in $journal.Files.PSObject.Properties) {
+            $target = Join-Path $root $file.Name
+            try {
+                if ($null -eq $file.Value) {
+                    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+                    continue
+                }
+                if (-not (Test-Path -LiteralPath $target -PathType Leaf) -or (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $file.Value) {
+                    Copy-Item -LiteralPath (Join-Path $previous $file.Name) -Destination $target -Force
+                }
+                if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $file.Value) { throw 'content differs after the copy' }
+            }
+            catch { $failures += "file $($file.Name): $($_.Exception.Message)" }
+        }
+    }
+    if ($journal -and $journal.Instances) { $failures += @(Restore-OneDriveMonitorInstances -InstallPath $root -Instances $journal.Instances) }
+    if (-not $failures.Count) { Remove-OneDriveMonitorPrevious -InstallPath $root }
+    return $failures
+}
+
+function Read-OneDriveMonitorLog {
+    param([Parameter(Mandatory = $true)][string]$Path, [long]$Offset)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
     try {
-        if ($task) {
-            if (-not (Get-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue)) {
-                Register-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -InputObject $task -ErrorAction Stop | Out-Null
-            }
-            Start-ScheduledTask -TaskName $task.TaskName -ErrorAction Stop
-        }
-        elseif ($Previous.RemovedStartup -and $Previous.RemovedStartup.Contains('OneDriveSyncMonitor')) {
-            $running = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { Test-MonitorScriptCommand -CommandLine ([string]$_.CommandLine) -ScriptPath $monitor })
-            if (-not $running.Count) {
-                $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-                $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $monitor, (Join-Path $root 'config.json')
-                Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -ErrorAction Stop | Out-Null
-            }
-        }
+        # A log rotated since $Offset was taken is read from its start.
+        if ($stream.Length -lt $Offset) { $Offset = 0 }
+        [void]$stream.Seek($Offset, [IO.SeekOrigin]::Begin)
+        return [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8).ReadToEnd()
     }
-    catch { $failed += "monitor restart: $($_.Exception.Message)" }
+    finally { $stream.Dispose() }
+}
 
-    $tray = Join-Path $root 'OneDriveSyncMonitorTray.exe'
-    if ($Previous.TrayWasRunning -and (Test-Path -LiteralPath $tray -PathType Leaf) -and -not @(Get-Process -Name 'OneDriveSyncMonitorTray' -ErrorAction SilentlyContinue).Count) {
-        try { Start-Process -FilePath $tray -WindowStyle Hidden -ErrorAction Stop | Out-Null }
-        catch { $failed += "tray restart: $($_.Exception.Message)" }
+function Wait-OneDriveMonitorStart {
+    # True once monitor.log, after $LogOffset, shows the monitor starting with $Version while a
+    # monitor process runs. A second monitor exits without that line, so a process alone is not enough.
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallPath,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [long]$LogOffset,
+        [int]$TimeoutSeconds = 180
+    )
+    $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+    $log = Join-Path $root 'monitor.log'
+    $monitor = Join-Path $root 'OneDriveSyncMonitor.ps1'
+    $pattern = 'monitor started \(version=' + [regex]::Escape($Version) + '[,)]'
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        # A log the monitor holds at this instant is read again on the next pass.
+        $text = try { Read-OneDriveMonitorLog -Path $log -Offset $LogOffset } catch { '' }
+        if ($text -match $pattern -and @(Get-OwnedScriptProcesses -ScriptPath $monitor).Count) { return $true }
+        if ([DateTime]::UtcNow -ge $deadline) { return $false }
+        Start-Sleep -Seconds 1
     }
-    return $failed
 }
