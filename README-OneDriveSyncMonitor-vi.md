@@ -9,7 +9,7 @@ Monitor chạy bằng tài khoản Windows đang đăng nhập. Mỗi 60 giây, 
 - Số file upload/download lỗi hoặc cảnh báo tăng.
 - Có thay đổi local đang chờ nhưng các chỉ số upload/download không tiến triển trong 15 phút.
 
-Khi lỗi xuất hiện, lỗi mới tăng, lỗi hồi phục hoặc đến kỳ nhắc lại, monitor gửi một HTTP POST tới Power Automate. Payload có thẻ Teams Adaptive Card cùng `computer`, `status`, `timestampUtc`, `text`, `issues` và `recipient`. Giá trị `recipient` là `it@aspectengineering.com.au`; flow phải có hành động gửi mail thật tới địa chỉ này. Nếu webhook chưa được cấu hình hoặc mạng mất, cảnh báo nằm trong log và sẽ thử gửi lại khi kết nối trở lại. Tool không tự sửa file hay restart OneDrive.
+Khi lỗi xuất hiện, lỗi mới tăng, lỗi hồi phục hoặc đến kỳ nhắc lại, monitor gửi một HTTP POST tới Power Automate. Payload có thẻ Teams Adaptive Card cùng `computer`, `status`, `subject`, `reason`, `timestampUtc`, `text`, `issues` và `recipient`. Giá trị `recipient` là hộp thư IT do monitor đặt sẵn; flow phải có hành động gửi mail thật tới hộp thư này. `subject` chỉ có giá trị ở báo cáo đồng bộ ép buộc (xem bên dưới); ở cảnh báo thường nó rỗng. Nếu webhook chưa được cấu hình hoặc mạng mất, cảnh báo nằm trong log và sẽ thử gửi lại khi kết nối trở lại. Tool không tự sửa file hay restart OneDrive.
 
 ## Kiểm thử trước khi cài
 
@@ -26,8 +26,10 @@ Lệnh đầu giả lập trạng thái khỏe, upload lỗi, sync đứng, OneD
 
 1. Trong Microsoft Teams, tới team/channel nhận cảnh báo, chọn `...` → **Workflows** → mẫu **Send webhook alerts to a channel**. Lưu flow và sao chép URL webhook.
 2. Mở flow trong Power Automate. Đảm bảo trigger **When a Teams webhook request is received** cho phép lời gọi bằng URL webhook từ monitor (tùy chọn `Anyone` nếu tenant cho phép). Mẫu này đăng thẻ Teams Adaptive Card từ payload vào channel.
-3. Trước hành động **Office 365 Outlook → Send an email (V2)**, thêm Condition: `@equals(triggerBody()?['sendEmail'], true)`. Nhánh Yes gửi tới `it@aspectengineering.com.au`; nhánh No bỏ qua email. Menu tray điều khiển email bằng cờ `sendEmail`.
+3. Trước hành động **Office 365 Outlook → Send an email (V2)**, thêm Condition: `@equals(triggerBody()?['sendEmail'], true)`. Nhánh Yes gửi tới hộp thư IT; nhánh No bỏ qua email. Menu tray điều khiển email bằng cờ `sendEmail`.
 4. IT nên là owner/co-owner của flow để cảnh báo không phụ thuộc vào một tài khoản cá nhân.
+5. Trong **Send an email (V2)**, đặt **Subject** bằng biểu thức `if(empty(triggerBody()?['subject']), '<tiêu đề hiện có>', triggerBody()?['subject'])`. Báo cáo đồng bộ ép buộc có `subject` dạng `Forced sync Completed: <tên máy> (run 20261211-0500)`, nên IT nhìn tiêu đề thư là biết kết quả.
+6. Thêm quy tắc trong flow: nếu đến 06:30 (giờ Việt Nam) chưa có báo cáo đồng bộ ép buộc của hôm nay (`reason` là `forced-sync`), cảnh báo IT. Không có báo cáo nghĩa là máy chủ đang tắt, tài khoản Windows đã đăng xuất hoặc phần mềm không chạy. Phần mềm không thể tự báo những trường hợp này. Báo cáo vẫn tới flow khi **Gửi email IT** đang tắt (`sendEmail` là `false`), nên quy tắc phải dựa trên lần chạy của flow, không dựa vào email.
 
 URL webhook là bí mật của flow. Chỉ dán vào màn hình cài đặt trên máy cần theo dõi; không đưa vào email hoặc tài liệu công khai. Hành động Outlook gửi mail bằng account đã kết nối trong Power Automate.
 
@@ -35,13 +37,67 @@ Flow Power Automate của công ty do IT quản lý. URL webhook được lưu m
 
 Tài liệu Microsoft: [Tạo Teams webhook bằng Workflows](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook), [Send an email (V2)](https://learn.microsoft.com/en-us/connectors/office365/).
 
+## Đồng bộ ép buộc hằng ngày
+
+Mục tiêu: sáng ra, đội kỹ sư thấy dữ liệu SharePoint mới trên thư mục chia sẻ của máy chủ. Từ 1.8.0, bộ đồng bộ nhiều thư viện chạy một lượt đồng bộ ép buộc mỗi ngày. Phần mềm chạy trong phiên Windows đang đăng nhập, nên tài khoản trên máy chủ phải luôn đăng nhập. Bật tự đăng nhập sau khi khởi động lại máy. Khi máy tắt hoặc tài khoản đăng xuất, phần mềm không chạy và không thể cảnh báo.
+
+**Khi nào chạy.** Mặc định 05:00 giờ Việt Nam, mỗi ngày một lần. Nếu bộ đồng bộ chưa chạy đúng giờ, lượt đồng bộ bắt đầu ở chu kỳ đầu tiên sau khi nó chạy, nhưng chỉ trong `ForcedSyncCatchUpHours` (mặc định 3 giờ) kể từ giờ hẹn. Quá hạn đó, ngày hôm ấy ghi là `Failed` với tóm tắt "missed" và không chạy, vì kỹ sư đang làm việc. Nút **Đồng bộ ép buộc ngay** chạy ở chu kỳ tới, vào bất kỳ giờ nào.
+
+**Nó làm gì.** Với mỗi thư viện, theo thứ tự:
+
+1. **Đọc thay đổi trên cloud:** đọc hết thay đổi từ lần trước.
+2. **Quét file trên máy:** duyệt toàn bộ thư viện cục bộ.
+3. **Đối chiếu và chuyển file:** chuyển mọi file đã sẵn sàng, theo cùng quy tắc của chu kỳ thường, không giới hạn số lượng.
+4. **Chờ OneDrive áp dụng nốt thay đổi:** mỗi 60 giây kiểm tra lại phần còn chờ, tối đa `ForcedSyncSettleMinutes`.
+5. Gửi báo cáo cho IT.
+
+**Nó không bao giờ làm.** Không tải lên file mà OneDrive chưa tự đồng bộ (ngoại lệ duy nhất là cứu hộ khi monitor báo OneDrive bị đứng). Một file cục bộ không có bản trên cloud chờ 24 giờ rồi chuyển sang chờ xử lý. Không ghi đè file cục bộ khi chưa có baseline đã xác minh bằng hash. Không tải về file chỉ có trên cloud (online-only). Không xóa file ở cả hai phía. Không tự giải quyết file `NeedsReview`. Nó không thể bắt OneDrive tải một file: thay đổi trên cloud mà OneDrive chưa áp dụng chỉ được báo cáo.
+
+**Đọc kết quả trên bảng theo dõi.** Dòng **Đồng bộ ép buộc** cho biết lần chạy gần nhất (theo lịch hay chạy tay), hạn, giờ xong và dòng **Lần tới**. Trạng thái cả lần chạy:
+
+| Nhãn | Giá trị | Nghĩa |
+|---|---|---|
+| Hoàn tất | `Completed` | Mọi thư viện đã đọc và quét xong, không còn file chờ, kẹt hay lỗi. File cần xử lý không ngăn trạng thái này; số lượng nằm trong báo cáo. |
+| Chưa hoàn tất | `Incomplete` | Hết giờ hoặc hết thời gian chờ mà còn việc, thư viện bị chặn, file kẹt, thay đổi cloud OneDrive chưa áp dụng, operator tạm dừng, hoặc có file chuyển lỗi. |
+| Thất bại | `Failed` | Lần chạy không bắt đầu được hoặc chết giữa chừng, hoặc ngày đó bị bỏ lỡ. |
+
+Mỗi thư viện có trạng thái riêng: Hoàn tất, Chưa xong, Bị chặn, Bỏ qua. Các số theo thư viện: thay đổi cloud, đã quét, tải về (cloud → máy), tải lên (máy → cloud), đã xác minh, chờ OneDrive, kẹt, cần xử lý, còn chờ, chuyển lỗi, và "Thay đổi trên cloud OneDrive chưa tải về" kèm tối đa 20 đường dẫn. Khi dòng ghi "Mất tín hiệu", bộ đồng bộ đã dừng giữa lượt chạy. Trong lúc chạy, thao tác xử lý file thủ công bị từ chối và cập nhật phần mềm phải chờ.
+
+**Báo cáo cho IT.** Sau mỗi lần chạy, monitor gửi một báo cáo qua webhook (một báo cáo cho mỗi lần chạy). Nếu gửi lỗi, nó thử lại ở chu kỳ sau. Nếu chưa có webhook, báo cáo chỉ nằm trong `monitor.log`. Tiêu đề (`subject`): `Forced sync <Completed|Incomplete|Failed>: <tên máy> (run <yyyyMMdd-HHmm>)`.
+
+**Tùy chọn** trong `%LOCALAPPDATA%\OneDriveSyncMonitor\config.json` (giờ sai định dạng bị bỏ qua và dùng mặc định). Giờ và bật/tắt cũng chỉnh được ở tab **Cài đặt**, mục "Đồng bộ ép buộc hằng ngày".
+
+| Tùy chọn | Mặc định | Ý nghĩa |
+|---|---|---|
+| `ForcedSyncEnabled` | `true` | Bật hoặc tắt lịch hằng ngày |
+| `ForcedSyncTime` | `"05:00"` | Giờ hẹn, `HH:mm` 24 giờ |
+| `ForcedSyncTimeZone` | `"SE Asia Standard Time"` | Múi giờ Windows; cũng áp dụng cho `UpdateTime` |
+| `ForcedSyncMaxMinutes` | `150` | Hạn chót một lần chạy, 30 đến 600 phút |
+| `ForcedSyncSettleMinutes` | `30` | Thời gian chờ OneDrive tối đa, 0 đến 120 phút |
+| `ForcedSyncCatchUpHours` | `3` | Trễ bao lâu vẫn được chạy bù, 0 đến 12 giờ |
+| `UpdateTime` | `"04:15"` | Giờ kiểm tra cập nhật hằng ngày |
+
+## Tạm dừng đồng bộ
+
+- **Operator pause:** bấm **Tạm dừng đồng bộ** trên bảng theo dõi. Chu kỳ đang chạy làm xong rồi mới dừng (nút hiện "Sẽ dừng sau chu kỳ hiện tại"). Monitor không bao giờ tự tiếp tục; bấm **Tiếp tục đồng bộ**. Cập nhật phần mềm giữ nguyên trạng thái tạm dừng này.
+- **Tạm dừng tạm thời:** thao tác thủ công trên một file hoặc đăng nhập, kiểm tra quyền ghi tự tạm dừng đồng bộ rồi bật lại. Nếu tiến trình thao tác bị đóng giữa chừng, monitor thấy nó đã thoát và tự tiếp tục đồng bộ (ghi `RECOVERY` trong `monitor.log`).
+- Operator pause kéo dài hơn 60 phút gây cảnh báo `Library.Paused`.
+- Lúc operator pause, đồng bộ ép buộc không chạy. IT nhận báo cáo `Failed` với tóm tắt "No forced sync ran: sync is paused." Nút **Đồng bộ ép buộc ngay** chỉ chạy sau khi tiếp tục đồng bộ.
+
+## Cảnh báo IT có thể nhận từ 1.8.0
+
+- `Library.SupervisorCrashLoop` (Critical): monitor đã khởi động lại bộ đồng bộ từ 3 lần trong 1 giờ. Nội dung có dòng cuối của `libraries\supervisor-error.log`, tức nguyên nhân. Từ lúc đó, mỗi lần khởi động lại cách nhau 30 phút thay vì 5 phút.
+- `Library.Retrying`, `Library.Pending` (Warning): một thư viện ở trạng thái Retrying từ 60 phút, hoặc Pending 60 phút mà không có file nào được chuyển.
+- `Alert.ConfigUnreadable` (Critical): `config.json` hỏng hoặc không đọc được. Monitor giữ cấu hình tốt gần nhất (nếu chưa có thì dùng mặc định và tắt tự cập nhật). Sửa lại file JSON.
+- `Library.Paused` (Warning): operator pause quá 60 phút.
+
 ## Cài đặt và tự cập nhật
 
 ### Bộ cài một file cho máy khác
 
-Với bản thử 1.2.7, dùng ZIP `OneDriveSyncMonitor-Setup-v1.2.7.zip`, giải nén rồi chạy `OneClick-Setup.cmd` bằng **tài khoản Windows sẽ dùng phần mềm**. Bộ cài EXE cũ 1.2.2 chưa có lựa chọn thư viện SharePoint. Installer dừng các instance của chính phần mềm trong thư mục cài của user hiện tại, thay các mục tự khởi động cũ, rồi khởi chạy bản mới; nó không dừng PowerShell hoặc OneDrive không liên quan. Cấu hình và log được giữ lại. Nếu backup Graph trước đó đang bật, installer thử bật lại sau nâng cấp; nếu xác thực thất bại, nó cảnh báo và để backup tắt. Installer dùng Startup của user nếu chính sách máy chặn tạo Scheduled Task. Giữ cửa sổ cài đặt mở cho đến khi báo hoàn tất. Bản thử chưa được phát hành thành GitHub Release; nâng cấp từ v1.2.3 cần dùng ZIP mới để nhận helper chứng chỉ.
+Dùng bộ cài của bản phát hành mới nhất, bằng **tài khoản Windows sẽ dùng phần mềm**: giải nén ZIP rồi chạy `OneClick-Setup.cmd`, hoặc chạy script PowerShell một file `OneDriveSyncMonitor-MultiLibrary-AllInOne-vX.Y.Z-PowerShell-OneClick.ps1` (xem `README-MultiLibrary.md`). Installer dừng các instance của chính phần mềm trong thư mục cài của user hiện tại, thay các mục tự khởi động cũ, rồi khởi chạy bản mới; nó không dừng PowerShell hoặc OneDrive không liên quan. Cấu hình và log được giữ lại. Nếu backup Graph trước đó đang bật, installer thử bật lại sau nâng cấp; nếu xác thực thất bại, nó cảnh báo và để backup tắt. Installer dùng Startup của user nếu chính sách máy chặn tạo Scheduled Task. Giữ cửa sổ cài đặt mở cho đến khi báo hoàn tất.
 
-Sau khi cài, biểu tượng OneDrive Sync Monitor xuất hiện ở vùng khay hệ thống cạnh đồng hồ. Nhấp đúp icon để mở log; nhấp phải để xem trạng thái, gửi test alert, bật/tắt mục **Gửi email IT**, mở thư mục dữ liệu, khởi động lại monitor hoặc ẩn icon. Chọn “Ẩn icon và tiếp tục chạy nền” chỉ đóng giao diện; monitor vẫn chạy. Chọn “Thoát monitor và icon” mới dừng cả monitor.
+Sau khi cài, biểu tượng OneDrive Sync Monitor xuất hiện ở vùng khay hệ thống cạnh đồng hồ. Nhấp đúp icon để mở log; nhấp phải để xem trạng thái, gửi test alert, bật/tắt mục **Gửi email IT**, mở thư mục dữ liệu, khởi động lại monitor hoặc ẩn icon. Chọn “Ẩn icon và tiếp tục chạy nền” chỉ đóng giao diện; monitor vẫn chạy. Chọn “Dừng monitor và thoát icon” mới dừng cả monitor.
 
 Bộ cài sẽ hỏi URL webhook Power Automate. URL không nằm trong EXE, nên phải lấy từ flow của công ty và dán riêng trên mỗi máy. Nếu bỏ trống, tool vẫn ghi log local nhưng **không gửi cảnh báo tới IT**. Sau khi cài, wizard gửi một cảnh báo `TEST ONLY`; kiểm tra Teams **và** email IT trước khi tin vào cảnh báo tự động. Mỗi máy mặc định dùng tên máy Windows của chính nó.
 
@@ -56,18 +112,35 @@ Giải nén bộ cài vào một thư mục, sau đó nhấp đúp `Setup-OneDri
 Cách cài bằng PowerShell và đặt mã máy riêng:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-OneDriveSyncMonitor.ps1 -ComputerName 'LAPTOP-IT-01' -PromptForWebhook
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-OneDriveSyncMonitor.ps1 -ComputerName 'TEN-MAY' -PromptForWebhook
 ```
 
 Nếu không chọn `-ComputerName`, cảnh báo dùng tên Windows hiện tại. Bộ cài nằm tại `%LOCALAPPDATA%\OneDriveSyncMonitor`; log tại `monitor.log`, trạng thái gần nhất tại `state.json`. URL webhook được mã hóa bằng Windows DPAPI cho đúng user Windows đã cài.
 
-Bản phát hành có version trong `version.json`. Với cấu hình **không dùng chứng chỉ**, monitor mặc định kiểm tra GitHub Release tối đa mỗi 24 giờ. Nếu có version mới hơn, nó tải ZIP bộ cài (có thể có số phiên bản trong tên), kiểm tra SHA-256 từ asset `.sha256` tương ứng, chờ tiến trình hiện tại thoát, cập nhật các file chương trình và khởi động lại monitor. `config.json`, `state.json`, `monitor.log` và webhook mã hóa không bị ghi đè. Có thể tắt bằng:
+Bản phát hành có version trong `version.json`. Với cấu hình **không dùng chứng chỉ**, monitor kiểm tra GitHub Release khi khởi động, hằng ngày lúc `UpdateTime` (mặc định 04:15) và khi bấm **Cập nhật ngay** trên bảng theo dõi. Nút này chạy vào bất kỳ giờ nào, kể cả khi tự cập nhật đang tắt. Chu kỳ kiểm tra 24 giờ cũ đã bỏ. Khi có version mới:
+
+1. Nếu đồng bộ ép buộc đang chạy, cập nhật ghi `Tạm hoãn` và thử lại ở chu kỳ sau. Cập nhật không bao giờ chạy giữa một lần đồng bộ ép buộc.
+2. Monitor tải ZIP bộ cài và kiểm tra SHA-256 từ asset `.sha256` tương ứng.
+3. Updater sao lưu file chương trình vào `.previous\`, dừng monitor, bộ đồng bộ và tray, rồi chép file mới. `config.json`, `state.json`, `monitor.log` và webhook mã hóa không bị ghi đè. Operator pause được giữ nguyên.
+4. Monitor mới phải ghi dòng khởi động vào `monitor.log` trong 3 phút. Nếu không, updater khôi phục bản cũ từ `.previous\`, khởi động lại bản cũ và ghi `Failed`. Khi thành công, `.previous\` bị xóa.
+
+Tắt tự cập nhật bằng:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-OneDriveSyncMonitor.ps1 -DisableAutoUpdate
 ```
 
-Để bật lại auto-update trên máy đã cài, chạy `Install-OneDriveSyncMonitor.ps1 -EnableAutoUpdate`. Với cấu hình **không dùng chứng chỉ**, monitor sẽ kiểm tra GitHub Release theo chu kỳ 24 giờ, kiểm tra checksum rồi cập nhật script và tray app. Khi cập nhật, updater tạm dừng tray app, thay file, rồi khởi động lại tray app. Với backup dùng chứng chỉ, tự cập nhật mã bị **chặn dù cờ auto-update đang bật**: checksum đặt cùng GitHub Release không đủ để xác thực mã chạy với khóa riêng. IT cần kiểm tra nguồn phát hành và cài bản mới thủ công cho đến khi có cơ chế ký độc lập.
+Để bật lại auto-update trên máy đã cài, chạy `Install-OneDriveSyncMonitor.ps1 -EnableAutoUpdate`. Kết quả mỗi lần kiểm tra nằm trong `update-status.json` (thư mục cài) và dòng **Cập nhật** trên bảng theo dõi; trường `Detail` nêu lý do.
+
+| `Result` | Nhãn | Nghĩa |
+|---|---|---|
+| `UpToDate` | Đã là bản mới nhất | Không có version mới. |
+| `Updating` | Đang cập nhật | Updater đang cài và xác minh. Dưới 10 phút monitor không kiểm tra thêm. Quá 15 phút mà version chưa đổi, monitor ghi `Failed`. |
+| `Updated` | Đã cập nhật | Bản mới đã khởi động. |
+| `Deferred` | Tạm hoãn | Đồng bộ ép buộc đang chạy. Yêu cầu thủ công vẫn được giữ. |
+| `Failed` | Thất bại | Kiểm tra, tải, cài hoặc xác minh lỗi; nếu đã cài thì đã quay về bản cũ. |
+
+Sau `Failed`, monitor không tự thử lại cùng version trong 6 giờ. **Cập nhật ngay** bỏ qua quy tắc này. Với backup dùng chứng chỉ, tự cập nhật mã bị **chặn dù cờ auto-update đang bật**, và **Cập nhật ngay** cũng bị từ chối với kết quả `Failed`: checksum đặt cùng GitHub Release không đủ để xác thực mã chạy với khóa riêng. IT cần kiểm tra nguồn phát hành và cài bản mới thủ công cho đến khi có cơ chế ký độc lập.
 
 Không đưa GitHub token vào máy cài đặt. Vì vậy repo chứa bản release tự cập nhật phải cho phép máy theo dõi tải asset công khai; secret webhook không nằm trong repo hoặc file ZIP.
 
@@ -83,7 +156,7 @@ Sau khi cài và dán URL webhook, chạy:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\OneDriveSyncMonitor\OneDriveSyncMonitor.ps1" -TestAlert
 ```
 
-Thông báo có chữ `TEST ONLY` và tên máy. Kiểm tra cả channel Teams, hộp thư `it@aspectengineering.com.au` và lịch sử chạy flow. `-TestAlert` không đổi trạng thái OneDrive thật. Trường `recipient` trong JSON không tự gửi email; Condition `sendEmail` trong flow quyết định có gửi email hay không.
+Thông báo có chữ `TEST ONLY` và tên máy. Kiểm tra cả channel Teams, hộp thư IT và lịch sử chạy flow. `-TestAlert` không đổi trạng thái OneDrive thật. Trường `recipient` trong JSON không tự gửi email; Condition `sendEmail` trong flow quyết định có gửi email hay không.
 
 ## Sao lưu trực tiếp lên OneDrive khi ứng dụng sync lỗi
 
@@ -140,6 +213,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Uninstall-OneDriveSync
 
 Chỉ dùng `-RemoveFiles` khi muốn xóa **cả dữ liệu cấu hình, trạng thái và log** sau khi đã lưu chứng cứ; bộ gỡ một-click **không** dùng tùy chọn này.
 
+`-RemoveFiles` từ chối chạy khi thư mục `recovery\` còn file (bản cục bộ bị thay thế khi đồng bộ, có thể là bản duy nhất). Sao chép các file đó đi nơi khác, hoặc thêm `-IncludeRecoveredFiles` để xóa chúng cùng mọi thứ khác.
+
 ## Giới hạn
 
 Monitor chạy khi Windows user đang đăng nhập. Nếu máy tắt, ngủ hoặc mất mạng, nó không thể gửi cảnh báo ngay; cảnh báo sẽ chờ gửi khi máy chạy và kết nối lại. Chỉ số trong `SyncDiagnostics.log` là tín hiệu của OneDrive, không phải xác nhận từng file đã lên cloud. Hãy dùng lịch sử phiên bản/kiểm tra file trên OneDrive nếu cần xác nhận một file cụ thể.
+
+- Máy chủ phải luôn đăng nhập tài khoản Windows chạy phần mềm (bật tự đăng nhập sau khi khởi động lại). Khi đăng xuất, phần mềm không chạy, không đồng bộ ép buộc và không thể cảnh báo; chỉ quy tắc 06:30 trong flow phát hiện được.
+- Bản phát hành không được ký mã. Checksum SHA-256 nằm cùng bản phát hành với gói cài, nên chỉ phát hiện tải lỗi, không chứng minh gói là của IT.
+- Đồng bộ ép buộc không thể bắt OneDrive tải một file. Thay đổi trên cloud mà OneDrive chưa áp dụng chỉ được báo cáo; kiểm tra OneDrive trên máy chủ.
+- Chưa có thay đổi nào của 1.8.0 được chạy thử với tenant Microsoft 365 thật trước khi phát hành. Theo dõi báo cáo và cảnh báo vài ngày đầu.
