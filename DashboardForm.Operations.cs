@@ -110,6 +110,8 @@ internal sealed partial class DashboardForm
         // Read in the background.
         public DateTime NowUtc, StatusWriteUtc, StateStamp, MonitorWriteUtc;
         public bool MonitorRunning, SupervisorRunning, EmailEnabled, StatusExists, ForcedExists, UpdateExists, ForcedRequested, UpdateRequested, MonitorExists;
+        // The process probe failed: running and syncing are unknown, not false.
+        public bool ProcessesUnknown;
         public string StatusOversize, StopKind, StateId, Version, LogError, ForcedHandledSlot;
         public IDictionary<string, object> Status, Config, Forced, Update, Monitor;
         public HashSet<string> Ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -694,12 +696,25 @@ internal sealed partial class DashboardForm
         if (OversizeJsonWarning(path) != null) return null;
         // PowerShell rewrites these files while the UI polls them: a torn file or sharing
         // violation must read as "no data this tick", not crash the tray.
-        try { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(path)); }
+        try { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(ReadSharedText(path)); }
         catch (OutOfMemoryException) { return null; }
         catch (IOException) { return null; }
         catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
         catch (UnauthorizedAccessException) { return null; }
+    }
+
+    // Every read of a file the monitor or the supervisor rewrites: sharing write and delete
+    // lets their File.Replace go through while the dashboard or the tray is reading.
+    internal static FileStream OpenShared(string path)
+    {
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    // UTF-8 unless the file has another byte order mark, as File.ReadAllText.
+    internal static string ReadSharedText(string path)
+    {
+        using (var reader = new StreamReader(OpenShared(path), Encoding.UTF8, true)) return reader.ReadToEnd();
     }
 
     private static IDictionary<string, object> ReadJson(string path)
@@ -803,7 +818,7 @@ internal sealed partial class DashboardForm
     {
         if (!File.Exists(path)) return null;
         // An empty or unreadable stop file is an operator pause.
-        try { return Regex.IsMatch(File.ReadAllText(path), @"^\s*interactive\s+\d+") ? "interactive" : "operator"; }
+        try { return Regex.IsMatch(ReadSharedText(path), @"^\s*interactive\s+\d+") ? "interactive" : "operator"; }
         catch (IOException) { return "operator"; }
         catch (UnauthorizedAccessException) { return "operator"; }
     }
@@ -842,8 +857,8 @@ internal sealed partial class DashboardForm
     private Snapshot Collect(Snapshot s)
     {
         s.NowUtc = DateTime.UtcNow;
-        s.MonitorRunning = monitorRunning();
-        s.SupervisorRunning = supervisorRunning();
+        try { s.MonitorRunning = monitorRunning(); s.SupervisorRunning = supervisorRunning(); }
+        catch (Exception) { s.ProcessesUnknown = true; s.MonitorRunning = s.SupervisorRunning = false; }
         s.EmailEnabled = emailEnabled();
         var libraryRoot = Path.Combine(installPath, "libraries");
         var statusPath = Path.Combine(libraryRoot, "status.json");
@@ -1702,7 +1717,7 @@ internal sealed partial class DashboardForm
     {
         try
         {
-            var text = File.ReadAllText(Path.Combine(installPath, "libraries", "supervisor.stop"));
+            var text = ReadSharedText(Path.Combine(installPath, "libraries", "supervisor.stop"));
             var match = Regex.Match(text, @"^\s*interactive\s+(\d+)");
             if (!match.Success || match.Groups[1].Value != ownerId.ToString(CultureInfo.InvariantCulture)) return false;
             var helper = Path.Combine(installPath, "Manage-OneDriveSyncMonitorUi.ps1");
