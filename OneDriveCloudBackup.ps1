@@ -116,7 +116,9 @@ function Connect-CloudGraph {
         $modulePath = [IO.Path]::GetFullPath([string]$runtime.ManifestPath)
         $expectedRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
         $relative = if ($modulePath.StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) { $modulePath.Substring($expectedRoot.Length) } else { '' }
-        if ($relative -notmatch '^GraphRuntime-[a-f0-9]{16}\\Microsoft\.Graph\.Authentication\\2\.41\.0\\Microsoft\.Graph\.Authentication\.psd1$') {
+        # A reinstall over a runtime folder that differs writes GraphRuntime-<sha16>-<guid>
+        # (Setup-CompanyOneDrive.ps1), because the running monitor may hold the old DLLs.
+        if ($relative -notmatch '^GraphRuntime-[a-f0-9]{16}(-[a-f0-9]{32})?\\Microsoft\.Graph\.Authentication\\2\.41\.0\\Microsoft\.Graph\.Authentication\.psd1$') {
             throw 'Bundled Graph runtime path is invalid. Run the company installer to repair it.'
         }
         Import-Module $modulePath -ErrorAction Stop
@@ -193,6 +195,9 @@ function Connect-CloudGraph {
         }
     }
     else { throw 'Unknown cloud backup authentication mode.' }
+    # On a 429 the SDK's own retry handler sleeps up to 3 x 180 seconds before the engine sees
+    # the failure, and the other workers do not pause meanwhile. Let it retry once at most.
+    if (Get-Command Set-MgRequestContext -ErrorAction SilentlyContinue) { Set-MgRequestContext -MaxRetry 1 -ErrorAction SilentlyContinue | Out-Null }
     # Get-MgContext reports cached metadata even when the SDK can no longer
     # acquire a token. Verify a real, read-only request before accepting it.
     $probeUri = 'https://graph.microsoft.com/v1.0/me/drive'
@@ -355,11 +360,29 @@ function Wait-CloudThrottlePause {
 function Get-CloudRetryAfterSeconds {
     param($Exception)
     # Graph SDK errors carry an HttpResponseMessage with a typed RetryAfter; HttpWebRequest
-    # errors a WebResponse whose header is text (seconds or an HTTP date). 0 when absent.
+    # errors a WebResponse whose header is text (seconds or an HTTP date). When the SDK gives up
+    # after its own retries it throws an AggregateException of Kiota ApiExceptions, whose headers
+    # are in ResponseHeaders (name -> values); the newest is the last one. 0 when absent.
+    $errorItems = New-Object Collections.Generic.List[object]
     for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
+        $errorItems.Add($errorItem)
+        if ($errorItem -is [AggregateException]) {
+            $inners = @($errorItem.InnerExceptions)
+            for ($index = $inners.Count - 1; $index -ge 0; $index--) { $errorItems.Add($inners[$index]) }
+        }
+    }
+    foreach ($errorItem in $errorItems) {
         $headers = $null
         try { $headers = $errorItem.Response.Headers } catch { }
-        if ($null -eq $headers) { continue }
+        $listed = ''
+        if ($null -eq $headers) {
+            try {
+                foreach ($name in @($errorItem.ResponseHeaders.Keys)) {
+                    if ([string]$name -ieq 'Retry-After') { $listed = (@($errorItem.ResponseHeaders[$name]) -join ',').Trim() }
+                }
+            } catch { }
+            if (-not $listed) { continue }
+        }
         $seconds = 0
         try {
             $typed = $headers.RetryAfter
@@ -367,8 +390,8 @@ function Get-CloudRetryAfterSeconds {
             elseif ($null -ne $typed -and $null -ne $typed.Date) { $seconds = ($typed.Date.UtcDateTime - [DateTime]::UtcNow).TotalSeconds }
         } catch { }
         if ($seconds -le 0) {
-            $text = ''
-            try { $text = ([string]$headers['Retry-After']).Trim() } catch { }
+            $text = $listed
+            if ($null -ne $headers) { try { $text = ([string]$headers['Retry-After']).Trim() } catch { } }
             $parsedSeconds = 0; $parsedDate = [DateTimeOffset]::MinValue
             if ([int]::TryParse($text, [ref]$parsedSeconds)) { $seconds = $parsedSeconds }
             elseif ($text -and [DateTimeOffset]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsedDate)) {
@@ -386,7 +409,12 @@ function Invoke-CloudGraph {
     $args = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
     if ($null -ne $Body) { $args.Body = $Body; $args.ContentType = 'application/json' }
     if ($Headers.Count -gt 0) { $args.Headers = $Headers }
-    if ($InputFilePath) { $args.InputFilePath = $InputFilePath; $args.ContentType = 'application/octet-stream' }
+    if ($InputFilePath) {
+        # Invoke-MgGraphRequest -InputFilePath treats the path as a wildcard: a name with [ ] sent
+        # a sibling file's bytes, and a backtick or a \\?\ long path could not be found. Send the
+        # bytes of exactly this file (only files up to 10 MiB come here; larger ones use sessions).
+        $args.Body = [IO.File]::ReadAllBytes($InputFilePath); $args.ContentType = 'application/octet-stream'
+    }
     if ($OutputFilePath) { $args.OutputFilePath = $OutputFilePath }
     # Retry throttling (429), temporary service errors (503/504) and the token-cache
     # contention that parallel workers can hit. A Retry-After pauses every thread sharing
@@ -405,10 +433,12 @@ function Invoke-CloudGraph {
 }
 
 function Invoke-CloudTransferRequest {
-    param([Parameter(Mandatory = $true)][scriptblock]$Request, [string]$What)
+    param([Parameter(Mandatory = $true)][scriptblock]$Request, [string]$What, [ValidateRange(1, 3)][int]$Attempts = 3)
     # One upload chunk or download request. Throttling (429, or 503 with Retry-After) sets the
-    # shared pause and is retried up to 10 times; a server error or timeout gets 3 attempts in
-    # all; anything else, such as the 409 "OneDrive is uploading it" case, fails at once.
+    # shared pause and is retried up to 10 times; a server error, timeout or dropped connection
+    # gets $Attempts attempts in all (an upload chunk takes 1: Send-CloudFile asks the session
+    # what it kept before sending again); anything else, such as the 409 "OneDrive is uploading
+    # it" case, fails at once.
     $failures = 0; $throttled = 0
     while ($true) {
         Wait-CloudThrottlePause
@@ -423,8 +453,8 @@ function Invoke-CloudTransferRequest {
                 continue
             }
             $failures++
-            if ($failures -ge 3 -or -not (Test-CloudChunkRetryable $_.Exception)) { throw }
-            Write-CloudLog "WARN $What failed (attempt $failures of 3); retrying: $($_.Exception.Message)"
+            if ($failures -ge $Attempts -or -not (Test-CloudChunkRetryable $_.Exception)) { throw }
+            Write-CloudLog "WARN $What failed (attempt $failures of $Attempts); retrying: $($_.Exception.Message)"
             Start-Sleep -Seconds (5 * $failures)
         }
     }
@@ -487,12 +517,16 @@ function Test-CloudTransientFailure {
 
 function Test-CloudChunkRetryable {
     param($Exception)
-    # Upload-session chunks: retry only a server error or a timeout.
+    # Upload-session chunks and downloads: retry only a server error, a timeout, or a connection
+    # that was reset, closed or failed while the request or the response was under way.
     $status = Get-CloudResponseStatus $Exception
     if ($status -ge 500 -and $status -le 599) { return $true }
     if ($status -ne 0 -and $status -ne 408) { return $false }
+    $dropped = @([Net.WebExceptionStatus]::Timeout, [Net.WebExceptionStatus]::ConnectionClosed, [Net.WebExceptionStatus]::ReceiveFailure,
+        [Net.WebExceptionStatus]::SendFailure, [Net.WebExceptionStatus]::KeepAliveFailure)
     for ($errorItem = $Exception; $null -ne $errorItem; $errorItem = $errorItem.InnerException) {
-        if ($errorItem -is [Net.WebException] -and $errorItem.Status -eq [Net.WebExceptionStatus]::Timeout) { return $true }
+        if ($errorItem -is [Net.WebException] -and $errorItem.Status -in $dropped) { return $true }
+        if ($errorItem -is [IO.IOException] -or $errorItem -is [Net.Sockets.SocketException]) { return $true }
     }
     return ($status -eq 408 -or (Test-CloudTransientFailure $Exception))
 }
@@ -766,6 +800,33 @@ function Remove-CloudUploadSession {
     catch { Write-CloudLog "WARN could not cancel an upload session: $($_.Exception.Message)" }
 }
 
+function Get-CloudUploadSessionNextOffset {
+    param([string]$UploadUrl, [string]$What)
+    # Asks an upload session which byte it expects next: the start of the first entry of its
+    # nextExpectedRanges ("26214400-" or "26214400-52428799"). -1 when the session is gone (404).
+    try {
+        $status = Invoke-CloudTransferRequest -What $What -Request {
+            $request = [Net.HttpWebRequest]::Create($UploadUrl)
+            $request.Method = 'GET'
+            $request.Timeout = 60000
+            $response = $request.GetResponse()
+            try {
+                $reader = New-Object IO.StreamReader($response.GetResponseStream())
+                try { $reader.ReadToEnd() | ConvertFrom-Json }
+                finally { $reader.Dispose() }
+            }
+            finally { $response.Dispose() }
+        }
+    }
+    catch {
+        if ((Get-CloudResponseStatus $_.Exception) -eq 404) { return [long]-1 }
+        throw
+    }
+    $first = [string](@($status.nextExpectedRanges) | Select-Object -First 1)
+    if ($first -notmatch '^(\d+)-') { throw "The upload session did not report the next byte it expects ('$first')." }
+    return [long]$Matches[1]
+}
+
 function Send-CloudFile {
     param([string]$DriveId, [string]$RelativePath, [string]$LocalPath, $RemoteItem, [switch]$ForceUploadSession, [switch]$CreateOnly)
     if($CreateOnly -and $null -ne $RemoteItem){throw 'Create-only upload cannot replace a cloud item.'}
@@ -798,7 +859,9 @@ function Send-CloudFile {
         Assert-CloudUploadedName -DriveId $DriveId -Uploaded $created -ExpectedName $leaf -ParentId $parentId
         return $created
     }
-    if ($length -le 250MB -and -not $ForceUploadSession -and -not $CreateOnly) {
+    # One Graph request must finish within the 120-second client timeout, so a single PUT carries
+    # at most 10 MiB; a larger file goes through an upload session in 10 MiB chunks.
+    if ($length -le 10MB -and -not $ForceUploadSession -and -not $CreateOnly) {
         $headers = @{}
         if ($null -ne $RemoteItem) { $headers['If-Match'] = [string]$RemoteItem.eTag }
         $uploaded = Invoke-CloudGraph -Method PUT -Uri $contentUri -InputFilePath $LocalPath -Headers $headers
@@ -832,12 +895,17 @@ function Send-CloudFile {
         $checkNameBeforeCommit = $null -eq $RemoteItem
     }
     if (-not $session.uploadUrl) { throw 'Graph did not return an upload URL.' }
+    # A session that has gone (404) is started once more with the same request.
+    $sessionBody = if ($null -eq $RemoteItem -and -not $checkNameBeforeCommit) { '{"item":{"@microsoft.graph.conflictBehavior":"fail"}}' } else { $null }
+    $restarted = $false
     $file = [IO.File]::Open($LocalPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
         $buffer = New-Object byte[] (10MB)
         $offset = [long]0
         $response = $null
+        $failures = 0
         while ($offset -lt $length) {
+            [void]$file.Seek($offset, [IO.SeekOrigin]::Begin)
             $count = $file.Read($buffer, 0, [int][Math]::Min($buffer.Length, $length - $offset))
             if ($count -le 0) { throw 'Unexpected end of local file during upload.' }
             if ($checkNameBeforeCommit -and $offset + $count -ge $length) {
@@ -853,11 +921,50 @@ function Send-CloudFile {
                     throw $conflict
                 }
             }
-            # The same byte range is sent again after a throttle pause or a server error.
-            $response = Invoke-CloudTransferRequest -What "upload chunk at byte $offset of $RelativePath" -Request {
-                Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
+            if ($null -ne $RemoteItem -and $offset -gt 0 -and $offset + $count -ge $length) {
+                # If-Match was checked when the session was created, but the earlier chunks took
+                # time. The last chunk commits the file: if the cloud version changed meanwhile,
+                # it would replace that newer version.
+                $current = $null
+                try { $current = Invoke-CloudGraph -Method GET -Uri ('https://graph.microsoft.com/v1.0/drives/{0}/items/{1}' -f [Uri]::EscapeDataString($DriveId), [Uri]::EscapeDataString([string]$RemoteItem.id)) }
+                catch { Remove-CloudUploadSession -UploadUrl ([string]$session.uploadUrl); throw }
+                if ([string]$current.eTag -ne [string]$RemoteItem.eTag) {
+                    Remove-CloudUploadSession -UploadUrl ([string]$session.uploadUrl)
+                    throw 'Local and cloud versions both changed; the cloud file changed during the upload, which was cancelled before its last chunk. Manual conflict review required.'
+                }
             }
-            $offset += $count
+            # A throttled chunk is sent again at the same range. After any other failure the session
+            # is asked which byte it expects next, so a range it already kept is never sent twice.
+            $failure = $null
+            try {
+                $response = Invoke-CloudTransferRequest -What "upload chunk at byte $offset of $RelativePath" -Attempts 1 -Request {
+                    Send-CloudChunk -UploadUrl ([string]$session.uploadUrl) -Buffer $buffer -Count $count -Offset $offset -Total $length
+                }
+            }
+            catch { $failure = $_ }
+            if ($null -eq $failure) {
+                $offset += $count
+                $failures = 0
+                continue
+            }
+            $status = Get-CloudResponseStatus $failure.Exception
+            $failures++
+            if (($status -ne 404 -and $status -ne 416 -and -not (Test-CloudChunkRetryable $failure.Exception)) -or $failures -ge 3) { throw $failure }
+            Write-CloudLog "WARN upload chunk at byte $offset of $RelativePath failed (attempt $failures of 3); continuing where the upload session says: $($failure.Exception.Message)"
+            if ($status -ne 404 -and $status -ne 416) { Start-Sleep -Seconds (5 * $failures) }
+            $next = [long]-1
+            if ($status -ne 404) { $next = Get-CloudUploadSessionNextOffset -UploadUrl ([string]$session.uploadUrl) -What "status of the upload session of $RelativePath" }
+            if ($next -lt 0) {
+                # The session has gone (expired or ended by the service). Start one new session.
+                if ($restarted) { throw $failure }
+                $restarted = $true
+                Write-CloudLog "WARN the upload session of $RelativePath has gone; starting a new one from byte 0."
+                $session = Invoke-CloudGraph -Method POST -Uri $sessionUri -Body $sessionBody -Headers $headers
+                if (-not $session.uploadUrl) { throw 'Graph did not return an upload URL.' }
+                $next = 0
+            }
+            if ($next -gt $length) { throw "The upload session expects byte $next of a $length-byte file." }
+            $offset = $next
         }
         if (-not $response.id) { throw 'Cloud upload did not return a completed file.' }
         # Check what the service actually stored: an empty session body does not guarantee

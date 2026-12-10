@@ -570,6 +570,8 @@ Invoke-CloudGraph -Method GET -Uri 'https://graph.invalid/second'
             function Write-CloudLog { }
             function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) if ($Milliseconds) { [Threading.Thread]::Sleep($Milliseconds) } else { $script:slept += @($Seconds) } }
             function Invoke-CloudGraph { return @{ uploadUrl = 'https://upload.invalid/session' } }
+            # After a server error the session is asked for its next range; it kept nothing.
+            function Get-CloudUploadSessionNextOffset { param($UploadUrl, $What) return [long]0 }
             function Send-CloudChunk {
                 $script:sends++
                 switch ($script:sends) {
