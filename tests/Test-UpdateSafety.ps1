@@ -278,6 +278,13 @@ public static class DummyTray {
 
 $oldUpdater = (& git -C $GitRoot show ('{0}:Update-OneDriveSyncMonitor.ps1' -f $OldUpdaterCommit)) -join "`r`n"
 Assert ($LASTEXITCODE -eq 0 -and $oldUpdater -match 'Start-InstalledMonitor') "Cannot read the $OldUpdaterCommit updater from $GitRoot"
+# Only its update decision runs (Invoke-LegacyUpdateCheck), never its loop.
+$oldMonitor = (& git -C $GitRoot show ('{0}:OneDriveSyncMonitor.ps1' -f $OldUpdaterCommit)) -join "`r`n"
+Assert ($LASTEXITCODE -eq 0 -and $oldMonitor -match 'LastUpdateCheckUtc') "Cannot read the $OldUpdaterCommit monitor from $GitRoot"
+# A 1.7.28 config.json, with a webhook protected for this user as the installer stores it.
+$legacyConfig = [ordered]@{ WebhookUrlProtected = (ConvertTo-SecureString 'https://example.invalid/hook' -AsPlainText -Force | ConvertFrom-SecureString)
+    ComputerName = 'PC01'; DiagnosticsStaleMinutes = 30; StallMinutes = 15; ReminderMinutes = 60; AutoUpdateEnabled = $true
+    NotifyItEmailEnabled = $false; SafeRecoveryEnabled = $false; StallRestartEnabled = $true; Repository = 'test/test'; UpdateCheckHours = 24 }
 
 # Fake Graph runtime for the multi-library setup: a manifest-only module, never the real SDK.
 $graphSource = Join-Path $testRoot 'graph\Microsoft.Graph.Authentication\2.41.0'
@@ -324,14 +331,14 @@ function New-ProgramSet {
 
 function New-Package {
     # A release package folder, and the zip staged in the install as the monitor would hand it over.
-    param([string]$Scenario, [string]$Install, [switch]$SilentMonitor, [switch]$FailEnable, [switch]$MultiLibrary)
+    param([string]$Scenario, [string]$Install, [switch]$SilentMonitor, [switch]$FailEnable, [switch]$MultiLibrary, [string]$Version = '9.9.9')
     $dir = Join-Path $Scenario 'package'
-    New-ProgramSet -Dir $dir -Version '9.9.9' -SilentMonitor:$SilentMonitor -FailEnable:$FailEnable -MultiLibraryPackage:$MultiLibrary
+    New-ProgramSet -Dir $dir -Version $Version -SilentMonitor:$SilentMonitor -FailEnable:$FailEnable -MultiLibraryPackage:$MultiLibrary
     $stage = Join-Path $Install ('.OneDriveSyncMonitor-update-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     $zip = Join-Path $stage 'release.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip)
-    [pscustomobject]@{ Dir = $dir; Zip = $zip; Sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() }
+    [pscustomobject]@{ Dir = $dir; Zip = $zip; Sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); Version = $Version }
 }
 
 function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$Message) {
@@ -371,9 +378,9 @@ function New-OldInstall {
     # Version 9.9.8, running: monitor from its task, tray, and sync as asked. Returns what it looked like.
     param([string]$Scenario, [switch]$Supervisor, [switch]$Backup, [switch]$MultiLibrary, [string]$SupervisorStop, [string]$UpdaterText,
         # Task Scheduler refused, as on some servers: the monitor runs from its startup entry.
-        [switch]$NoTask)
+        [switch]$NoTask, [string]$Version = '9.9.8')
     $install = Join-Path $Scenario 'install'
-    New-ProgramSet -Dir $install -Version '9.9.8' -UpdaterText $UpdaterText
+    New-ProgramSet -Dir $install -Version $Version -UpdaterText $UpdaterText
     [IO.File]::WriteAllText((Join-Path $install 'config.json'),
         '{"Repository":"test/test","AutoUpdateEnabled":true,"ForcedSyncTime":"05:00","UpdateTime":"04:15","UpdateCheckHours":24}')
     [IO.File]::WriteAllText((Join-Path $install 'state.json'), '{"Data":"kept"}')
@@ -408,7 +415,7 @@ function New-OldInstall {
     if ($Backup) { [IO.File]::WriteAllText((Join-Path $install 'cloud-backup.json'), '{}') }
     if ($NoTask) { Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden } else { Start-ScheduledTask -TaskName 'OneDrive Sync Monitor' }
     Start-Process -FilePath (Join-Path $install 'OneDriveSyncMonitorTray.exe')
-    Wait-Until { (Get-MonitorLog $install) -match 'monitor started \(version=9\.9\.8' } 30 'old monitor start'
+    Wait-Until { (Get-MonitorLog $install) -match ('monitor started \(version=' + [regex]::Escape($Version)) } 30 'old monitor start'
     if ($Supervisor) { Wait-Until { @(Get-ChildItem -LiteralPath $install -Filter 'supervisor-*.held').Count } 30 'old supervisor start' }
     if ($Backup) { Wait-Until { @(Get-ScriptProcesses (Join-Path $install 'OneDriveCloudBackup.ps1')).Count } 30 'old backup start' }
     Wait-Until { @(Get-OwnedTrayProcesses -InstallPath $install).Count } 30 'old tray start'
@@ -421,9 +428,28 @@ function Invoke-Quiet([string]$Path, [hashtable]$Arguments) {
 }
 
 function Invoke-Updater($Old, $Package, [hashtable]$Extra = @{}) {
-    $arguments = @{ Repository = 'test/test'; ReleaseTag = 'v9.9.9'; PackagePath = $Package.Zip; ExpectedSha256 = $Package.Sha256
+    $arguments = @{ Repository = 'test/test'; ReleaseTag = 'v' + $Package.Version; PackagePath = $Package.Zip; ExpectedSha256 = $Package.Sha256
         InstallPath = $Old.Install; MonitorPid = 0 } + $Extra
     Invoke-Quiet -Path (Join-Path $Old.Install 'Update-OneDriveSyncMonitor.ps1') -Arguments $arguments
+}
+
+function Invoke-LegacyUpdateCheck([string]$Install) {
+    # The 1.7.28 monitor's update check at its start, from its real code, against this install's
+    # config.json. GitHub offers 1.8.0; returns how many installs it would start.
+    $dir = Join-Path (Split-Path -Parent $Install) 'legacy-monitor'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dir 'OneDriveSyncMonitor.ps1'), $oldMonitor)
+    [IO.File]::WriteAllText((Join-Path $dir 'version.json'), '{"version":"1.7.28"}')
+    & {
+        . (Join-Path $dir 'OneDriveSyncMonitor.ps1') -LoadFunctionsOnly -ConfigPath (Join-Path $Install 'config.json') `
+            -LogPath (Join-Path $dir 'monitor.log') -StatePath (Join-Path $dir 'state.json') -CloudStatePath (Join-Path $dir 'cloud-backup-state.json')
+        $script:legacyInstalls = 0
+        function Get-GhCliPath { throw 'gh is not installed' }
+        function Get-LatestReleaseInfo { [pscustomobject]@{ tag_name = 'v1.8.0'; assets = @() } }
+        function Start-ReleaseUpdate { $script:legacyInstalls++; $true }
+        Invoke-SelfUpdateCheck -Config (Get-MonitorConfig) | Out-Null
+        $script:legacyInstalls
+    }
 }
 
 function Get-Status([string]$Install) { [IO.File]::ReadAllText((Join-Path $Install 'update-status.json')) | ConvertFrom-Json }
@@ -447,7 +473,7 @@ function Assert-OneSupervisor([string]$Install, [string]$When) {
     Assert ($found.Count -eq 1) "expected one sync supervisor $When, found $($found.Count) ($(@($found.ProcessId) -join ', ')); started: $($held -join ', ')"
 }
 
-function Assert-OldVersionRestored($Old, [long]$Offset) {
+function Assert-OldVersionRestored($Old, [long]$Offset, [string]$Version = '9.9.8') {
     Assert-SameHashes $Old.Hashes (Get-ProgramHashes $Old.Install) 'program files after rollback'
     if ($Old.TaskXml) { Assert ($global:FakeTask -and $global:FakeTask.Xml -ceq $Old.TaskXml) 'scheduled task was not restored exactly' }
     else { Assert (-not $global:FakeTask) 'a scheduled task appeared' }
@@ -455,7 +481,7 @@ function Assert-OldVersionRestored($Old, [long]$Offset) {
     Assert (-not (Test-Path -LiteralPath (Join-Path $Old.Install '.previous'))) '.previous was left after a complete rollback'
     Assert (-not (Test-Path -LiteralPath (Join-Path $Old.Install 'cloud-backup.stop'))) 'cloud-backup.stop was left behind'
     Assert (-not (Test-Path -LiteralPath (Join-Path $Old.Install 'libraries\supervisor.stop'))) 'supervisor.stop was left behind'
-    Assert-OneMonitor $Old.Install $Offset '9.9.8'
+    Assert-OneMonitor $Old.Install $Offset $Version
     Assert (@(Get-OwnedTrayProcesses -InstallPath $Old.Install).Count -eq 1) 'tray is not running after rollback'
 }
 
@@ -685,6 +711,8 @@ try {
         Invoke-Updater $old $package
         $status = Get-Status $old.Install
         Assert ($status.Result -eq 'Deferred' -and $status.Detail -match 'forced sync is running') "status: $($status | ConvertTo-Json -Compress)"
+        # B5: nothing was installed, so it is no attempt for the monitor's 6-hour back-off after a failure.
+        Assert ([string]::IsNullOrEmpty([string]$status.AttemptUtc) -and $status.TargetVersion -eq '9.9.9' -and $status.Trigger -eq 'Scheduled') "deferral recorded as an attempt: $($status | ConvertTo-Json -Compress)"
         Assert ($global:OdsmStopLog.Count -eq 0 -and -not ($global:OdsmCalls -match 'task|run-')) "something was stopped or changed: $($global:OdsmCalls -join ', ')"
         Assert ((Get-ProcessText $supervisorPid) -and (Get-ProcessText $monitorPid)) 'sync supervisor or monitor was stopped'
         Assert (-not (Test-Path -LiteralPath (Join-Path $old.Install 'libraries\supervisor.stop')) -and -not (Test-Path -LiteralPath (Join-Path $old.Install 'cloud-backup.stop'))) 'stop files were written'
@@ -693,6 +721,62 @@ try {
         # A person running the installer by hand is not held back.
         Invoke-Quiet -Path (Join-Path $package.Dir 'Install-OneDriveSyncMonitor.ps1') -Arguments @{ InstallPath = $old.Install }
         Assert ([IO.File]::ReadAllText((Join-Path $old.Install 'version.json')) -match '9\.9\.9') 'hand-run install was blocked'
+    }
+
+    Invoke-Scenario 'unreadable-forced-sync-defers-update' {
+        param($scenario)
+        # B8: a forced-sync.json that cannot be read on any try (being replaced, or torn) may be a
+        # running forced sync, so the update waits.
+        $old = New-OldInstall -Scenario $scenario -Supervisor
+        [IO.File]::WriteAllText((Join-Path $old.Install 'libraries\forced-sync.json'), '{"Status":"Runn')
+        $package = New-Package -Scenario $scenario -Install $old.Install
+        Invoke-Updater $old $package
+        $status = Get-Status $old.Install
+        Assert ($status.Result -eq 'Deferred' -and $status.Detail -match 'cannot be read') "status: $($status | ConvertTo-Json -Compress)"
+        Assert ($global:OdsmStopLog.Count -eq 0 -and -not ($global:OdsmCalls -match 'task|run-')) "something was stopped or changed: $($global:OdsmCalls -join ', ')"
+        Assert-SameHashes $old.Hashes (Get-ProgramHashes $old.Install) 'program files after a deferred update'
+    }
+
+    # B10: a 1.7.28 server updates through its own monitor and updater (real 1.7.28 code from git): the
+    # updater runs the new package's installer without -FromUpdater, so the installer verifies the new
+    # monitor itself and rolls back on its own. The 1.7.28 monitor checks at every start and keeps no
+    # record of a failed attempt.
+    Invoke-Scenario 'legacy-1.7.28-update' {
+        param($scenario)
+        $old = New-OldInstall -Scenario $scenario -Supervisor -UpdaterText $oldUpdater -Version '1.7.28'
+        [IO.File]::WriteAllText((Join-Path $old.Install 'config.json'), ($legacyConfig | ConvertTo-Json))
+        $package = New-Package -Scenario $scenario -Install $old.Install -Version '1.8.0'
+        $offset = Get-LogLength $old.Install
+        Invoke-Updater $old $package @{ PowerShellPath = $powershell }
+        $log = Get-MonitorLog $old.Install $offset
+        Assert ($log -match 'updated from test/test release v1\.8\.0') "1.7.28 updater did not finish: $log"
+        Assert-SameHashes (Get-ProgramHashes $package.Dir) (Get-ProgramHashes $old.Install) 'installed files and package'
+        Assert-OneMonitor $old.Install $offset '1.8.0'
+        Assert-OneSupervisor $old.Install 'after the update'
+        $config = [IO.File]::ReadAllText((Join-Path $old.Install 'config.json')) | ConvertFrom-Json
+        Assert ($config.AutoUpdateEnabled -eq $true -and $config.WebhookUrlProtected -eq $legacyConfig.WebhookUrlProtected -and $config.ComputerName -eq 'PC01' -and
+            $config.NotifyItEmailEnabled -eq $false -and $config.SafeRecoveryEnabled -eq $false -and $config.StallRestartEnabled -eq $true -and
+            $config.Repository -eq 'test/test' -and $null -eq $config.UpdateCheckHours) "config after the update: $($config | ConvertTo-Json -Compress)"
+    }
+
+    Invoke-Scenario 'legacy-1.7.28-failed-install-stops-retry' {
+        param($scenario)
+        $old = New-OldInstall -Scenario $scenario -Supervisor -UpdaterText $oldUpdater -Version '1.7.28'
+        [IO.File]::WriteAllText((Join-Path $old.Install 'config.json'), ($legacyConfig | ConvertTo-Json))
+        Assert ((Invoke-LegacyUpdateCheck $old.Install) -eq 1) 'the 1.7.28 monitor did not take the update offered.'
+        $package = New-Package -Scenario $scenario -Install $old.Install -Version '1.8.0' -FailEnable
+        $offset = Get-LogLength $old.Install
+        Invoke-Updater $old $package @{ PowerShellPath = $powershell }
+        $log = Get-MonitorLog $old.Install $offset
+        Assert ($log -match 'update failed: stub enable failed') "1.7.28 updater did not see the failure: $log"
+        Assert-OldVersionRestored $old $offset '1.7.28'
+        Assert-OneSupervisor $old.Install 'after rollback'
+        # The rollback restarted the 1.7.28 monitor; its first check must not start the same install again.
+        Assert ((Invoke-LegacyUpdateCheck $old.Install) -eq 0) 'the restored 1.7.28 monitor would install the failing release again at once.'
+        $config = [IO.File]::ReadAllText((Join-Path $old.Install 'config.json')) | ConvertFrom-Json
+        Assert ($config.AutoUpdateEnabled -eq $false -and $config.WebhookUrlProtected -eq $legacyConfig.WebhookUrlProtected -and $config.ComputerName -eq 'PC01' -and
+            $config.Repository -eq 'test/test') "config after the failed update: $($config | ConvertTo-Json -Compress)"
+        Assert ($log -match 'automatic updates turned off') "reason not logged: $log"
     }
 
     Invoke-Scenario 'crash-mid-copy-repaired' {
