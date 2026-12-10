@@ -18,6 +18,7 @@ $script:Passed = New-Object 'System.Collections.Generic.List[string]'
 $stubCode = @'
 $script:RealRepair = ${function:Invoke-CloudPathRepair}
 $script:RealChangedPaths = ${function:Get-CloudRemoteChangedPaths}
+$script:RealCloudFilesState = ${function:Get-LibraryCloudFilesState}
 [void](Get-LibraryCloudFilesState -Path $env:TEMP)   # load the native helper before it is stubbed
 $script:Start = [DateTime]::SpecifyKind([DateTime]'2026-12-10T22:30:00', 'Utc')   # 05:30 in UTC+7
 $script:Now = $script:Start
@@ -77,8 +78,8 @@ function Get-CloudRemoteChangedPaths {
     if ($null -ne $Result) { $Result.Pages = $read; $Result.Complete = ($position -ge $pages.Count); $Result.Tracked = $tracked; $Result.Untracked = $untracked; $Result.Unresolved = $unresolved; $Result.Stopped = $stopped }
     return $found.ToArray()
 }
-function New-TestItem([string]$Path, [string]$RemoteId, [DateTime]$Modified, [switch]$Deleted) {
-    return [pscustomobject]@{ Path = $Path; RemoteId = $RemoteId; Size = [long]10; LastModifiedUtc = $Modified; Deleted = [bool]$Deleted }
+function New-TestItem([string]$Path, [string]$RemoteId, [DateTime]$Modified, [switch]$Deleted, [long]$Size = 10) {
+    return [pscustomobject]@{ Path = $Path; RemoteId = $RemoteId; Size = $Size; LastModifiedUtc = $Modified; Deleted = [bool]$Deleted }
 }
 function New-TestResult {
     param([string]$Path, $Config, [int]$Pushed = 0, [int]$Pulled = 0, [int]$Deferred = 0, [string]$Failure = '', $KnownEntry = $null)
@@ -163,10 +164,11 @@ function Reset-TestDoubles {
 function Set-KillScenario {
     param($Env)
     $lib = $Env.Lib
-    foreach ($i in 1..5) { [void](Add-TestFile $lib "docs\f$i.txt") }
+    # The feed's untracked changes are applied here: the cloud size (10 bytes) and cloud time.
+    $modified = $script:Start.AddDays(-2)
+    foreach ($i in 1..5) { [IO.File]::SetLastWriteTimeUtc((Add-TestFile $lib "docs\f$i.txt" 'ten bytes!'), $modified) }
     [void](Add-TestFile $lib 'docs\pull.dwg')
     Add-TestBaseline $lib 'docs\pull.dwg'
-    $modified = [DateTime]::UtcNow.AddDays(-2)
     $script:Feed[$lib.DriveId] = @(
         @{ Tracked = @('docs\pull.dwg'); Untracked = @(New-TestItem 'docs\f1.txt' 'r1' $modified) },
         @{ Tracked = @(); Untracked = @(New-TestItem 'docs\f2.txt' 'r2' $modified) },
@@ -226,7 +228,8 @@ try {
     Assert ([TimeZoneInfo]::Local.Id -ne 'AUS Eastern Standard Time') 'The test needs a machine zone other than Sydney.'
     $sydney = Get-LibrarySyncOptions; $sydney.ForcedSyncTimeZone = 'AUS Eastern Standard Time'
     & $marker '20261210-0500'
-    Remove-Item -LiteralPath (Join-Path $root 'forced-sync.json')
+    # No run record at all: a .last-good copy would be read in its place (an interrupted save).
+    Remove-Item -LiteralPath (Join-Path $root 'forced-sync.json'), (Join-Path $root 'forced-sync.json.last-good')
     Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T17:59:00') -Options $sydney -Root $root)) 'Sydney 04:59 was due.'
     $sydneyDue = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T18:00:00') -Options $sydney -Root $root
     Assert ($sydneyDue.Action -eq 'Run' -and $sydneyDue.Slot.Id -eq '20261211-0500') 'Sydney 05:00 (18:00 UTC) was not due.'
@@ -235,7 +238,7 @@ try {
     # Off: the day is marked handled without a run. First start long after the due time: no "missed".
     $off = Get-LibrarySyncOptions; $off.ForcedSyncEnabled = $false
     Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T22:30:00') -Options $off -Root $root).Action -eq 'Skip') 'Forced sync ran while it was off.'
-    Remove-Item -LiteralPath (Join-Path $root 'forced-sync-schedule.json')
+    Remove-Item -LiteralPath (Join-Path $root 'forced-sync-schedule.json'), (Join-Path $root 'forced-sync-schedule.json.last-good')
     Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T09:00:00') -Options $options -Root $root).Action -eq 'Skip') 'The first start of 1.8.0 reported a missed run.'
     # Manual request when the day is handled; a Running record resumes or is closed.
     & $marker '20261211-0500'
@@ -267,9 +270,11 @@ $env2 = New-TestEnv
         # The evening sweep is not due: end-of-day files are in the forced run all the same.
         $state.LastEveningSweepUtc = [DateTime]::UtcNow.ToString('o')
     }
-    $bTime = (Get-Item -LiteralPath (Join-Path $lib.Source 'docs\b.pdf')).LastWriteTimeUtc
+    $bItem = Get-Item -LiteralPath (Join-Path $lib.Source 'docs\b.pdf')
+    $bTime = $bItem.LastWriteTimeUtc
+    # Applied: OneDrive wrote the cloud version (its size, its time) to docs\b.pdf.
     $script:Feed[$lib.DriveId] = @(
-        @{ Tracked = @('docs\a.dwg'); Untracked = @((New-TestItem 'docs\b.pdf' 'rb' $bTime.AddMinutes(-1)), (New-TestItem '' 'gone' $bTime -Deleted)) },
+        @{ Tracked = @('docs\a.dwg'); Untracked = @((New-TestItem 'docs\b.pdf' 'rb' $bTime -Size $bItem.Length), (New-TestItem '' 'gone' $bTime -Deleted)) },
         @{ Tracked = @(); Untracked = @() })
     $record = Invoke-TestForcedRun $env2
     $entry = @($record.Libraries)[0]
@@ -489,9 +494,9 @@ foreach ($stage in 'CloudChanges', 'LocalSweep', 'Transfers', 'Settle') {
 `$script:ForcedSyncTransferBatch = 2
 `$hook = { [IO.File]::WriteAllText('$marker', 'x'); Start-Sleep -Seconds 600 }
 `$pages = @(
-    @{ Tracked = @('docs\pull.dwg'); Untracked = @(New-TestItem 'docs\f1.txt' 'r1' ([DateTime]::UtcNow.AddDays(-2))) },
-    @{ Tracked = @(); Untracked = @(New-TestItem 'docs\f2.txt' 'r2' ([DateTime]::UtcNow.AddDays(-2))) },
-    @{ Tracked = @(); Untracked = @(New-TestItem 'docs\f3.txt' 'r3' ([DateTime]::UtcNow.AddDays(-2))) })
+    @{ Tracked = @('docs\pull.dwg'); Untracked = @(New-TestItem 'docs\f1.txt' 'r1' (`$script:Start.AddDays(-2))) },
+    @{ Tracked = @(); Untracked = @(New-TestItem 'docs\f2.txt' 'r2' (`$script:Start.AddDays(-2))) },
+    @{ Tracked = @(); Untracked = @(New-TestItem 'docs\f3.txt' 'r3' (`$script:Start.AddDays(-2))) })
 `$script:Feed[`$env8.Lib.DriveId] = `$pages
 `$script:RepairHook = {
     param(`$Path, `$Known, `$DeferDownload, `$Config)
@@ -612,10 +617,12 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     $target = [pscustomobject]@{ SourceRoot = $lib.Source; DriveId = $lib.DriveId; LibraryWebUrl = $lib.Mapping.LibraryWebUrl }
     $script:LibrarySyncOptions = Get-LibrarySyncOptions   # as a cycle sets it: lock and temp files are excluded
     $cloudTime = [DateTime]::UtcNow.AddHours(-1)
-    $current = Add-TestFile $lib 'p\current.dwg'
-    $old = Add-TestFile $lib 'p\old.dwg'; [IO.File]::SetLastWriteTimeUtc($old, $cloudTime.AddHours(-5))
+    # Applied means the cloud size (New-TestItem: 10 bytes) and the cloud time within 2 seconds.
+    $cloudText = 'ten bytes!'
+    $current = Add-TestFile $lib 'p\current.dwg' $cloudText; [IO.File]::SetLastWriteTimeUtc($current, $cloudTime)
+    $old = Add-TestFile $lib 'p\old.dwg' $cloudText; [IO.File]::SetLastWriteTimeUtc($old, $cloudTime.AddHours(-5))
     # An online-only placeholder: offline attribute, and no one may open it (proves metadata only).
-    $placeholder = Add-TestFile $lib 'p\placeholder.dwg'
+    $placeholder = Add-TestFile $lib 'p\placeholder.dwg' $cloudText
     [IO.File]::SetLastWriteTimeUtc($placeholder, $cloudTime)
     [IO.File]::SetAttributes($placeholder, [IO.FileAttributes]::Offline)
     $awaiting = Read-LibraryAwaiting $lib.Folder
@@ -637,17 +644,17 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     Save-LibraryAwaiting $lib.Folder $awaiting
     $saved = @(Read-LibraryJson (Join-Path $lib.Folder 'awaiting.json'))
     Assert ($saved.Count -eq 2 -and ($saved[0].PSObject.Properties.Name -join ',') -eq 'Path,RemoteId,Size,LastModifiedUtc,FirstSeenUtc,Deleted') 'awaiting.json is not a list of {Path, RemoteId, Size, LastModifiedUtc, FirstSeenUtc, Deleted}.'
-    # Prune: OneDrive applied the change (newer local write time), or the path is ignored now.
+    # Prune: OneDrive applied the change (cloud size and write time), or the path is ignored now.
     $awaiting = Read-LibraryAwaiting $lib.Folder
     [IO.File]::SetLastWriteTimeUtc($old, $cloudTime)
     Assert ((Update-LibraryAwaiting -Target $target -Folder $lib.Folder -Awaiting $awaiting -MaxSeconds 0) -and ($awaiting.Keys -join ',') -ceq 'path:p\noid.dwg') 'An applied change was not pruned.'
-    # The feed does not always know the cloud time (MinValue): then the file existing is enough.
+    # The feed does not always know the cloud time (MinValue): then the cloud size is enough.
     $unknown = [DateTime]::MinValue
     [void](Add-LibraryAwaitingItems -Target $target -Awaiting $awaiting -Items @((New-TestItem 'p\current.dwg' 'u1' $unknown), (New-TestItem 'p\later.dwg' 'u2' $unknown)) -NowUtc $script:Now)
     Assert (-not $awaiting.ContainsKey('u1') -and $awaiting.ContainsKey('u2')) 'An item with an unknown cloud time was judged wrongly.'
     Save-LibraryAwaiting $lib.Folder $awaiting
     $awaiting = Read-LibraryAwaiting $lib.Folder
-    [void](Add-TestFile $lib 'p\later.dwg')
+    [void](Add-TestFile $lib 'p\later.dwg' $cloudText)
     Assert ((Update-LibraryAwaiting -Target $target -Folder $lib.Folder -Awaiting $awaiting -MaxSeconds 0) -and -not $awaiting.ContainsKey('u2')) 'An applied item with an unknown cloud time was not pruned.'
     [IO.File]::SetAttributes($placeholder, [IO.FileAttributes]::Normal)
     Reset-TestDoubles
@@ -663,7 +670,12 @@ $script:Passed.Add('resume after a kill in CloudChanges, LocalSweep, Transfers a
     $target = [pscustomobject]@{ SourceRoot = $lib.Source; DriveId = $lib.DriveId }
     $files = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($i in 1..8000) { $files["t\missing$i.txt"] = @{ Signature = '1|1'; ETag = 'e' } }
+    # The scan pool copies the supervisor's own functions only, so it would get no cloud-state
+    # helper while the stub replaces it (the scan runs with Stop): the real one while it is made.
+    $stub = ${function:Get-LibraryCloudFilesState}
+    ${function:Get-LibraryCloudFilesState} = $script:RealCloudFilesState
     Start-LibraryBackgroundScan -Target $target -Folder $lib.Folder -Files $files -Seconds 60
+    ${function:Get-LibraryCloudFilesState} = $stub
     # The cycle removes and re-adds tracked entries for the whole life of the scan (audit repro-scan-race2).
     $changes = 0; $keys = @($files.Keys)
     while (-not $script:LibraryScanJobs[$lib.Folder].Handle.IsCompleted) { $key = $keys[$changes % $keys.Count]; $value = $files[$key]; $files.Remove($key); $files[$key] = $value; $changes++; if ($changes % 200 -eq 0) { Start-Sleep -Milliseconds 5 } }

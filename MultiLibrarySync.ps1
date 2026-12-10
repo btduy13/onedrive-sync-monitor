@@ -306,7 +306,8 @@ function Test-LibraryIgnoredPath {
     if($null -ne $script:LibraryUserIgnored -and $script:LibraryUserIgnored.Contains($Path)){return $true}
     if($null -ne $script:LibrarySyncOptions -and (Get-LibraryFileClass -Path $Path) -eq 'Excluded'){return $true}
     $leaf=$Path.Substring($Path.LastIndexOf('\')+1)
-    return ($leaf -ieq 'desktop.ini' -or
+    # The engine's own pull work files (.partial.tmp, .prepull-backup): never a user file.
+    return ($leaf.StartsWith('.onedrive-sync-monitor-',[StringComparison]::OrdinalIgnoreCase) -or $leaf -ieq 'desktop.ini' -or
         $leaf -match '^\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' -or
         $Path -match '(^|\\)\.git(\\|$)')
 }
@@ -353,7 +354,8 @@ function Test-LibraryReviewRequired {
         'Cloud path is a folder',
         'Cloud item is not a downloadable file',
         'Local destination parent is missing',
-        'exceeds Microsoft''s 400-character SharePoint/OneDrive'
+        'exceeds Microsoft''s 400-character SharePoint/OneDrive',
+        'Local name has a character OneDrive cannot store'
     )){if($ErrorText.Contains($reason)){return $true}}
     return $false
 }
@@ -447,7 +449,21 @@ function Update-LibraryReviewPaths {
         try{
             $local=Resolve-CloudLocalFilePath -Config $Target -RelativePath $path
             $item=Get-CloudLocalFileItemIfPresent -LiteralPath $local
-            if($null -eq $item -or $item.PSIsContainer -or -not(Test-LocalContentPresent -Item $item)){continue}
+            if($null -eq $item -or $item.PSIsContainer){continue}
+            if(-not(Test-LocalContentPresent -Item $item)){
+                # Back as an online-only placeholder: OneDrive shows the cloud copy there. When that
+                # copy is still the verified baseline (same eTag), nothing differs: it leaves review.
+                # The placeholder is never opened; its baseline entry is kept.
+                $known=$State.Files[$path]
+                if($null -eq $known -or -not [string]$known.ETag){continue}
+                $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $path
+                if($null -eq $remote -or $null -eq $remote.file -or [string]$remote.eTag -cne [string]$known.ETag){continue}
+                [void]$cleared.Add($path)
+                $State.ReviewReasons.Remove($path) | Out-Null
+                Write-CloudLog "REVIEW-CLEARED $path (online-only placeholder; the cloud copy is the verified baseline)"
+                $resolved++
+                continue
+            }
             if(Test-LibraryFileBusy -FullPath $local -Item $item){continue}
             $remote=Get-RemoteItem -DriveId $Target.DriveId -RelativePath $path
             if($null -eq $remote -or $null -eq $remote.file){continue}
@@ -545,6 +561,11 @@ function New-LibraryScanState {
         InitialCompleted = $false
         InitialEntriesVisited = [long]0
         InitialFoldersVisited = [long]0
+        # Folders that could not be listed in this pass (the first five named) and in the last
+        # whole pass (see Get-LibraryLocalChangedPaths).
+        UnreadableFolders = 0
+        UnreadablePaths = @()
+        LastPassUnreadableFolders = 0
     }
 }
 
@@ -554,6 +575,26 @@ function Move-LibraryScanRecovery {
     $recovery = $ScanFile + '.recovery-' + $stamp + '-' + [guid]::NewGuid().ToString('N').Substring(0,8) + '.json'
     Move-Item -LiteralPath $ScanFile -Destination $recovery -Force -ErrorAction Stop
     return $recovery
+}
+
+function Remove-LibraryOldScanRecovery {
+    param([string]$Folder, [int]$Days = 7)
+    # A recovered scan cursor is kept for diagnosis for a week, then deleted: each one can be as
+    # large as scan.json, and nothing else removes them. Age from the name's stamp, or the file.
+    $removed = 0
+    try {
+        if (-not [IO.Directory]::Exists($Folder)) { return 0 }
+        $limit = (Get-LibraryUtcNow).AddDays(-$Days)
+        foreach ($file in [IO.Directory]::GetFiles($Folder, 'scan.json.recovery-*')) {
+            try {
+                $stamp = [DateTime]::MinValue
+                $name = [IO.Path]::GetFileName($file)
+                $made = if ($name -match '^scan\.json\.recovery-(\d{8}-\d{9})-' -and [DateTime]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmssfff', [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$stamp)) { $stamp } else { [IO.File]::GetLastWriteTimeUtc($file) }
+                if ($made -lt $limit) { [IO.File]::Delete($file); $removed++ }
+            } catch { }
+        }
+    } catch { }
+    return $removed
 }
 
 function Read-LibraryScanState {
@@ -611,12 +652,21 @@ function Get-LibraryLocalChangedPaths {
     # scans those entries again instead of losing what was found. Files is the tracked map and
     # is only read; a background scan gets its own copy. KnownBudget -1 checks every tracked
     # file; KnownSeconds > 0 bounds that check in time. Returns the found paths and how far
-    # the tree pass and the tracked check got.
+    # the tree pass and the tracked check got. A folder that cannot be listed is skipped but
+    # counted (UnreadableFolders): the tree is not complete (TreeComplete) while one could not be
+    # read, even when the pass got through the whole queue (PassDone).
     $scan=$Scan
+    # A cursor saved by an older version has no unreadable-folder counters yet.
+    foreach($field in 'UnreadableFolders','LastPassUnreadableFolders'){if(-not $scan.PSObject.Properties[$field]){$scan | Add-Member -NotePropertyName $field -NotePropertyValue 0}}
+    if(-not $scan.PSObject.Properties['UnreadablePaths']){$scan | Add-Member -NotePropertyName UnreadablePaths -NotePropertyValue @()}
     $entryBudget=if(-not $scan.InitialCompleted -and $MaxInitialEntries -gt 0){$MaxInitialEntries}else{$MaxEntries}
     $queue=New-Object 'System.Collections.Generic.List[string]'
     foreach($part in @($scan.Queue)){$queue.Add([string]$part)}
-    if($queue.Count -eq 0){$queue.Add('');$scan.Index=0}
+    if($queue.Count -eq 0){
+        $queue.Add('');$scan.Index=0
+        # A new pass: the count of the pass just finished is kept until this one is done.
+        if($entryBudget -gt 0){$scan.LastPassUnreadableFolders=[int]$scan.UnreadableFolders;$scan.UnreadableFolders=0;$scan.UnreadablePaths=@()}
+    }
     # Advance a cursor instead of shifting every queued folder on completion.
     # A large document library can have tens of thousands of pending folders.
     $queueHead=0
@@ -661,6 +711,13 @@ function Get-LibraryLocalChangedPaths {
             }catch{
                 # An unreadable root is a blocking fault, not an empty library.
                 if(-not $relative){throw}
+                # Any other folder is skipped, but it is counted and the first five are named and
+                # logged: what it holds was not swept, so the pass is not complete.
+                $scan.UnreadableFolders=[int]$scan.UnreadableFolders+1
+                if(@($scan.UnreadablePaths).Count -lt 5){
+                    $scan.UnreadablePaths=@(@($scan.UnreadablePaths)+@($relative))
+                    try{Add-LibraryLogEntry (Join-Path $DataRoot 'supervisor-error.log') ('{0:u} (non-fatal) A folder could not be read, so the sweep of {1} is not complete: {2} ({3})' -f [DateTime]::UtcNow,$Target.SourceRoot,$relative,$_.Exception.Message)}catch{}
+                }
                 $folderDone=$true
             }
             if($folderDone){
@@ -680,7 +737,7 @@ function Get-LibraryLocalChangedPaths {
                 if($name -ine '.git' -and -not($script:LibraryUserIgnored -and $script:LibraryUserIgnored.Contains($path))){$queue.Add($path)}
                 continue
             }
-            if(-not $entry.ContentPresent -or $name.StartsWith('~$') -or $name.EndsWith('.tmp') -or $name.StartsWith('.onedrive-sync-monitor') -or (Test-LibraryIgnoredPath $path)){continue}
+            if(-not $entry.ContentPresent -or $name.StartsWith('~$') -or $name.EndsWith('.tmp') -or $name.StartsWith('.onedrive-sync-monitor-',[StringComparison]::OrdinalIgnoreCase) -or (Test-LibraryIgnoredPath $path)){continue}
             $previous=$Files[$path]
             if(-not $previous -and $entry.CloudState -ge 0 -and ($entry.CloudState -band 0x8)){
                 if($baselineBudget -gt 0){$baselineBudget--;$changed.Add($path)}
@@ -691,7 +748,8 @@ function Get-LibraryLocalChangedPaths {
         }
     }
     finally { $cachedEntries=$null }
-    $treeComplete=($queueHead -eq $queue.Count)
+    $passDone=($queueHead -eq $queue.Count)
+    $treeComplete=$passDone -and [int]$scan.UnreadableFolders -eq 0
     # Re-check tracked files by size and modified time (no content read). The first cycle after
     # the supervisor starts checks all of them, so edits made while it was stopped or restarting
     # (the watcher was not running) are not left for the slow rolling scan; later cycles check
@@ -717,13 +775,15 @@ function Get-LibraryLocalChangedPaths {
     if($known.Length){$scan.KnownIndex=([int]$scan.KnownIndex+$checked)%$known.Length}
     if(-not $scan.InitialCompleted){
         $scan.InitialEntriesVisited=[long]$scan.InitialEntriesVisited+$count
-        if($treeComplete){$scan.InitialCompleted=$true}
+        # The first pass has visited the whole tree; unreadable folders are reported by count.
+        if($passDone){$scan.InitialCompleted=$true}
     }
     $scan.Queue=@($queue.GetRange($queueHead,$queue.Count-$queueHead).ToArray())
     $unique=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $found=New-Object 'System.Collections.Generic.List[string]'
     foreach($path in $changed){if($unique.Add($path)){$found.Add($path)}}
-    return [pscustomobject]@{Paths=$found.ToArray(); Scan=$scan; Entries=$count; TreeComplete=$treeComplete
+    return [pscustomobject]@{Paths=$found.ToArray(); Scan=$scan; Entries=$count; TreeComplete=$treeComplete; PassDone=$passDone
+        UnreadableFolders=[int]$scan.UnreadableFolders; UnreadablePaths=@($scan.UnreadablePaths)
         KnownChecked=$checked; KnownComplete=($KnownBudget -lt 0 -and $checked -ge $known.Length)}
 }
 
@@ -783,13 +843,17 @@ function Start-LibraryBackgroundScan {
     $copy = [hashtable]::new($Files, [StringComparer]::OrdinalIgnoreCase)
     $shell = [powershell]::Create(); $shell.RunspacePool = $script:LibraryScanPool
     [void]$shell.AddScript({
-        param($Target, $Folder, $Files, $Options, $UserIgnored, $KnownBudget, $Root, $Seconds)
+        param($Target, $Folder, $Files, $Options, $UserIgnored, $KnownBudget, $Root, $Seconds, $LogMaxBytes)
+        # A new runspace starts with Continue; the script's functions are written for Stop.
+        $ErrorActionPreference = 'Stop'
         $global:DataRoot = $Root
         $global:LibrarySyncOptions = $Options
         $global:LibraryUserIgnored = $UserIgnored
+        # The scan logs unreadable folders; without the limit every entry would rotate the log.
+        $global:LibraryLogMaxBytes = $LogMaxBytes
         $scan = Read-LibraryScanState -ScanFile (Join-Path $Folder 'scan.json') -SourceRoot $Target.SourceRoot
         Get-LibraryLocalChangedPaths -Target $Target -Files $Files -Scan $scan -MaxEntries 200000 -MaxInitialEntries 400000 -MaxSeconds $Seconds -KnownBudget $KnownBudget
-    }).AddArgument($Target).AddArgument($Folder).AddArgument($copy).AddArgument($script:LibrarySyncOptions).AddArgument($script:LibraryUserIgnored).AddArgument((Get-LibraryKnownBudget $Folder)).AddArgument($DataRoot).AddArgument($Seconds)
+    }).AddArgument($Target).AddArgument($Folder).AddArgument($copy).AddArgument($script:LibrarySyncOptions).AddArgument($script:LibraryUserIgnored).AddArgument((Get-LibraryKnownBudget $Folder)).AddArgument($DataRoot).AddArgument($Seconds).AddArgument($script:LibraryLogMaxBytes)
     $script:LibraryScanJobs[$Folder] = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke(); Started = [DateTime]::UtcNow }
 }
 
@@ -891,7 +955,10 @@ function Get-LibraryFileClass {
     if ($null -eq $Options) { $Options = Get-LibrarySyncOptions }
     $leaf = $Path.Substring($Path.LastIndexOf('\') + 1)
     foreach ($pattern in @($Options.ExcludedPatterns)) { if ($leaf -like $pattern) { return 'Excluded' } }
-    $extension = [IO.Path]::GetExtension($leaf).ToLowerInvariant()
+    # A plain last-dot split: [IO.Path]::GetExtension throws on a name with a control
+    # character or " < > |, which a file can carry on an SMB share or an older volume.
+    $dot = $leaf.LastIndexOf('.')
+    $extension = if ($dot -ge 0 -and $dot -lt $leaf.Length - 1) { $leaf.Substring($dot).ToLowerInvariant() } else { '' }
     if ($extension -and $extension -in @($Options.EndOfDayExtensions)) { return 'EndOfDay' }
     if ($extension -and $extension -in @($Options.PriorityExtensions)) { return 'Priority' }
     return 'Normal'
@@ -905,7 +972,11 @@ function Test-LibraryEndOfDaySweepDue {
     $mark = if ($Now -ge $todayMark) { $todayMark } else { $todayMark.AddDays(-1) }
     $last = $null
     $parsed = [DateTime]::MinValue
-    if ($State.LastEveningSweepUtc -and [DateTime]::TryParse([string]$State.LastEveningSweepUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { $last = $parsed.ToLocalTime() }
+    if ($State.LastEveningSweepUtc -and [DateTime]::TryParse([string]$State.LastEveningSweepUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        $last = $parsed.ToLocalTime()
+        # A sweep recorded while the clock ran fast counts as done now (see Test-LibraryTimeAhead).
+        if (Test-LibraryTimeAhead $last.ToUniversalTime() $Now.ToUniversalTime()) { $last = $Now; $State.LastEveningSweepUtc = $Now.ToUniversalTime().ToString('o') }
+    }
     return ($null -eq $last -or $last -lt $mark)
 }
 
@@ -984,8 +1055,12 @@ function Select-LibraryWorkerResult {
     return $result
 }
 
+# While transfers run, OnWait (the library's status refresh) runs this often: one large file can
+# take an hour, and the monitor reports a supervisor whose status is 15 minutes old as unavailable.
+$script:LibraryTransferStatusSeconds = 30
+
 function Invoke-LibraryTransfers {
-    param($Target, [object[]]$Work, [int]$Threads, [int]$BudgetSeconds = 90)
+    param($Target, [object[]]$Work, [int]$Threads, [int]$BudgetSeconds = 90, [scriptblock]$OnWait = $null)
     # Each work item: Path, KnownEntry, DeferDownload, AllowCreate, DeferMissing (see
     # Get-LibraryHandoffDecision). Returns one result per started item. Items not started
     # before the time budget, a pause or the forced-sync deadline stay queued.
@@ -994,6 +1069,9 @@ function Invoke-LibraryTransfers {
     $deadline = [DateTime]::UtcNow.AddSeconds($BudgetSeconds)
     $worker = {
         param($Target, $Item, $Store)
+        # A pool runspace starts with Continue; the engine is written for Stop (a failed cmdlet
+        # must fail the item, not let the repair go on).
+        $ErrorActionPreference = 'Stop'
         try {
             Set-CloudThrottleStore -Store $Store
             # Only the stall rescue may create a cloud file. Any other untracked file whose
@@ -1003,7 +1081,9 @@ function Invoke-LibraryTransfers {
             New-LibraryFailedResult -Path $Item.Path -KnownEntry $Item.KnownEntry -Message $_.Exception.Message
         }
     }
-    if ($Threads -le 1 -or $Work.Count -eq 1) {
+    # One thread runs inline. A single item with more threads goes through the pool like any
+    # batch, so the status refresh below also runs while one large file transfers.
+    if ($Threads -le 1) {
         foreach ($item in $Work) {
             if ([DateTime]::UtcNow -ge $deadline -or (Test-LibraryStopRequested)) { break }
             $results.Add((Select-LibraryWorkerResult -Output (& $worker $Target $item $script:LibraryThrottleStore) -Path $item.Path -KnownEntry $item.KnownEntry))
@@ -1013,6 +1093,7 @@ function Invoke-LibraryTransfers {
     $pool = Get-LibraryTransferPool -Threads $Threads
     $running = New-Object System.Collections.ArrayList
     $next = 0
+    $refreshed = [DateTime]::UtcNow
     while ($next -lt $Work.Count -or $running.Count) {
         while ($running.Count -lt $Threads -and $next -lt $Work.Count) {
             if ([DateTime]::UtcNow -ge $deadline -or (Test-LibraryStopRequested)) { $next = $Work.Count; break }
@@ -1029,7 +1110,13 @@ function Invoke-LibraryTransfers {
                 $results.Add((New-LibraryFailedResult -Path $job.Path -KnownEntry $job.KnownEntry -Message $_.Exception.Message))
             } finally { $job.Shell.Dispose(); $running.Remove($job) }
         }
-        if ($running.Count) { Start-Sleep -Milliseconds 150 }
+        if ($running.Count) {
+            Start-Sleep -Milliseconds 150
+            if ($null -ne $OnWait -and ([DateTime]::UtcNow - $refreshed).TotalSeconds -ge $script:LibraryTransferStatusSeconds) {
+                $refreshed = [DateTime]::UtcNow
+                try { & $OnWait } catch { Write-LibrarySupervisorFault $_ }
+            }
+        }
     }
     return $results
 }
@@ -1089,6 +1176,7 @@ public static class OdsmCloudFiles {
     static extern IntPtr FindFirstFileExW(string name, int infoLevel, out FindData data, int searchOp, IntPtr filter, int flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool FindNextFileW(IntPtr handle, out FindData data);
+    static readonly long MaxFileTime = DateTime.MaxValue.ToFileTimeUtc();
     // Lists one folder with a single FindFirstFileEx pass (basic info, large fetch). Throws on an
     // unreadable folder so the caller can skip it. Online-only and pinned state come from the
     // same data, so no per-file call is needed.
@@ -1105,7 +1193,11 @@ public static class OdsmCloudFiles {
             do {
                 if (data.Name == "." || data.Name == "..") continue;
                 bool reparse = (data.Attributes & 0x400u) != 0;
-                long ticks = DateTime.FromFileTimeUtc(((long)(uint)data.Written.dwHighDateTime << 32) | (uint)data.Written.dwLowDateTime).Ticks;
+                // Each entry's time on its own: a date outside DateTime's range (archive tools,
+                // broken clocks) is clamped, so it never hides the rest of the folder.
+                long fileTime = ((long)(uint)data.Written.dwHighDateTime << 32) | (uint)data.Written.dwLowDateTime;
+                if (fileTime < 0) fileTime = 0; else if (fileTime > MaxFileTime) fileTime = MaxFileTime;
+                long ticks = DateTime.FromFileTimeUtc(fileTime).Ticks;
                 long length = ((long)data.SizeHigh << 32) | data.SizeLow;
                 uint state = 0xFFFFFFFF;
                 try { state = CfGetPlaceholderStateFromFindData(ref data); } catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
@@ -1159,6 +1251,9 @@ function Test-LibraryFileBusy {
     foreach ($lock in @(($base + '.dwl'), ($base + '.dwl2'))) {
         $lockPath = $directory + '\' + $lock
         if (-not [IO.File]::Exists($lockPath)) { continue }
+        # An online-only lock file (synced from another PC) is never held here, and opening it
+        # would make OneDrive download it: it means "not busy".
+        try { if (([int][IO.File]::GetAttributes($lockPath) -band 0x441000) -ne 0) { continue } } catch { }
         try { $stream = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); $stream.Dispose() }
         catch [IO.IOException] { return $true }
         catch { }
@@ -1232,11 +1327,23 @@ function Get-LibraryStuckReason {
     return 'not synced by OneDrive (cause unknown; see OneDrive activity)'
 }
 
+function Test-LibraryTimeAhead {
+    param($Time, [DateTime]$NowUtc)
+    # A stored first-seen time more than 5 minutes ahead of now was written while the clock ran
+    # fast (it was then stepped back). Its reader treats it as now and writes now back, so no
+    # timer waits for the clock to catch up.
+    return ($null -ne $Time -and $Time -gt $NowUtc.AddMinutes(5))
+}
+
 function Get-LibraryHandoffSince {
-    param($State, [string]$Path)
+    param($State, [string]$Path, [DateTime]$NowUtc = (Get-LibraryUtcNow))
     if (-not $State.HandoffSince.ContainsKey($Path)) { return $null }
     $parsed = [DateTime]::MinValue
-    if ([DateTime]::TryParse([string]$State.HandoffSince[$Path], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) { return $parsed.ToUniversalTime() }
+    if ([DateTime]::TryParse([string]$State.HandoffSince[$Path], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        $since = $parsed.ToUniversalTime()
+        if (Test-LibraryTimeAhead $since $NowUtc) { $since = $NowUtc; $State.HandoffSince[$Path] = $NowUtc.ToString('o') }
+        return $since
+    }
     return $null
 }
 
@@ -1246,7 +1353,8 @@ function Get-LibraryUnsyncedSince {
     if ($null -eq $State.UnsyncedSince) { try { $State.UnsyncedSince = [hashtable]::new([StringComparer]::OrdinalIgnoreCase) } catch { return $NowUtc } }
     $parsed = [DateTime]::MinValue
     if ($State.UnsyncedSince.ContainsKey($Path) -and [DateTime]::TryParse([string]$State.UnsyncedSince[$Path], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
-        return $parsed.ToUniversalTime()
+        $since = $parsed.ToUniversalTime()
+        if (-not (Test-LibraryTimeAhead $since $NowUtc)) { return $since }
     }
     $State.UnsyncedSince[$Path] = $NowUtc.ToString('o')
     return $NowUtc
@@ -1265,12 +1373,13 @@ function Get-LibraryHandoffDecision {
     $local = Resolve-CloudLocalFilePath -Config $Target -RelativePath $Path
     $item = Get-CloudLocalFileItemIfPresent -LiteralPath $local
     if ($null -ne $item -and $item.PSIsContainer) { $decision.Action = 'Proceed'; return $decision }
-    $since = Get-LibraryHandoffSince -State $State -Path $Path
+    $since = Get-LibraryHandoffSince -State $State -Path $Path -NowUtc $NowUtc
     if ($null -ne $item) {
         # Files On-Demand placeholders are OneDrive working as designed; never re-download them.
         if (-not (Test-LocalContentPresent -Item $item)) { $decision.Action = 'Drop'; $decision.Reason = 'online-only file managed by OneDrive'; return $decision }
         $cloudState = Get-LibraryCloudFilesState -Path $local
         $missingSince = if ($null -ne $CloudMissing -and $CloudMissing.ContainsKey($Path)) { ConvertTo-LibraryUtc $CloudMissing[$Path] } else { $null }
+        if (Test-LibraryTimeAhead $missingSince $NowUtc) { $missingSince = $NowUtc; $CloudMissing[$Path] = $NowUtc.ToString('o') }
         if ($cloudState -ge 0 -and ($cloudState -band 0x8)) {
             if ($null -ne $State.UnsyncedSince) { $State.UnsyncedSince.Remove($Path) }
             # In sync here, yet its cloud copy is gone: deleted, renamed or moved in SharePoint, and
@@ -1447,14 +1556,17 @@ function Save-LibraryAwaiting {
 
 function Test-LibraryAwaitingCurrent {
     param($Target,$Entry)
-    # Applied: the local file or placeholder exists and is not older than the cloud change.
-    # When the feed did not know the cloud time (MinValue), existing is enough. A deletion is
-    # applied when the local file is gone.
+    # Applied: the local file or placeholder exists, has the cloud size, and its modified time is
+    # within 2 seconds of the cloud time (OneDrive gives the file the cloud time; an online-only
+    # placeholder reports the cloud size and time, read from its directory entry, never opened).
+    # A local file that is merely newer is not the cloud change. When the feed did not know the
+    # cloud time (MinValue), the size is enough. A deletion is applied when the local file is gone.
     try{
         $info=New-Object IO.FileInfo (ConvertTo-CloudExtendedPath (Resolve-CloudLocalFilePath -Config $Target -RelativePath ([string]$Entry.Path)))
         if([bool]$Entry.Deleted -or -not $info.Exists){return ([bool]$Entry.Deleted -and -not $info.Exists)}
+        if($info.Length -ne [long]$Entry.Size){return $false}
         $modified=ConvertTo-LibraryUtc $Entry.LastModifiedUtc
-        return ($null -eq $modified -or $modified -eq [DateTime]::MinValue -or $info.LastWriteTimeUtc -ge $modified.AddSeconds(-2))
+        return ($null -eq $modified -or $modified -eq [DateTime]::MinValue -or [Math]::Abs(($info.LastWriteTimeUtc-$modified).TotalSeconds) -le 2)
     }catch{return $false}
 }
 
@@ -1485,16 +1597,30 @@ function Add-LibraryAwaitingItems {
             if($Awaiting.ContainsKey($key)){$Awaiting.Remove($key); $changed=$true}
             continue
         }
-        if($Awaiting.ContainsKey($key)){$entry.FirstSeenUtc=$Awaiting[$key].FirstSeenUtc}
+        if($Awaiting.ContainsKey($key)){[void](Get-LibraryAwaitingFirstSeen $Awaiting[$key] $NowUtc); $entry.FirstSeenUtc=$Awaiting[$key].FirstSeenUtc}
         $Awaiting[$key]=$entry; $changed=$true
     }
     return $changed
 }
 
+function Get-LibraryAwaitingFirstSeen {
+    param($Entry,[DateTime]$NowUtc)
+    # FirstSeenUtc as UTC, or $null when unknown. A time ahead of the clock becomes now, in the
+    # entry too (see Test-LibraryTimeAhead).
+    $first=ConvertTo-LibraryUtc $Entry.FirstSeenUtc
+    if(Test-LibraryTimeAhead $first $NowUtc){$first=$NowUtc; $Entry.FirstSeenUtc=$NowUtc.ToString('o')}
+    return $first
+}
+
+# An awaiting entry first seen this many days ago is dropped: OneDrive will not apply it any
+# more (its folder was renamed or moved in the cloud first), and it would fill the report.
+$script:LibraryAwaitingMaxDays = 7
+
 function Update-LibraryAwaiting {
     param($Target,[string]$Folder,$Awaiting,[int]$MaxSeconds=0)
-    # Removes what OneDrive has applied (or what is ignored now). MaxSeconds 0 checks every
-    # entry (forced sync); a normal cycle checks from a rotating start for MaxSeconds.
+    # Removes what OneDrive has applied (or what is ignored now), and what was first seen over
+    # LibraryAwaitingMaxDays ago (logged with a count). MaxSeconds 0 checks every entry (forced
+    # sync); a normal cycle checks from a rotating start for MaxSeconds.
     # Returns $true when awaiting changed.
     if(-not $Awaiting.Count){return $false}
     $keys=New-Object 'string[]' $Awaiting.Count
@@ -1503,36 +1629,44 @@ function Update-LibraryAwaiting {
     if($null -eq $script:LibraryAwaitingCursor){$script:LibraryAwaitingCursor=@{}}
     $start=if($MaxSeconds -gt 0){[int]$script:LibraryAwaitingCursor[$Folder] % $keys.Length}else{0}
     $until=[DateTime]::UtcNow.AddSeconds($MaxSeconds)
-    $changed=$false; $checked=0
+    $now=Get-LibraryUtcNow
+    $changed=$false; $checked=0; $dropped=0
     while($checked -lt $keys.Length){
         if($MaxSeconds -gt 0 -and $checked -gt 0 -and [DateTime]::UtcNow -ge $until){break}
         $key=$keys[($start+$checked)%$keys.Length]; $checked++
         $entry=$Awaiting[$key]
+        $seen=[string]$entry.FirstSeenUtc
+        $first=Get-LibraryAwaitingFirstSeen $entry $now
+        if([string]$entry.FirstSeenUtc -cne $seen){$changed=$true}
         if((Test-LibraryIgnoredPath ([string]$entry.Path)) -or (Test-LibraryAwaitingCurrent -Target $Target -Entry $entry)){$Awaiting.Remove($key); $changed=$true}
+        elseif($null -ne $first -and ($now-$first).TotalDays -gt $script:LibraryAwaitingMaxDays){$Awaiting.Remove($key); $changed=$true; $dropped++}
     }
     if($MaxSeconds -gt 0){$script:LibraryAwaitingCursor[$Folder]=$start+$checked}
+    if($dropped){Write-CloudLog ('AWAITING-DROPPED {0}: {1} cloud change(s) first seen over {2} days ago were never applied by OneDrive; no longer waited for or reported.' -f $Target.SourceRoot,$dropped,$script:LibraryAwaitingMaxDays)}
     return $changed
 }
 
 function Get-LibraryAwaitingPaths {
-    param($Awaiting,[int]$First=20)
-    # The oldest paths, for the forced-sync report.
-    return @($Awaiting.Values | Sort-Object FirstSeenUtc,Path | Select-Object -First $First | ForEach-Object {[string]$_.Path})
+    param($Awaiting,[int]$First=20,[DateTime]$NowUtc=(Get-LibraryUtcNow))
+    # For the forced-sync report: the entries still waited for (first seen in the last 24 hours)
+    # first, then the stale ones, each oldest first; old dead entries cannot hide new real ones.
+    $fresh={$seen=ConvertTo-LibraryUtc $_.FirstSeenUtc; if($null -ne $seen -and ($NowUtc-$seen).TotalHours -lt 24){0}else{1}}
+    return @($Awaiting.Values | Sort-Object $fresh,FirstSeenUtc,Path | Select-Object -First $First | ForEach-Object {[string]$_.Path})
 }
 
 function Set-LibraryForcedAwaiting {
     param($Entry,$Awaiting)
     # The forced-sync report of awaiting.json: the entries still waited for (CloudNotApplied),
     # the stale ones (StaleAwaiting, first seen over 24 hours ago or at an unknown time) and the
-    # oldest paths of both.
+    # paths of both, fresh ones first.
     $now=Get-LibraryUtcNow; $stale=0
     foreach($item in $Awaiting.Values){
-        $first=ConvertTo-LibraryUtc $item.FirstSeenUtc
+        $first=Get-LibraryAwaitingFirstSeen $item $now
         if($null -eq $first -or ($now-$first).TotalHours -ge 24){$stale++}
     }
     $Entry.CloudNotApplied=$Awaiting.Count-$stale
     $Entry.StaleAwaiting=$stale
-    $Entry.NotAppliedPaths=@(Get-LibraryAwaitingPaths -Awaiting $Awaiting)
+    $Entry.NotAppliedPaths=@(Get-LibraryAwaitingPaths -Awaiting $Awaiting -NowUtc $now)
 }
 
 function Move-LibraryAwaitingSink {
@@ -1559,11 +1693,18 @@ function Save-LibraryAwaitingFeed {
 function Read-LibraryCloudMissing {
     param([string]$Folder)
     $since=[hashtable]::new([StringComparer]::OrdinalIgnoreCase)
-    try{
-        $saved=Read-LibraryJson (Join-Path $Folder 'cloud-missing.json')
-        foreach($property in $saved.PSObject.Properties){$since[$property.Name]=[string]$property.Value}
-    }catch{}
-    return [pscustomobject]@{Since=$since;Changed=$false}
+    # Like Read-LibraryAwaiting: a save cut off inside File.Replace leaves only the previous copy.
+    $path=Join-Path $Folder 'cloud-missing.json'
+    $saved=$null
+    foreach($candidate in @($path,($path+'.last-good'))){
+        if(-not [IO.File]::Exists($candidate)){continue}
+        try{$saved=Read-LibraryJson $candidate; if($null -ne $saved){break}}catch{}
+    }
+    if($null -ne $saved){foreach($property in $saved.PSObject.Properties){$since[$property.Name]=[string]$property.Value}}
+    # A timer started while the clock ran fast starts now (see Test-LibraryTimeAhead).
+    $now=Get-LibraryUtcNow; $changed=$false
+    foreach($key in @($since.Keys)){if(Test-LibraryTimeAhead (ConvertTo-LibraryUtc $since[$key]) $now){$since[$key]=$now.ToString('o'); $changed=$true}}
+    return [pscustomobject]@{Since=$since;Changed=$changed}
 }
 
 function Save-LibraryCloudMissing {
@@ -1813,17 +1954,19 @@ function Complete-LibraryWork {
 }
 
 function Invoke-LibraryWork {
-    param($Target,$State,[object[]]$Work,$Report,$Options,$CloudMissing,$Errors,$Run=$null,$Entry=$null)
+    param($Target,$State,[object[]]$Work,$Report,$Options,$CloudMissing,$Errors,$Run=$null,$Entry=$null,[string]$Root='')
     # A normal cycle transfers for at most 90 seconds. A forced run transfers in batches until
     # its deadline; each batch is applied, saved and published, so a crash loses at most one
     # batch of results, which the next pass redoes (every transfer checks the cloud first).
     $batch=if($Run){[Math]::Max(1,[int]$script:ForcedSyncTransferBatch)}else{[Math]::Max(1,$Work.Count)}
+    # While transfers run, the library status (and the summary's CheckedUtc) stays fresh.
+    $onWait=if($Root){{$Report.CheckedUtc=[DateTime]::UtcNow.ToString('o'); Publish-LibraryReport -Report $Report -Root $Root}}else{$null}
     for($start=0;$start -lt $Work.Count;$start+=$batch){
         if(Test-LibraryStopRequested){break}
         $slice=@($Work[$start..([Math]::Min($Work.Count,$start+$batch)-1)])
         $budget=90
         if($Run){$budget=if($null -ne $script:ForcedSyncDeadlineUtc){[Math]::Max(1,[int][Math]::Ceiling(($script:ForcedSyncDeadlineUtc-(Get-LibraryUtcNow)).TotalSeconds))}else{3600}}
-        $results=@(Invoke-LibraryTransfers -Target $Target -Work $slice -Threads ([int]$Options.TransferThreads) -BudgetSeconds $budget)
+        $results=@(Invoke-LibraryTransfers -Target $Target -Work $slice -Threads ([int]$Options.TransferThreads) -BudgetSeconds $budget -OnWait $onWait)
         Complete-LibraryWork -State $State -Results $results -Report $Report -CloudMissing $CloudMissing -Errors $Errors -Run $Run -Entry $Entry
         if($Run){Save-CloudState $State; Publish-LibraryForcedRecord $Run}
         if($results.Count -lt $slice.Count){break}
@@ -1841,7 +1984,7 @@ function Invoke-LibraryCycle {
     $folder=Join-Path $Root $Mapping.Id
     $report=[ordered]@{Id=$Mapping.Id; Name=$Mapping.Name; SourceRoot=$Mapping.SourceRoot; LibraryWebUrl=$Mapping.LibraryWebUrl;
         Status=$Mapping.Status; CheckedUtc=[DateTime]::UtcNow.ToString('o'); FilesTracked=0; Pending=0;
-        ScanRemainingFolders=0; ScanFoldersVisited=0; ScanEntriesVisited=0; InitialScanComplete=$false; ReviewRequired=0; Pushed=0; Pulled=0;
+        ScanRemainingFolders=0; ScanFoldersVisited=0; ScanEntriesVisited=0; InitialScanComplete=$false; ScanUnreadableFolders=0; ReviewRequired=0; Pushed=0; Pulled=0;
         LastTransferUtc=''; LastTransferAction=''; LastTransferPath=''; PushedToday=0; PulledToday=0; WaitingForOneDrive=0; StuckFiles=@(); EndOfDaySweepDue=$false; Error='';
         Stage='';CurrentItem='';LastProgressUtc='';CycleStartedUtc=[DateTime]::UtcNow.ToString('o')}
     $script:LibraryUserIgnored=Get-LibraryUserIgnored $folder
@@ -1855,7 +1998,7 @@ function Invoke-LibraryCycle {
             # A damaged status file only loses the last-known counters shown while loading.
             $previous=$null
             try{$previous=Read-LibraryJson $previousPath}catch{}
-            foreach($field in @('FilesTracked','Pending','ReviewRequired','ScanRemainingFolders','ScanFoldersVisited','ScanEntriesVisited','InitialScanComplete','LastTransferUtc','LastTransferAction','LastTransferPath')){
+            foreach($field in @('FilesTracked','Pending','ReviewRequired','ScanRemainingFolders','ScanFoldersVisited','ScanEntriesVisited','InitialScanComplete','ScanUnreadableFolders','LastTransferUtc','LastTransferAction','LastTransferPath')){
                 if($null -ne $previous.$field){$report[$field]=$previous.$field}
             }
         }
@@ -1873,6 +2016,7 @@ function Invoke-LibraryCycle {
         Publish-LibraryProgress $report $Root 'Connecting'
         $target=Resolve-SyncLibrary $Mapping
         New-Item -ItemType Directory -Path $folder -Force | Out-Null
+        [void](Remove-LibraryOldScanRecovery -Folder $folder)
         $configFile=Join-Path $folder 'config.json'
         if(Test-Path $configFile){
             $old=Read-LibraryJson $configFile
@@ -1980,7 +2124,7 @@ function Invoke-LibraryCycle {
             if($round -eq 1 -and $script:LibraryScanAsync -and -not $Run){Start-LibraryBackgroundScan -Target $target -Folder $folder -Files $state.Files -Seconds $backgroundSeconds}
             if(-not $selection.Work.Count -or (Test-LibraryStopRequested)){break}
             Publish-LibraryProgress $report $Root 'Transferring'
-            Invoke-LibraryWork -Target $target -State $state -Work $selection.Work -Report $report -Options $options -CloudMissing $cloudMissing -Errors $errors -Run $Run -Entry $entry
+            Invoke-LibraryWork -Target $target -State $state -Work $selection.Work -Report $report -Options $options -CloudMissing $cloudMissing -Errors $errors -Run $Run -Entry $entry -Root $Root
             if(-not $Run){break}
         }
         $report.WaitingForOneDrive=[int]$selection.Waiting
@@ -2008,6 +2152,8 @@ function Invoke-LibraryCycle {
                 $report.ScanFoldersVisited=[long]$scan.InitialFoldersVisited
                 $report.ScanEntriesVisited=[long]$scan.InitialEntriesVisited
                 $report.ScanRemainingFolders=if($report.InitialScanComplete){0}else{@($scan.Queue).Count}
+                # Folders the sweep could not read: this pass so far, or the last whole pass.
+                $report.ScanUnreadableFolders=[Math]::Max([int]$scan.UnreadableFolders,[int]$scan.LastPassUnreadableFolders)
             }
         }
         $report.Error=if($state.LastFailure){$state.LastFailure}elseif($report.ReviewRequired){[string]$state.ReviewReasons[[string]$state.ReviewPaths[0]]}else{''}
@@ -2061,7 +2207,14 @@ function Get-LibraryForcedSlot {
 
 function Read-LibraryForcedFile {
     param([string]$Root, [string]$Name)
-    try { return Read-LibraryJson (Join-Path $Root $Name) } catch { return $null }
+    # Like Read-LibraryAwaiting: a save cut off inside File.Replace (the heartbeat rewrites the
+    # record every few seconds) leaves only the previous copy, <name>.last-good.
+    $path = Join-Path $Root $Name
+    foreach ($candidate in @($path, ($path + '.last-good'))) {
+        if (-not [IO.File]::Exists($candidate)) { continue }
+        try { $saved = Read-LibraryJson $candidate; if ($null -ne $saved) { return $saved } } catch { }
+    }
+    return $null
 }
 
 function New-LibraryForcedEntry {
@@ -2070,7 +2223,7 @@ function New-LibraryForcedEntry {
     # yet"; CurrentLibrary names the one being worked on), Blocked, or Skipped.
     return [ordered]@{ Id = $Id; Name = $Name; Status = $Status; CloudChanges = 0; LocalSwept = 0; Pulled = 0; Pushed = 0; Verified = 0
         WaitingForOneDrive = 0; Stuck = 0; Review = 0; Pending = 0; Failed = 0; CloudNotApplied = 0; NotAppliedPaths = @()
-        StaleAwaiting = 0; CloudUnresolved = 0; DeltaComplete = $false; SweepComplete = $false; Error = $Message }
+        StaleAwaiting = 0; CloudUnresolved = 0; DeltaComplete = $false; SweepComplete = $false; UnreadableFolders = 0; UnreadablePaths = @(); Error = $Message }
 }
 
 function New-LibraryForcedRecord {
@@ -2147,6 +2300,7 @@ function Start-LibraryForcedHeartbeat {
     $shell = [powershell]::Create(); $shell.Runspace = $space
     [void]$shell.AddScript({
         param($Shared)
+        $ErrorActionPreference = 'Stop'
         $written = -1; $last = [DateTime]::MinValue
         while ($Shared.Active) {
             $now = [DateTime]::UtcNow
@@ -2197,6 +2351,7 @@ function Update-LibraryForcedEntry {
     $Entry.Failed = $failing.Count
     $Entry.Error = if ($failing.Count) { [string]@($failing.Values)[0] }
         elseif ([int]$Entry.CloudUnresolved) { (Format-LibraryCount $Entry.CloudUnresolved 'cloud change' 'cloud changes') + ' could not be matched to a local path: the cloud folder could not be read.' }
+        elseif ([int]$Entry.UnreadableFolders) { (Format-LibraryCount $Entry.UnreadableFolders 'local folder' 'local folders') + ' could not be read, so the sweep is not complete: ' + (@($Entry.UnreadablePaths) -join ', ') + '.' }
         else { '' }
     Publish-LibraryForcedRecord $Run
 }
@@ -2246,11 +2401,17 @@ function Read-LibraryForcedScan {
     # starts a fresh one.
     try {
         $saved = Read-LibraryJson $Path
-        if ([string]$saved.RunId -ceq $RunId -and $null -ne $saved.PSObject.Properties['KnownChecked']) { $saved.Queue = @($saved.Queue); return $saved }
+        if ([string]$saved.RunId -ceq $RunId -and $null -ne $saved.PSObject.Properties['KnownChecked']) {
+            $saved.Queue = @($saved.Queue)
+            # A cursor saved by 1.8.0 has no TreeDone: its tree pass was done when it was complete.
+            if ($null -eq $saved.PSObject.Properties['TreeDone']) { $saved | Add-Member -NotePropertyName TreeDone -NotePropertyValue ([bool]$saved.TreeComplete) }
+            return $saved
+        }
     } catch { }
     $sweep = New-LibraryScanState -SourceRoot $SourceRoot
     $sweep.InitialCompleted = $true
-    $sweep | Add-Member -NotePropertyMembers ([ordered]@{ RunId = $RunId; TreeComplete = $false; KnownComplete = $false; KnownChecked = 0; Swept = [long]0 })
+    # TreeDone: the tree pass got through every folder. TreeComplete: and every one could be read.
+    $sweep | Add-Member -NotePropertyMembers ([ordered]@{ RunId = $RunId; TreeDone = $false; TreeComplete = $false; KnownComplete = $false; KnownChecked = 0; Swept = [long]0 })
     return $sweep
 }
 
@@ -2261,10 +2422,13 @@ function Invoke-LibraryForcedSweep {
     # finds are merged into the queue and saved, then the cursor, so a restart continues.
     $scanFile = Join-Path $Folder 'forced-scan.json'
     $sweep = Read-LibraryForcedScan -Path $scanFile -SourceRoot $Target.SourceRoot -RunId (Get-LibraryForcedBaseRunId $Run.Record)
-    while (-not ([bool]$sweep.TreeComplete -and [bool]$sweep.KnownComplete)) {
+    # The tree is passed once: a folder that cannot be read is not retried until the deadline,
+    # it leaves the sweep incomplete and is named in the run's report.
+    while (-not ([bool]$sweep.TreeDone -and [bool]$sweep.KnownComplete)) {
         if (Test-LibraryStopRequested) { break }
-        if (-not [bool]$sweep.TreeComplete) {
+        if (-not [bool]$sweep.TreeDone) {
             $result = Get-LibraryLocalChangedPaths -Target $Target -Files $State.Files -Scan $sweep -MaxEntries ([int]::MaxValue) -MaxSeconds $script:ForcedSyncSliceSeconds -KnownBudget 0 -BaselineBudget ([int]::MaxValue)
+            $sweep.TreeDone = [bool]$result.PassDone
             $sweep.TreeComplete = [bool]$result.TreeComplete
             $sweep.Swept = [long]$sweep.Swept + $result.Entries
             $Entry.LocalSwept = [long]$Entry.LocalSwept + $result.Entries
@@ -2281,6 +2445,8 @@ function Invoke-LibraryForcedSweep {
         Save-LibraryJson $sweep $scanFile
         Publish-LibraryForcedRecord $Run
     }
+    $Entry.UnreadableFolders = [int]$sweep.UnreadableFolders
+    $Entry.UnreadablePaths = @($sweep.UnreadablePaths | Where-Object { $_ })
     $Entry.SweepComplete = [bool]$sweep.TreeComplete -and [bool]$sweep.KnownComplete
     Publish-LibraryForcedRecord $Run
 }
@@ -2338,12 +2504,15 @@ function Complete-LibraryForcedRun {
     # review never prevent Completed; their count is in the report.
     $record = $Run.Record
     $active = @($record.Libraries | Where-Object { $_.Status -ne 'Skipped' })
-    $totals = @{ Blocked = 0; Unfinished = 0; Unresolved = 0; Stuck = 0; Waiting = 0; NotApplied = 0; Stale = 0; Failed = 0; Pending = 0; Review = 0 }
+    $totals = @{ Blocked = 0; Unfinished = 0; Unresolved = 0; Stuck = 0; Waiting = 0; NotApplied = 0; Stale = 0; Failed = 0; Pending = 0; Review = 0; Unreadable = 0 }
+    $unreadablePaths = New-Object 'System.Collections.Generic.List[string]'
     foreach ($entry in $active) {
         $totals.Review += [int]$entry.Review
         $totals.Stale += [int]$entry.StaleAwaiting
         if ($entry.Status -eq 'Blocked') { $totals.Blocked++; continue }
         $totals.Unresolved += [int]$entry.CloudUnresolved
+        $totals.Unreadable += [int]$entry.UnreadableFolders
+        foreach ($path in @($entry.UnreadablePaths)) { if ($path -and $unreadablePaths.Count -lt 5) { $unreadablePaths.Add([string]$path) } }
         $finished = [bool]$entry.DeltaComplete -and [bool]$entry.SweepComplete
         $clean = $finished -and [int]$entry.Pending -eq 0 -and [int]$entry.WaitingForOneDrive -eq 0 -and [int]$entry.Stuck -eq 0 -and
             [int]$entry.CloudNotApplied -eq 0 -and [int]$entry.Failed -eq 0 -and -not [string]$entry.Error
@@ -2366,6 +2535,7 @@ function Complete-LibraryForcedRun {
     if (-not $active.Count) { $reasons.Add('no library was available to sync') }
     if ($totals.Blocked) { $reasons.Add((Format-LibraryCount $totals.Blocked 'library was blocked' 'libraries were blocked')) }
     if ($totals.Unfinished) { $reasons.Add((Format-LibraryCount $totals.Unfinished 'library was not fully read and swept' 'libraries were not fully read and swept')) }
+    if ($totals.Unreadable) { $reasons.Add((Format-LibraryCount $totals.Unreadable 'local folder could not be read' 'local folders could not be read') + ' (' + ($unreadablePaths -join ', ') + ')') }
     if ($totals.Unresolved) { $reasons.Add((Format-LibraryCount $totals.Unresolved 'cloud change could not be matched to a local path' 'cloud changes could not be matched to a local path')) }
     if ($totals.Stuck) { $reasons.Add((Format-LibraryCount $totals.Stuck 'file is stuck' 'files are stuck')) }
     if ($totals.Waiting) { $reasons.Add((Format-LibraryCount $totals.Waiting 'file is still waiting for OneDrive' 'files are still waiting for OneDrive')) }
@@ -2641,6 +2811,9 @@ function Invoke-LibrarySupervisor {
 }
 
 if($LoadFunctionsOnly){return}
+# .NET Framework allows 2 connections per host by default; transfer workers and the main loop
+# share graph.microsoft.com and SharePoint. Set before the first request creates a ServicePoint.
+[Net.ServicePointManager]::DefaultConnectionLimit=16
 if($VerifyWrite -and -not $LibraryId){throw 'Specify -LibraryId when verifying write access; only that library receives a test file.'}
 if($Authenticate){
     if($Enable -or $Disable -or $DiscoverOnly){throw '-Authenticate is only valid with a foreground check.'}
@@ -2676,6 +2849,7 @@ if($Authenticate){
     $manifest=(Get-Module Microsoft.Graph.Authentication | Select-Object -First 1).Path
     $probe=Start-Job -ScriptBlock {
         param($m,$tenant)
+        $ErrorActionPreference='Stop'
         Import-Module $m -ErrorAction Stop
         Connect-MgGraph -TenantId $tenant -Scopes 'Files.ReadWrite.All','Sites.Read.All' -UseDeviceAuthentication -ContextScope CurrentUser -NoWelcome -ClientTimeout 15 -ErrorAction Stop | Out-Null
         (Get-MgContext).Account
