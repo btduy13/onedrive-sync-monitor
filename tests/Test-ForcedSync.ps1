@@ -371,7 +371,8 @@ $env2 = New-TestEnv
     # Failed path: tried twice in the run, then left for the next normal cycle (S8).
     $env5 = New-TestEnv
     [void](Add-TestFile $env5.Lib 'docs\bad.dwg'); [void](Add-TestFile $env5.Lib 'docs\good.dwg')
-    $script:RepairHook = { param($Path, $Known, $DeferDownload, $Config) if ($Path -eq 'docs\bad.dwg') { return (New-TestResult -Path $Path -Config $Config -Failure 'HTTP 500 from Graph') } }
+    # Each failure takes a minute: without the limit the run would retry until its deadline.
+    $script:RepairHook = { param($Path, $Known, $DeferDownload, $Config) if ($Path -eq 'docs\bad.dwg') { $script:Now = $script:Now.AddMinutes(1); return (New-TestResult -Path $Path -Config $Config -Failure 'HTTP 500 from Graph') } }
     $record = Invoke-TestForcedRun $env5
     $entry = @($record.Libraries)[0]
     Assert (@($script:Repairs | Where-Object { $_.Path -eq 'docs\bad.dwg' }).Count -eq 2) "The failing path was tried $(@($script:Repairs | Where-Object { $_.Path -eq 'docs\bad.dwg' }).Count) times in one run."
