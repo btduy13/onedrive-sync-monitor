@@ -29,6 +29,8 @@ $script:UpdateStartPending = $true
 # The last config.json that could be read, kept so a torn file never falls back to defaults.
 $script:LastGoodConfig = $null
 $script:ConfigReadError = ''
+# When config.json became unreadable; a save in progress is not worth an alert, a lasting fault is.
+$script:ConfigUnreadableSinceUtc = $null
 
 if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\monitor.log'
@@ -141,44 +143,47 @@ function Get-MonitorConfig {
         ForcedSyncEnabled       = $true
         ForcedSyncTime          = '05:00'
         ForcedSyncTimeZone      = 'SE Asia Standard Time'
+        ForcedSyncCatchUpHours  = 3
         Repository              = $script:DefaultRepository
     }
 
     $script:ConfigReadError = ''
-    if (Test-Path -LiteralPath $ConfigPath) {
-        try {
-            $raw = Read-MonitorJsonFile -Path $ConfigPath
-            if ($null -ne $raw.DiagnosticsStaleMinutes) { $config.DiagnosticsStaleMinutes = [int]$raw.DiagnosticsStaleMinutes }
-            if ($null -ne $raw.StallMinutes) { $config.StallMinutes = [int]$raw.StallMinutes }
-            if ($null -ne $raw.ReminderMinutes) { $config.ReminderMinutes = [int]$raw.ReminderMinutes }
-            if ($null -ne $raw.ComputerName) { $config.ComputerName = [string]$raw.ComputerName }
-            if ($null -ne $raw.AutoUpdateEnabled) { $config.AutoUpdateEnabled = [bool]$raw.AutoUpdateEnabled }
-            if ($null -ne $raw.NotifyItEmailEnabled) { $config.NotifyItEmailEnabled = [bool]$raw.NotifyItEmailEnabled }
-            if ($null -ne $raw.SafeRecoveryEnabled) { $config.SafeRecoveryEnabled = [bool]$raw.SafeRecoveryEnabled }
-            if ($null -ne $raw.StallRestartEnabled) { $config.StallRestartEnabled = [bool]$raw.StallRestartEnabled }
-            if ($null -ne $raw.StallRestartMinutes) { $config.StallRestartMinutes = [Math]::Min(240, [Math]::Max(15, [int]$raw.StallRestartMinutes)) }
-            foreach ($name in @('UpdateTime', 'ForcedSyncTime')) {
-                if ([string]$raw.$name -match '^([01]\d|2[0-3]):[0-5]\d$') { $config[$name] = [string]$raw.$name }
-            }
-            if ($null -ne $raw.ForcedSyncEnabled) { $config.ForcedSyncEnabled = [bool]$raw.ForcedSyncEnabled }
-            if (-not [string]::IsNullOrWhiteSpace([string]$raw.ForcedSyncTimeZone)) { $config.ForcedSyncTimeZone = [string]$raw.ForcedSyncTimeZone }
-            if ($null -ne $raw.Repository) { $config.Repository = [string]$raw.Repository }
-            if (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrl)) {
-                $config.WebhookUrl = [string]$raw.WebhookUrl
-            }
-            elseif (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrlProtected)) {
-                $config.WebhookUrl = Get-ProtectedStringPlainText -ProtectedValue ([string]$raw.WebhookUrlProtected)
-            }
+    # Missing counts as unreadable: the installer always writes config.json, and a writer that deletes
+    # before it moves leaves it missing for a moment (the read retries cover that moment).
+    try {
+        $raw = Read-MonitorJsonFile -Path $ConfigPath
+        if ($null -eq $raw) { throw 'config.json is empty.' }
+        if ($null -ne $raw.DiagnosticsStaleMinutes) { $config.DiagnosticsStaleMinutes = [int]$raw.DiagnosticsStaleMinutes }
+        if ($null -ne $raw.StallMinutes) { $config.StallMinutes = [int]$raw.StallMinutes }
+        if ($null -ne $raw.ReminderMinutes) { $config.ReminderMinutes = [int]$raw.ReminderMinutes }
+        if ($null -ne $raw.ComputerName) { $config.ComputerName = [string]$raw.ComputerName }
+        if ($null -ne $raw.AutoUpdateEnabled) { $config.AutoUpdateEnabled = [bool]$raw.AutoUpdateEnabled }
+        if ($null -ne $raw.NotifyItEmailEnabled) { $config.NotifyItEmailEnabled = [bool]$raw.NotifyItEmailEnabled }
+        if ($null -ne $raw.SafeRecoveryEnabled) { $config.SafeRecoveryEnabled = [bool]$raw.SafeRecoveryEnabled }
+        if ($null -ne $raw.StallRestartEnabled) { $config.StallRestartEnabled = [bool]$raw.StallRestartEnabled }
+        if ($null -ne $raw.StallRestartMinutes) { $config.StallRestartMinutes = [Math]::Min(240, [Math]::Max(15, [int]$raw.StallRestartMinutes)) }
+        foreach ($name in @('UpdateTime', 'ForcedSyncTime')) {
+            if ([string]$raw.$name -match '^([01]\d|2[0-3]):[0-5]\d$') { $config[$name] = [string]$raw.$name }
         }
-        catch {
-            # A torn or hand-edited config must not empty the webhook or turn auto-update back on:
-            # keep the last good settings (none yet: defaults with auto-update off) and raise
-            # Alert.ConfigUnreadable through the check.
-            $script:ConfigReadError = $_.Exception.Message
-            Write-MonitorLog "ERROR config could not be read; keeping the last good settings: $script:ConfigReadError"
-            if ($script:LastGoodConfig) { $config = [ordered]@{} + $script:LastGoodConfig }
-            else { $config.AutoUpdateEnabled = $false }
+        if ($null -ne $raw.ForcedSyncEnabled) { $config.ForcedSyncEnabled = [bool]$raw.ForcedSyncEnabled }
+        if (-not [string]::IsNullOrWhiteSpace([string]$raw.ForcedSyncTimeZone)) { $config.ForcedSyncTimeZone = [string]$raw.ForcedSyncTimeZone }
+        if ($null -ne $raw.ForcedSyncCatchUpHours) { $config.ForcedSyncCatchUpHours = [Math]::Min(12, [Math]::Max(0, [int]$raw.ForcedSyncCatchUpHours)) }
+        if ($null -ne $raw.Repository) { $config.Repository = [string]$raw.Repository }
+        if (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrl)) {
+            $config.WebhookUrl = [string]$raw.WebhookUrl
         }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrlProtected)) {
+            $config.WebhookUrl = Get-ProtectedStringPlainText -ProtectedValue ([string]$raw.WebhookUrlProtected)
+        }
+    }
+    catch {
+        # A torn or hand-edited config must not empty the webhook or turn auto-update back on:
+        # keep the last good settings (none yet: defaults with auto-update off) and raise
+        # Alert.ConfigUnreadable through the check.
+        $script:ConfigReadError = $_.Exception.Message
+        Write-MonitorLog "ERROR config could not be read; keeping the last good settings: $script:ConfigReadError"
+        if ($script:LastGoodConfig) { $config = [ordered]@{} + $script:LastGoodConfig }
+        else { $config.AutoUpdateEnabled = $false }
     }
 
     if (-not $script:ConfigReadError) { $script:LastGoodConfig = [ordered]@{} + $config }
@@ -523,16 +528,28 @@ function Invoke-UpdatePolicy {
     elseif ($automatic) {
         $slot = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.UpdateTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
         $checked = ConvertTo-MonitorUtcDateTime $status.CheckedUtc
-        # A check after today's slot uses it up, unless it was this slot's check deferred by a forced sync.
-        $slotUsed = $null -ne $checked -and $checked -ge $slot -and -not ($status.Result -eq 'Deferred' -and $status.Trigger -eq 'Schedule')
+        # A check after today's slot uses it up, unless it was an automatic check deferred by a forced
+        # sync. That one is retried only until 06:30, so an update never lands as engineers start work
+        # after the forced sync; later it waits for the next UpdateTime.
+        $retrying = $null -ne $checked -and $status.Result -eq 'Deferred' -and $status.Trigger -in @('Schedule', 'Start') -and
+            $NowUtc -lt (Get-DailySlot -NowUtc $checked -Time '06:30' -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
+        $slotUsed = $null -ne $checked -and $checked -ge $slot -and -not $retrying
         if ($NowUtc -ge $slot -and -not $slotUsed) { $trigger = 'Schedule' }
     }
     if (-not $trigger) { return $false }
 
     $decided = @{ CheckedUtc = $NowUtc.ToString('o'); Trigger = $trigger }
-    if (Test-ForcedSyncActive -Record (Read-ForcedSyncRecord) -NowUtc $NowUtc) {
-        Write-MonitorLog "INFO update check ($trigger) deferred: a forced sync is running."
-        Save-UpdateStatus $status ($decided + @{ Result = 'Deferred'; Detail = 'A forced sync is running; the update check waits until it finishes.' }) | Out-Null
+    $record = Read-ForcedSyncRecord
+    # A record that exists but cannot be read may be a run in progress.
+    $deferral = if ($null -eq $record -and (Test-Path -LiteralPath (Join-Path $script:LibrariesRoot 'forced-sync.json') -PathType Leaf)) {
+            'forced-sync.json cannot be read; the update check waits until it can.'
+        }
+        elseif (Test-ForcedSyncActive -Record $record -NowUtc $NowUtc) { 'A forced sync is running; the update check waits until it finishes.' }
+    if ($deferral) {
+        Write-MonitorLog "INFO update check ($trigger) deferred: $deferral"
+        # A deferred start check is retried like the daily one, until 06:30.
+        if ($trigger -eq 'Start') { $script:UpdateStartPending = $false }
+        Save-UpdateStatus $status ($decided + @{ Result = 'Deferred'; Detail = $deferral }) | Out-Null
         return $false
     }
     if ($trigger -eq 'Manual') { Remove-Item -LiteralPath $script:UpdateRequestPath -Force -ErrorAction SilentlyContinue }
@@ -1051,8 +1068,11 @@ function Get-SupervisorPause {
 }
 
 function Test-SupervisorAlive {
-    # Alive when its cycle status or its forced-sync heartbeat is under 15 minutes old.
-    param($CheckedUtc, $HeartbeatUtc, [DateTime]$NowUtc)
+    # Alive when its cycle status or its forced-sync heartbeat is under 15 minutes old. A separate
+    # thread writes the heartbeat, so it proves nothing once the run is 15 minutes past its deadline.
+    param($CheckedUtc, $HeartbeatUtc, $DeadlineUtc, [DateTime]$NowUtc)
+    $deadline = ConvertTo-MonitorUtcDateTime $DeadlineUtc
+    if ($null -ne $deadline -and ($NowUtc - $deadline).TotalMinutes -gt 15) { $HeartbeatUtc = $null }
     foreach ($value in @($CheckedUtc, $HeartbeatUtc)) {
         $time = ConvertTo-MonitorUtcDateTime $value
         if ($null -ne $time -and ($NowUtc - $time).TotalMinutes -lt 15) { return $true }
@@ -1110,22 +1130,31 @@ function Get-LibraryHealthWatch {
 
 function Test-ForcedSyncWindow {
     # OneDrive must be running from 10 minutes before the forced-sync time until that day's run has
-    # finished, and during any run.
+    # finished or can no longer start (the catch-up window closed), and during any run. Never while
+    # sync is paused: no run starts then.
     param([Parameter(Mandatory = $true)]$Config, [DateTime]$NowUtc, [string]$LibrariesRoot = $script:LibrariesRoot)
     if (-not (Test-MultiLibraryConfigured -LibrariesRoot $LibrariesRoot)) { return $false }
+    if (Get-SupervisorPause -LibrariesRoot $LibrariesRoot) { return $false }
     $record = Read-ForcedSyncRecord -LibrariesRoot $LibrariesRoot
-    if ([string]$record.Status -eq 'Running') { return $true }
+    if ([string]$record.Status -eq 'Running') {
+        # A Running record past its deadline is a run that died, not one that needs OneDrive.
+        $deadline = ConvertTo-MonitorUtcDateTime $record.DeadlineUtc
+        return ($null -eq $deadline -or ($NowUtc - $deadline).TotalMinutes -le 15)
+    }
     if (-not $Config.ForcedSyncEnabled) { return $false }
-    $opens = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.ForcedSyncTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc.AddMinutes(-10)
-    if ($NowUtc -lt $opens) { return $false }
+    $due = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.ForcedSyncTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
+    $opens = $due.AddMinutes(-10)
+    if ($NowUtc -lt $opens -or $NowUtc -ge $due.AddHours([double]$Config.ForcedSyncCatchUpHours)) { return $false }
     $started = ConvertTo-MonitorUtcDateTime $record.StartedUtc
     return -not ($null -ne $started -and $started -ge $opens)
 }
 
 function Invoke-ForcedSyncReport {
-    # One report per finished forced-sync run (or per day when the operator paused sync at the
-    # forced-sync time), sent straight to the webhook. forced-sync-reported.json is written only
-    # after the send worked, so a failed send is retried next cycle.
+    # One report per forced-sync run (a continuation '<RunId>-2' is a run of its own), or per day
+    # when sync was paused at the forced-sync time, sent straight to the webhook.
+    # forced-sync-reported.json is written only after the send worked, so a failed send is retried
+    # next cycle. A run reported Failed because its heartbeat went stale (ReportedStatus 'Stale') gets
+    # one follow-up when the supervisor records its real result.
     param([Parameter(Mandatory = $true)]$Config, [DateTime]$NowUtc = [DateTime]::UtcNow, [string]$LibrariesRoot = $script:LibrariesRoot)
     if (-not (Test-MultiLibraryConfigured -LibrariesRoot $LibrariesRoot)) { return }
     $reportedPath = Join-Path $LibrariesRoot 'forced-sync-reported.json'
@@ -1133,24 +1162,35 @@ function Invoke-ForcedSyncReport {
     $record = Read-ForcedSyncRecord -LibrariesRoot $LibrariesRoot
     $report = $null
     $runId = [string]$record.RunId
-    if ($runId -and $runId -ne [string]$reported.RunId) {
-        if ([string]$record.Status -in @('Completed', 'Incomplete', 'Failed')) {
-            $report = @{ RunId = $runId; Status = [string]$record.Status; Summary = [string]$record.Summary; Libraries = @($record.Libraries) }
+    $final = [string]$record.Status -in @('Completed', 'Incomplete', 'Failed')
+    $started = ConvertTo-MonitorUtcDateTime $record.StartedUtc
+    if (-not $runId) { }
+    elseif ($runId -eq [string]$reported.RunId) {
+        if ($final -and [string]$reported.ReportedStatus -eq 'Stale') {
+            $report = @{ RunId = $runId; Status = [string]$record.Status; Libraries = @($record.Libraries)
+                Summary = [string]$record.Summary + ' (Final result; the earlier Failed report said the supervisor had stopped.)' }
         }
-        elseif ([string]$record.Status -eq 'Running') {
-            $heartbeat = ConvertTo-MonitorUtcDateTime $record.HeartbeatUtc
-            $deadline = ConvertTo-MonitorUtcDateTime $record.DeadlineUtc
-            if (($null -ne $heartbeat -and ($NowUtc - $heartbeat).TotalMinutes -gt 15) -or ($null -ne $deadline -and ($NowUtc - $deadline).TotalMinutes -gt 15)) {
-                $report = @{ RunId = $runId; Status = 'Failed'; Libraries = @($record.Libraries)
-                    Summary = "The supervisor stopped during the run (last stage: $($record.Stage))." }
-            }
+    }
+    # The paused-day report already said no run happened; the 'missed' record of that day adds nothing.
+    elseif ($runId -eq [string]$reported.PausedRunId -and [string]$record.Status -eq 'Failed' -and $null -eq $started) { }
+    elseif ($final) {
+        $report = @{ RunId = $runId; Status = [string]$record.Status; Summary = [string]$record.Summary; Libraries = @($record.Libraries) }
+    }
+    elseif ([string]$record.Status -eq 'Running') {
+        $heartbeat = ConvertTo-MonitorUtcDateTime $record.HeartbeatUtc
+        $deadline = ConvertTo-MonitorUtcDateTime $record.DeadlineUtc
+        if (($null -ne $heartbeat -and ($NowUtc - $heartbeat).TotalMinutes -gt 15) -or ($null -ne $deadline -and ($NowUtc - $deadline).TotalMinutes -gt 15)) {
+            $report = @{ RunId = $runId; Status = 'Failed'; Libraries = @($record.Libraries); Stale = $true
+                Summary = "The supervisor stopped during the run (last stage: $($record.Stage))." }
         }
     }
     if (-not $report -and $Config.ForcedSyncEnabled) {
         $slot = Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.ForcedSyncTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)
         $pause = Get-SupervisorPause -LibrariesRoot $LibrariesRoot
-        $started = ConvertTo-MonitorUtcDateTime $record.StartedUtc
-        if ($NowUtc -ge $slot.Utc -and $pause -and $pause.Kind -eq 'operator' -and [string]$reported.PausedRunId -ne $slot.Id -and
+        # An operator pause at the forced-sync time means no run that day. The supervisor waits for an
+        # interactive pause to lift, so that one counts only if it lasts until the catch-up window closes.
+        $reportFrom = if ($pause.Kind -eq 'interactive') { $slot.Utc.AddHours([double]$Config.ForcedSyncCatchUpHours) } else { $slot.Utc }
+        if ($pause -and $NowUtc -ge $reportFrom -and [string]$reported.PausedRunId -ne $slot.Id -and
             -not ($null -ne $started -and $started -ge $slot.Utc)) {
             $report = @{ RunId = $slot.Id; Status = 'Failed'; Summary = 'No forced sync ran: sync is paused.'; Libraries = @(); Paused = $true }
         }
@@ -1160,15 +1200,17 @@ function Invoke-ForcedSyncReport {
     $computer = if (-not [string]::IsNullOrWhiteSpace([string]$Config.ComputerName)) { [string]$Config.ComputerName } else { $env:COMPUTERNAME }
     $subject = 'Forced sync {0}: {1} (run {2})' -f $report.Status, $computer, $report.RunId
     $lines = @(foreach ($library in @($report.Libraries | Where-Object { $_ })) {
-        $numbers = @(foreach ($field in @('CloudChanges', 'LocalSwept', 'Pulled', 'Pushed', 'Verified', 'WaitingForOneDrive', 'Stuck', 'Review', 'Pending', 'Error')) {
+        $numbers = @(foreach ($field in @('CloudChanges', 'LocalSwept', 'Pulled', 'Pushed', 'Verified', 'WaitingForOneDrive', 'Stuck', 'Review', 'Pending', 'StaleAwaiting', 'Error')) {
             $value = if ($field -eq 'Error') { [string]$library.Error } else { Get-ObjectLongValue -Object $library -Name $field }
-            if ($field -ne 'Error' -or $value) { '{0} {1}' -f $field, $value }
+            if ($field -notin @('StaleAwaiting', 'Error') -or $value) { '{0} {1}' -f $field, $value }
         })
         '{0} ({1}): {2}' -f $library.Name, $library.Status, ($numbers -join ', ')
     })
     $lines += 'Summary: ' + $report.Summary
     $text = $subject + ' | ' + ($lines -join ' | ')
     if ([string]::IsNullOrWhiteSpace([string]$Config.WebhookUrl)) {
+        # Without a readable config.json the webhook is unknown, not absent: the report waits.
+        if ($script:ConfigReadError) { Write-MonitorLog "WARN forced sync report for run $($report.RunId) waits until config.json can be read."; return }
         Write-MonitorLog "INFO forced sync report (no webhook configured): $text"
     }
     else {
@@ -1178,8 +1220,9 @@ function Invoke-ForcedSyncReport {
         }
         if (-not (Send-WebhookAlert -Url ([string]$Config.WebhookUrl) -Result $result -Reason 'forced-sync' -SendItEmail ([bool]$Config.NotifyItEmailEnabled))) { return }
     }
-    $saved = [ordered]@{ RunId = [string]$reported.RunId; PausedRunId = [string]$reported.PausedRunId }
-    if ($report.Paused) { $saved.PausedRunId = $report.RunId } else { $saved.RunId = $report.RunId }
+    $saved = [ordered]@{ RunId = [string]$reported.RunId; ReportedStatus = [string]$reported.ReportedStatus; PausedRunId = [string]$reported.PausedRunId }
+    if ($report.Paused) { $saved.PausedRunId = $report.RunId }
+    else { $saved.RunId = $report.RunId; $saved.ReportedStatus = if ($report.Stale) { 'Stale' } else { $report.Status } }
     Save-MonitorJson -Path $reportedPath -Value $saved
 }
 
@@ -1188,9 +1231,13 @@ function Invoke-PausedSyncRecovery {
     param([string]$InstallPath = $PSScriptRoot, [string]$LibrariesRoot = $script:LibrariesRoot)
     $pause = Get-SupervisorPause -LibrariesRoot $LibrariesRoot
     if (-not $pause -or $pause.Kind -ne 'interactive') { return }
-    $owner = Get-Process -Id $pause.ProcessId -ErrorAction SilentlyContinue
+    # CIM gives the start time of any process; Get-Process cannot read it for another user's process
+    # (a service that took the id after a reboot). If CIM fails the pause stays, and the check warns
+    # about it after 60 minutes.
+    try { $owner = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = {0}' -f $pause.ProcessId) -ErrorAction Stop }
+    catch { Write-MonitorLog "WARN the process that paused sync cannot be looked up: $($_.Exception.Message)"; return }
     # A process started after the pause only reuses the id.
-    try { if ($owner -and $owner.StartTime.ToUniversalTime() -le $pause.SinceUtc) { return } } catch { return }
+    if ($owner -and $null -ne $owner.CreationDate -and $owner.CreationDate.ToUniversalTime() -le $pause.SinceUtc) { return }
     $scriptPath = Join-Path $InstallPath 'MultiLibrarySync.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
     Write-MonitorLog "RECOVERY sync was paused by process $($pause.ProcessId), which has exited; resuming sync."
@@ -1203,7 +1250,9 @@ function Invoke-OneDriveCheck {
     $config = Get-MonitorConfig
     $state = Read-MonitorState
     $issues = @()
-    if ($script:ConfigReadError) {
+    if (-not $script:ConfigReadError) { $script:ConfigUnreadableSinceUtc = $null }
+    elseif ($null -eq $script:ConfigUnreadableSinceUtc) { $script:ConfigUnreadableSinceUtc = $NowUtc }
+    if ($script:ConfigReadError -and ($NowUtc - $script:ConfigUnreadableSinceUtc).TotalMinutes -ge 5) {
         $issues += New-MonitorIssue -Code 'Alert.ConfigUnreadable' -Severity Critical -Message "config.json cannot be read; the monitor keeps its last good settings: $script:ConfigReadError"
     }
     $processes = @(Get-SessionOneDriveProcess)
@@ -1262,13 +1311,15 @@ function Invoke-OneDriveCheck {
             $forcedRecord = Read-ForcedSyncRecord
             $pause = Get-SupervisorPause
             if ($pause) {
-                # A paused supervisor publishes nothing; only an operator pause that lasts is a problem.
+                # A paused supervisor publishes nothing; a pause that lasts is a problem, also one for a
+                # single action that never lifted (its owner hung, or the resume failed).
                 $pausedMinutes = [int][Math]::Floor(($NowUtc - $pause.SinceUtc).TotalMinutes)
-                if ($pause.Kind -eq 'operator' -and $pausedMinutes -gt 60) {
-                    $issues += New-MonitorIssue -Code 'Library.Paused' -Severity Warning -Message "Sync has been paused by the operator for $pausedMinutes minutes."
+                if ($pausedMinutes -gt 60) {
+                    $by = if ($pause.Kind -eq 'interactive') { "process $($pause.ProcessId)" } else { 'the operator' }
+                    $issues += New-MonitorIssue -Code 'Library.Paused' -Severity Warning -Message "Sync has been paused by $by for $pausedMinutes minutes."
                 }
             }
-            elseif (-not (Test-SupervisorAlive -CheckedUtc $multiStatus.CheckedUtc -HeartbeatUtc $forcedRecord.HeartbeatUtc -NowUtc $NowUtc)) {
+            elseif (-not (Test-SupervisorAlive -CheckedUtc $multiStatus.CheckedUtc -HeartbeatUtc $forcedRecord.HeartbeatUtc -DeadlineUtc $forcedRecord.DeadlineUtc -NowUtc $NowUtc)) {
                 $issues += New-MonitorIssue -Code 'Library.SupervisorUnavailable' -Severity Warning -Message $unavailable
             }
             $libraries = @($multiStatus.Libraries | Where-Object { $_ })
