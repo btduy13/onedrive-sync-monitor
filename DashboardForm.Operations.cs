@@ -1737,7 +1737,7 @@ internal sealed partial class DashboardForm
     {
         var s = lastSnapshot;
         if (s == null) return;
-        bool pause = s.StopKind == null && s.SupervisorRunning;
+        bool pause = s.StopKind == null && (s.SupervisorRunning || s.ProcessesUnknown);
         if (!pause && s.StopKind == "interactive" && ActionsInFlight() > 0)
         {
             Tell("Đồng bộ đang tạm dừng cho thao tác xử lý file. Đồng bộ tự chạy lại khi thao tác xong.");

@@ -114,6 +114,27 @@ try {
         Assert ((Get-Codes $check) -contains 'Sync.NoProgress' -and (Test-Path -LiteralPath $stallSignal)) "a real stall was not reported: $(Get-Codes $check)"
     }
 
+    Test-Case 'MON-1 an upload that keeps restarting and finishes nothing for 12 hours is a stall' {
+        Reset-Data
+        Write-SupervisorStatus ([DateTime]::UtcNow)
+        Set-Diag @{ numLocalChanges = 1; BytesToUpload = 31GB; BytesUploaded = 2GB }; $null = Invoke-Check
+        Set-Diag @{ numLocalChanges = 1; BytesToUpload = 31GB; BytesUploaded = 0 }
+        $check = Invoke-Check
+        Assert ((Get-Codes $check) -notcontains 'Sync.NoProgress') "one restart reported as a stall: $(Get-Codes $check)"
+        Assert ([string](Read-Json $statePath).Accounts.$accountName.NoCompletedSinceUtc) 'the time since the last finished file is not kept.'
+        $state = Read-Json $statePath
+        $state.Accounts.$accountName.NoCompletedSinceUtc = [DateTime]::UtcNow.AddHours(-13).ToString('o')
+        Write-Json $statePath $state
+        Set-Diag @{ numLocalChanges = 1; BytesToUpload = 31GB; BytesUploaded = 1GB }
+        $check = Invoke-Check
+        Assert ((Get-Codes $check) -contains 'Sync.NoProgress') "13 hours of moving bytes with no finished file is not reported: $(Get-Codes $check)"
+        # A file finishes: the clock starts again.
+        Set-Diag @{ numLocalChanges = 1; BytesToUpload = 31GB; BytesUploaded = 0; numFileUploads = 101 }
+        $check = Invoke-Check
+        Assert ((Get-Codes $check) -notcontains 'Sync.NoProgress') "a finished file did not clear the stall: $(Get-Codes $check)"
+        Assert (-not [string](Read-Json $statePath).Accounts.$accountName.NoCompletedSinceUtc) 'the clock was not reset by a finished file.'
+    }
+
     Test-Case 'MON-2 the stall restart waits while a forced sync is running' {
         Reset-Data
         $now = [DateTime]::UtcNow

@@ -812,9 +812,9 @@ internal sealed partial class DashboardForm : Form
         {
             DataLoadSucceeded = false;
             bool running = s.MonitorRunning, syncing = s.SupervisorRunning;
-            pauseButton.Text = s.StopKind != null && syncing ? "Sẽ dừng sau chu kỳ hiện tại" : syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
-            // A failed process probe says nothing about the supervisor: the button would guess.
-            pauseButton.Enabled = !s.ProcessesUnknown;
+            // Pausing only writes the stop file, so it never needs the process probe: after a failed
+            // probe the button offers the action the stop file alone decides.
+            pauseButton.Text = s.StopKind != null && syncing ? "Sẽ dừng sau chu kỳ hiện tại" : s.StopKind == null && (syncing || s.ProcessesUnknown) ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
             LoadStateIfShown(s, Count(LibraryRow(s.Status, s.StateId), "ReviewRequired"));
             var forced = ShowForced(s);
             // The monitor's state.json: a half-written file keeps the last good one; older than

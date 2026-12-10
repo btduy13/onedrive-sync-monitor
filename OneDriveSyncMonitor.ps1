@@ -792,6 +792,7 @@ function Get-AccountSnapshot {
             BytesDownloaded           = Get-LongValue -Map $diagnostics -Name 'BytesDownloaded'
         }
         NoProgressSinceUtc    = $null
+        NoCompletedSinceUtc   = $null
     }
 
     return [pscustomobject]$snapshot
@@ -811,7 +812,8 @@ function Add-AccountIssues {
         $PreviousSnapshot,
         [Parameter(Mandatory = $true)][int]$StaleMinutes,
         [Parameter(Mandatory = $true)][int]$StallMinutes,
-        [Parameter(Mandatory = $true)][ref]$Issues
+        [Parameter(Mandatory = $true)][ref]$Issues,
+        [double]$LiveOnlyStallHours = 12
     )
 
     if (-not $Snapshot.RootExists) {
@@ -828,10 +830,27 @@ function Add-AccountIssues {
     }
 
     if ($Snapshot.Progress.PendingChanges -gt 0 -and $null -ne $PreviousSnapshot) {
-        $progressMoved = $false
-        foreach ($fieldName in @('FilesUploaded', 'FilesDownloaded', 'SuccessfulBytesUploaded', 'SuccessfulBytesDownloaded', 'BytesUploaded', 'BytesDownloaded')) {
-            $previousValue = Get-ObjectLongValue -Object $PreviousSnapshot.Progress -Name $fieldName
-            if ([long]$Snapshot.Progress.$fieldName -ne $previousValue) { $progressMoved = $true; break }
+        # Finished transfers are progress. Live byte counters are progress too (one 31 GB upload takes
+        # hours), but only for LiveOnlyStallHours: an upload that keeps restarting moves the live
+        # counters for ever and finishes nothing.
+        $completedMoved = $false; $liveMoved = $false
+        foreach ($fieldName in @('FilesUploaded', 'FilesDownloaded', 'SuccessfulBytesUploaded', 'SuccessfulBytesDownloaded')) {
+            if ([long]$Snapshot.Progress.$fieldName -ne (Get-ObjectLongValue -Object $PreviousSnapshot.Progress -Name $fieldName)) { $completedMoved = $true; break }
+        }
+        foreach ($fieldName in @('BytesUploaded', 'BytesDownloaded')) {
+            if ([long]$Snapshot.Progress.$fieldName -ne (Get-ObjectLongValue -Object $PreviousSnapshot.Progress -Name $fieldName)) { $liveMoved = $true; break }
+        }
+        $progressMoved = $completedMoved
+        if (-not $completedMoved) {
+            $completedSince = ConvertTo-MonitorUtcDateTime $PreviousSnapshot.NoCompletedSinceUtc
+            if ($null -eq $completedSince -or $completedSince -gt [DateTime]::UtcNow) { $completedSince = [DateTime]::UtcNow }
+            $Snapshot.NoCompletedSinceUtc = $completedSince.ToString('o')
+            $liveHours = ([DateTime]::UtcNow - $completedSince).TotalHours
+            if ($liveMoved -and $liveHours -lt $LiveOnlyStallHours) { $progressMoved = $true }
+            elseif ($liveMoved) {
+                $Issues.Value += New-MonitorIssue -Code 'Sync.NoProgress' -Severity Critical -Account $Snapshot.Name -Message "$($Snapshot.Progress.PendingChanges) local change(s) pending and no file finished for $([math]::Round($liveHours, 1)) hours although bytes are moving; a transfer may be restarting."
+                $progressMoved = $true
+            }
         }
         if (-not $progressMoved) {
             $sinceTime = ConvertTo-MonitorUtcDateTime $PreviousSnapshot.NoProgressSinceUtc

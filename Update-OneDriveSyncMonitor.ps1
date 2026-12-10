@@ -235,8 +235,9 @@ finally {
     try {
         if (-not (Get-Command Start-OneDriveMonitor -ErrorAction SilentlyContinue)) { . (Join-Path $InstallPath 'Manage-OneDriveSyncMonitorInstances.ps1') }
         # Never in the middle of another install: that one starts the monitor when it is done. Waits for
-        # it, at most 30 min, then makes sure a monitor runs.
-        if ($null -eq $installLock) { $installLock = Enter-OneDriveMonitorInstallLock -WaitSeconds 1800 }
+        # it, at most 10 min (an install takes a few minutes; a setup left open at a prompt must not keep
+        # the server unmonitored), then makes sure a monitor runs.
+        if ($null -eq $installLock) { $installLock = Enter-OneDriveMonitorInstallLock -WaitSeconds 600 }
         Start-OneDriveMonitor -InstallPath $InstallPath
     }
     catch { Write-UpdaterLog "monitor restart failed: $($_.Exception.Message)" }

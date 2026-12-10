@@ -136,12 +136,12 @@ public static class Audit2UiHooks {
             Assert ($headline.ForeColor.ToArgb() -eq $amber.ToArgb()) "Headline is not amber: $($headline.Text)"
             Assert ($headline.Text -like ('*'+(V 'ch\u01b0a r\u00f5')+'*') -and $headline.Text -notmatch (V 'd\u1eebng')) "Headline after a failed probe: $($headline.Text)"
             Assert ($activity.Text -like ('Monitor: '+(V 'ch\u01b0a r\u00f5')+'*') -and $activity.Text -notmatch (V '\u0111\u00e3 d\u1eebng')) "Activity after a failed probe: $($activity.Text)"
-            Assert (-not $pause.Enabled) 'The pause button acts on a supervisor state nobody knows.'
+            Assert ($pause.Enabled -and $pause.Text -eq (V 'T\u1ea1m d\u1eebng \u0111\u1ed3ng b\u1ed9')) "A failed probe must still let the operator pause: enabled=$($pause.Enabled) text=$($pause.Text)"
         } finally { $form.Dispose() }
         $form=New-Form ([Audit2UiHooks]::Constant($true)) ([Audit2UiHooks]::Constant($true))
         try {
             $formType.GetMethod('RefreshNow',$ni).Invoke($form,@())
-            Assert ((Field $form 'pauseButton').Enabled) 'The pause button stays disabled once the probe answers.'
+            Assert ((Field $form 'pauseButton').Enabled) 'The pause button is disabled although the probe answers.'
         } finally { $form.Dispose() }
     }
     Check 'UI-2 dashboard: no refresh for longer than the limit turns a green headline amber "data is old"' {
