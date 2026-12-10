@@ -62,7 +62,36 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
     Assert ($fresh -ne 'InProgress' -and $fresh -ne $stale) 'UI did not distinguish current/stalled progress.'
 
     Add-Type -AssemblyName System.Windows.Forms
+    # The dashboard calls its probes and the batch hook on background threads, where a
+    # PowerShell script block has no runspace: those delegates are plain C#.
+    Add-Type -TypeDefinition @"
+using System; using System.Collections.Generic; using System.Threading;
+public static class ProgressHooks {
+    public static Func<bool> Constant(bool value) { return () => value; }
+    public static readonly List<string> Calls = new List<string>();
+    public static readonly ManualResetEventSlim Gate = new ManualResetEventSlim(true);
+    public static string Request(string action, string extra) { lock (Calls) Calls.Add(action + extra); Gate.Wait(); return null; }
+    public static Func<string, string, string> RequestHook() { return Request; }
+}
+"@
     $instance=[Reflection.BindingFlags]'NonPublic,Instance'
+    $refreshRunning=$type.GetField('refreshRunning',$instance)
+    $refreshAgain=$type.GetField('refreshAgain',$instance)
+    # Refreshes run on a background task: ask for one and pump messages until it is applied.
+    function Sync-Dashboard {
+        $form.RefreshData()
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        do { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 }
+        while(($refreshRunning.GetValue($form) -or $refreshAgain.GetValue($form)) -and $watch.Elapsed.TotalSeconds -lt 30)
+        [Windows.Forms.Application]::DoEvents()
+    }
+    function Wait-Until([scriptblock]$Condition,[string]$Message) {
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        while(-not (& $Condition)){
+            if($watch.Elapsed.TotalSeconds -gt 30){throw $Message}
+            [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10
+        }
+    }
     $uiRoot=Join-Path $testRoot 'ui'
     $sourceRoot=Join-Path $uiRoot 'source'
     New-Item -ItemType Directory -Force -Path $sourceRoot,(Join-Path $uiRoot 'libraries\lib1') | Out-Null
@@ -76,9 +105,9 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
     Write-UiState $names
     ConvertTo-Json -Depth 4 @{Libraries=@(@{Id='lib1';Name='Test';Status='NeedsReview';SourceRoot=$sourceRoot;ReviewRequired=60;Pending=0;FilesTracked=0;CheckedUtc=[DateTime]::UtcNow.ToString('o')})} |
         Set-Content -Encoding UTF8 -LiteralPath (Join-Path $uiRoot 'libraries\status.json')
-    $form=$type.GetConstructors()[0].Invoke([object[]]@([string]$uiRoot,[Func[bool]]{$true},[Func[bool]]{$true},[Func[bool]]{$false},[Action]{}))
+    $form=$type.GetConstructors()[0].Invoke([object[]]@([string]$uiRoot,[ProgressHooks]::Constant($true),[ProgressHooks]::Constant($true),[ProgressHooks]::Constant($false),[Action]{}))
     try {
-        $form.Show();[Windows.Forms.Application]::DoEvents()
+        $form.Show();Sync-Dashboard
         $grid=$type.GetField('reviewGrid',$instance).GetValue($form)
         $compare=$type.GetField('compareText',$instance).GetValue($form)
         $button={param($name) $type.GetField($name,$instance).GetValue($form)}
@@ -95,13 +124,13 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
         Assert ((& $button 'ignoreButton').Enabled -and $compare.Text -match '4') 'Bulk buttons or selection count missing.'
 
         Write-UiState (@('aaa\new-first.dwg')+($names | Where-Object {$_ -ne 'dir\file12.dwg'})+'zzz\new-last.dwg')
-        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        Sync-Dashboard
         Assert ($grid.Rows.Count -eq 61) 'Refresh did not pick up changed review files.'
         Assert ($grid.Rows[$grid.FirstDisplayedScrollingRowIndex].Tag -eq $firstTag) 'Refresh moved the first visible review row.'
         Assert ($grid.CurrentRow.Tag -eq 'dir\file31.dwg') 'Refresh moved the current review row.'
         Assert ((@(& $selectedPaths) -join ',') -eq 'dir\file11.dwg,dir\file13.dwg,dir\file31.dwg') 'Refresh changed which review files are selected.'
 
-        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        Sync-Dashboard
         Assert ($grid.Rows[$grid.FirstDisplayedScrollingRowIndex].Tag -eq $firstTag -and @(& $selectedPaths).Count -eq 3) 'A second refresh lost the review view.'
 
         $grid.ClearSelection();$grid.Rows[5].Selected=$true
@@ -150,17 +179,56 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
         $remaining=@($grid.Rows | ForEach-Object {[string]$_.Tag} | Where-Object {$_ -ne $gone})
         $grid.ClearSelection();$grid.Rows[3].Selected=$true
         Write-UiState $remaining
-        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        Sync-Dashboard
         Assert ($grid.Rows.Count -eq $remaining.Count -and $grid.SelectedRows.Count -eq 0) 'Refresh selected another file after the selected one was resolved.'
+
+        # The real batch entry marks its files in flight before any helper runs, so they cannot
+        # be picked again, and the tray cannot exit while they run.
+        $probeField.SetValue($form,[ProgressHooks]::Constant($false))
+        $type.GetField('reviewRequest',$instance).SetValue($form,[ProgressHooks]::RequestHook())
+        $told=New-Object Collections.Generic.List[string]
+        $type.GetField('tellHook',$instance).SetValue($form,[Action[string]]{param($text) $told.Add($text)})
+        $batchPaths=[Collections.Generic.List[string]]::new()
+        foreach($row in @($grid.Rows[0],$grid.Rows[1])){$batchPaths.Add([string]$row.Tag)}
+        [ProgressHooks]::Gate.Reset()
+        $type.GetMethod('RunReviewBatch',$instance).Invoke($form,[object[]]@('IgnorePath','lib1',$batchPaths))
+        $inFlightNow=@($batchPaths | Where-Object {$inFlight.Contains('lib1|'+$_)}).Count
+        $actions=$type.GetMethod('ActionsInFlight',[Reflection.BindingFlags]'NonPublic,Static').Invoke($null,@())
+        Assert ($inFlightNow -eq 2 -and $actions -ge 2) "A running batch did not mark its files in flight ($inFlightNow, $actions)."
+        Sync-Dashboard
+        $grid.ClearSelection();$grid.Rows[0].Selected=$true;$grid.Rows[1].Selected=$true
+        Assert (@(& $selectedPaths).Count -eq 0 -and $grid.Rows[0].DefaultCellStyle.ForeColor.Name -eq 'Gray') 'Files of a running batch were offered for another action.'
+
+        # Closing the window mid-batch hides it; the batch finishes and reports.
+        $type.GetField('askHook',$instance).SetValue($form,[Func[string,bool]]{param($text) $true})
+        $form.Close();[Windows.Forms.Application]::DoEvents()
+        Assert (-not $form.IsDisposed -and -not $form.Visible) 'Closing the dashboard mid-batch closed it instead of hiding it.'
+        [ProgressHooks]::Gate.Set()
+        Wait-Until {$told.Count -gt 0} 'The hidden batch never reported.'
+        Assert ([ProgressHooks]::Calls.Count -eq 2 -and $inFlight.Count -eq 0 -and $told[0] -match ' 2 file\.$') "Hidden batch did not finish: $($told -join ' | ')"
+        $form.Show()
 
         # An oversized status.json is skipped with a warning instead of being parsed.
         $statusPath=Join-Path $uiRoot 'libraries\status.json'
         $statusText=[IO.File]::ReadAllText($statusPath)
         $stream=[IO.File]::Open($statusPath,'Create');$stream.SetLength(51MB);$stream.Close()
-        $form.RefreshData();[Windows.Forms.Application]::DoEvents()
+        Sync-Dashboard
         $headline=$type.GetField('headline',$instance).GetValue($form)
         Assert ($headline.Text -like 'status.json*51 MB*' -and $grid.Rows.Count -gt 0) "Oversized status.json was not skipped: $($headline.Text)"
         [IO.File]::WriteAllText($statusPath,$statusText)
+
+        # The size guard in ReadJsonValue keeps an oversized state.json from being parsed
+        # (the limit is lowered so a small, valid file is "oversized").
+        $limitField=$type.GetField('StateJsonSizeLimit',[Reflection.BindingFlags]'NonPublic,Static')
+        $oldLimit=$limitField.GetValue($null)
+        Write-UiState (1..200 | ForEach-Object {'big\file{0:000}.dwg' -f $_})
+        $limitField.SetValue($null,[long]4096)
+        try {
+            $type.GetMethod('ForgetState',$instance).Invoke($form,@($null))
+            Sync-Dashboard
+            $reviewTitle=$type.GetField('reviewTitle',$instance).GetValue($form).Text
+            Assert ($grid.Rows.Count -eq 0 -and $reviewTitle -like 'state.json*MB*') "Oversized state.json was parsed: $($grid.Rows.Count) rows, '$reviewTitle'"
+        } finally { $limitField.SetValue($null,$oldLimit) }
 
         # A hung helper is killed at its timeout and reported as an error.
         Set-Content -LiteralPath (Join-Path $uiRoot 'Manage-OneDriveSyncMonitorUi.ps1') -Value 'Start-Sleep -Seconds 60'
@@ -171,4 +239,4 @@ if($PSVersionTable.PSEdition -eq 'Desktop'){
         Assert ($timeoutError -like '*helper*' -and $watch.Elapsed.TotalSeconds -lt 20) "Hung helper not stopped at the timeout ($([int]$watch.Elapsed.TotalSeconds) s): $timeoutError"
     } finally { $form.Dispose() }
 }
-'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions, KeepSyncPaused/sync resume, in-flight exclusion, no neighbour reselection, oversized status.json, helper timeout (Desktop).'
+'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions, KeepSyncPaused/sync resume, in-flight exclusion, no neighbour reselection, oversized status.json, batch in flight through the real entry, hide on close mid-batch, state.json size guard, helper timeout (Desktop).'

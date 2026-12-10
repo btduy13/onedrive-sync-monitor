@@ -1,14 +1,18 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions','TestAlert','StartSync','StopSync','SignIn','VerifyWrite','ResolveLocal','ResolveCloud','ResolveBoth','IgnorePath','UnignorePath','CloudInfo')][string]$Action,
-    [ValidateSet('Email','AutoUpdate','SafeRecovery','ComputerName','HandoffMinutes','StallRestart')][string]$Name='Email',
+    [Parameter(Mandatory=$true)][ValidateSet('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions','TestAlert','StartSync','StopSync','SignIn','VerifyWrite','ResolveLocal','ResolveCloud','ResolveBoth','IgnorePath','UnignorePath','CloudInfo','ForceSyncNow','UpdateNow')][string]$Action,
+    [ValidateSet('Email','AutoUpdate','SafeRecovery','ComputerName','HandoffMinutes','StallRestart','ForcedSync','ForcedSyncTime')][string]$Name='Email',
     [string]$Value='',
     [string]$LibraryId='',
     [string]$RelativePath='',
-    [ValidateSet('LocalToCloud','CloudToLocal','KeepBoth')][string]$ConfirmDirection='LocalToCloud',
+    # No default: a manual overwrite runs only when the caller names the same direction as the action.
+    [ValidateSet('','LocalToCloud','CloudToLocal','KeepBoth')][string]$ConfirmDirection='',
     # Set by the dashboard on every file of a bulk batch except the last: sync stays paused
     # after this action, so the supervisor does not restart (and run a cycle) between files.
-    [switch]$KeepSyncPaused
+    [switch]$KeepSyncPaused,
+    # The process that owns the sync pause (the dashboard for a batch). The monitor turns sync
+    # back on when the stop file names an interactive owner that no longer exists.
+    [int]$OwnerProcessId=0
 )
 $ErrorActionPreference='Stop'
 # The dashboard reads redirected output as UTF-8 (cloud display names can be Vietnamese).
@@ -18,8 +22,13 @@ $configPath=Join-Path $app 'config.json'
 $sync=Join-Path $app 'MultiLibrarySync.ps1'
 $monitor=Join-Path $app 'OneDriveSyncMonitor.ps1'
 $libraries=Join-Path $app 'libraries'
-$interactiveMutexName='Local\OneDriveMultiLibrarySync-'+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$userSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$interactiveMutexName='Local\OneDriveMultiLibrarySync-'+$userSid
+$settingsMutexName='Local\OneDriveSyncMonitorSettings-'+$userSid
+$stopPath=Join-Path $libraries 'supervisor.stop'
+$runKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $requestedKeepPaused=[bool]$KeepSyncPaused
+$pauseOwner=if($OwnerProcessId -gt 0){$OwnerProcessId}else{$PID}
 
 function Read-LibraryJson {
     param([string]$Path)
@@ -47,16 +56,101 @@ function Test-ValidLibraryId {
     return $folder
 }
 
+function Write-AtomicText {
+    param([string]$Path,[string]$Text)
+    $folder=Split-Path -Parent $Path
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    $temporary=Join-Path $folder ('ui-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    try {
+        [IO.File]::WriteAllText($temporary,$Text,(New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $temporary -Destination $Path -Force
+    } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+}
+
+# supervisor.stop says who paused sync: "interactive <pid> <utc>" for a helper action, or
+# "operator <utc>". An empty or unreadable file is an operator pause. $null: sync is not paused.
+function Read-StopRequest {
+    if(-not(Test-Path -LiteralPath $stopPath -PathType Leaf)){return $null}
+    $text=''
+    try{$text=[IO.File]::ReadAllText($stopPath).Trim()}catch{}
+    $owner=0
+    if($text -match '^interactive\s+(\d+)' -and [int]::TryParse($Matches[1],[ref]$owner)){return [pscustomobject]@{Kind='interactive';Owner=$owner}}
+    return [pscustomobject]@{Kind='operator';Owner=0}
+}
+
+# Pauses sync for one manual action and returns whether this helper must turn it back on.
+function Enter-InteractivePause {
+    param([bool]$RunEntryPresent,[int]$Owner)
+    $current=Read-StopRequest
+    if($null -eq $current){
+        # Sync was off already: pause it the way the operator would, and never turn it on.
+        if(-not $RunEntryPresent){& $sync -Disable; return $false}
+        Write-AtomicText $stopPath ('interactive '+$Owner+' '+[DateTime]::UtcNow.ToString('o'))
+        Remove-ItemProperty $runKey -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue
+        return $true
+    }
+    if($current.Kind -ne 'interactive'){return $false} # an operator pause stays exactly as it is
+    if($current.Owner -eq $Owner){return $false} # next file of the same batch: its owner turns sync on
+    if(Get-Process -Id $current.Owner -ErrorAction SilentlyContinue){return $false} # another live action owns it
+    # The owner died mid-action: adopt the pause and turn sync back on afterwards.
+    Write-AtomicText $stopPath ('interactive '+$Owner+' '+[DateTime]::UtcNow.ToString('o'))
+    return $true
+}
+
+# One forced sync holds the supervisor for up to hours; a manual action must not wait for it.
+function Test-ForcedSyncActive {
+    $path=Join-Path $libraries 'forced-sync.json'
+    if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return $false}
+    try{$run=Read-LibraryJson $path}catch{return $false}
+    if([string]$run.Status -ne 'Running'){return $false}
+    $heartbeat=[DateTime]::MinValue; $deadline=[DateTime]::MinValue
+    $styles=[Globalization.DateTimeStyles]::RoundtripKind
+    if(-not [DateTime]::TryParse([string]$run.HeartbeatUtc,[Globalization.CultureInfo]::InvariantCulture,$styles,[ref]$heartbeat)){return $false}
+    if([DateTime]::TryParse([string]$run.DeadlineUtc,[Globalization.CultureInfo]::InvariantCulture,$styles,[ref]$deadline) -and $deadline.ToUniversalTime() -lt [DateTime]::UtcNow){return $false}
+    return ([DateTime]::UtcNow-$heartbeat.ToUniversalTime()).TotalMinutes -lt 5
+}
+
+function Invoke-WithSettingsLock {
+    param([scriptblock]$Body)
+    # config.json and ignored.json are read, changed and written back; two writers would lose one change.
+    $mutex=New-Object Threading.Mutex($false,$settingsMutexName)
+    $held=$false
+    try {
+        try{$held=$mutex.WaitOne(5000)}catch [Threading.AbandonedMutexException]{$held=$true}
+        if(-not $held){throw 'Another settings change is still being saved; try again in a moment.'}
+        & $Body
+    } finally { if($held){$mutex.ReleaseMutex()}; $mutex.Dispose() }
+}
+
+function Test-ScriptRunning {
+    param([string]$Script)
+    foreach($process in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)){
+        if([string]$process.CommandLine -like ('*'+$Script+'*')){return $true}
+    }
+    return $false
+}
+
+# Leaves a request file for the supervisor or the monitor. A request already waiting is kept,
+# so asking twice changes nothing. Returns the time of the request already waiting, or ''.
+function Submit-Request {
+    param([string]$Path,$Body)
+    if(Test-Path -LiteralPath $Path -PathType Leaf){
+        try{$waiting=[string](Read-LibraryJson $Path).RequestedUtc}catch{$waiting=''}
+        if($waiting){return $waiting}
+    }
+    Write-AtomicText $Path (ConvertTo-Json -InputObject $Body -Compress)
+    return ''
+}
+
 function Suspend-SyncForInteractiveAction {
-    $run=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue
-    $script:resumeSync=[bool]$run.OneDriveMultiLibrarySync
-    & $sync -Disable
+    $run=Get-ItemProperty $runKey -Name OneDriveMultiLibrarySync -ErrorAction SilentlyContinue
+    $script:resumeSync=Enter-InteractivePause -RunEntryPresent ([bool]$run.OneDriveMultiLibrarySync) -Owner $pauseOwner
     $mutex=New-Object Threading.Mutex($false,$interactiveMutexName)
     $acquired=$false
     try {
         Write-Host 'Waiting for the current sync cycle to finish safely (up to 3 minutes)...'
         try{$acquired=$mutex.WaitOne(180000)}catch [Threading.AbandonedMutexException]{$acquired=$true}
-        if(-not $acquired){throw 'The sync supervisor did not stop within 3 minutes. No manual transfer was started.'}
+        if(-not $acquired){throw 'Sync is busy: the sync supervisor did not stop within 3 minutes. No manual transfer was started.'}
     } finally {if(-not $acquired){$mutex.Dispose()}}
     # Held for the whole action and released by Resume-SyncAfterInteractiveAction on this same
     # thread (a mutex belongs to the thread that took it). A supervisor started meanwhile (at
@@ -84,6 +178,7 @@ function Assert-InteractiveReviewPath {
 }
 
 if($Action -in @('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions')){
+  Invoke-WithSettingsLock {
     if(-not(Test-Path -LiteralPath $configPath -PathType Leaf)){throw 'Monitor configuration is missing.'}
     $config=Read-LibraryJson $configPath
     if($Action -eq 'SetSyncOptions'){
@@ -108,9 +203,12 @@ if($Action -in @('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions')){
         } elseif($Name -eq 'ComputerName'){
             if($Value -notmatch '^[\p{L}\p{N}_.-]{1,64}$'){throw 'Machine label must be 1-64 letters, numbers, dots, hyphens or underscores.'}
             $config | Add-Member -NotePropertyName ComputerName -NotePropertyValue $Value -Force
+        } elseif($Name -eq 'ForcedSyncTime'){
+            if($Value -notmatch '^([01]\d|2[0-3]):[0-5]\d$'){throw 'Forced sync time must be HH:mm (24-hour).'}
+            $config | Add-Member -NotePropertyName ForcedSyncTime -NotePropertyValue $Value -Force
         } else {
             if($Value -notin @('true','false')){throw 'Expected true or false.'}
-            $property=@{Email='NotifyItEmailEnabled';AutoUpdate='AutoUpdateEnabled';SafeRecovery='SafeRecoveryEnabled';StallRestart='StallRestartEnabled'}[$Name]
+            $property=@{Email='NotifyItEmailEnabled';AutoUpdate='AutoUpdateEnabled';SafeRecovery='SafeRecoveryEnabled';StallRestart='StallRestartEnabled';ForcedSync='ForcedSyncEnabled'}[$Name]
             $config | Add-Member -NotePropertyName $property -NotePropertyValue ([bool]::Parse($Value)) -Force
         }
     } elseif($Action -eq 'SetWebhook'){
@@ -129,6 +227,7 @@ if($Action -in @('SetPreference','SetWebhook','ClearWebhook','SetSyncOptions')){
         if($config.PSObject.Properties['WebhookUrl']){$config.PSObject.Properties.Remove('WebhookUrl')}
     }
     Save-Preference $config
+  }
     Write-Host 'Setting saved for this Windows account.'
     return
 }
@@ -146,6 +245,7 @@ if($Action -in @('IgnorePath','UnignorePath')){
     $ignoredPath=Join-Path $folder 'ignored.json'
     # Windows PowerShell 5.1 emits a parsed JSON array as one pipeline object, so
     # enumerate it with foreach instead of wrapping it in @().
+  Invoke-WithSettingsLock {
     $list=New-Object 'System.Collections.Generic.List[string]'
     if(Test-Path -LiteralPath $ignoredPath -PathType Leaf){
         foreach($entry in (Read-LibraryJson $ignoredPath)){
@@ -159,6 +259,7 @@ if($Action -in @('IgnorePath','UnignorePath')){
         ConvertTo-Json -InputObject ([string[]]$list.ToArray()) | Set-Content -LiteralPath $temporary -Encoding UTF8
         Move-Item -LiteralPath $temporary -Destination $ignoredPath -Force
     } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+  }
     Write-Host $(if($Action -eq 'IgnorePath'){'Ignored: '+$RelativePath}else{'No longer ignored: '+$RelativePath})
     return
 }
@@ -178,6 +279,26 @@ if($Action -eq 'CloudInfo'){
     return
 }
 
+if($Action -eq 'ForceSyncNow'){
+    # Only a request file: no pause, no mutex. The supervisor deletes it when the run starts.
+    $waiting=Submit-Request (Join-Path $libraries 'forced-sync.request') ([ordered]@{RequestedUtc=[DateTime]::UtcNow.ToString('o');RequestedBy='dashboard'})
+    $line=if($waiting){'Forced sync was already requested at '+$waiting+'.'}else{'Forced sync requested.'}
+    if(Read-StopRequest){$line+=' Sync is paused: the forced sync starts only after sync is resumed.'}
+    elseif(-not(Test-ScriptRunning $sync)){$line+=' The sync supervisor is not running: the forced sync starts when it runs again.'}
+    else{$line+=' It starts at the next sync cycle.'}
+    Write-Host $line
+    return
+}
+if($Action -eq 'UpdateNow'){
+    $waiting=Submit-Request (Join-Path $app 'update.request') ([ordered]@{RequestedUtc=[DateTime]::UtcNow.ToString('o')})
+    $line=if($waiting){'Update was already requested at '+$waiting+'.'}else{'Update requested.'}
+    if(-not(Test-ScriptRunning $monitor)){$line+=' The monitor is not running: the update starts when the monitor runs again.'}
+    elseif(Test-ForcedSyncActive){$line+=' A forced sync is running: the update waits until it finishes.'}
+    else{$line+=' The monitor installs it at its next cycle.'}
+    Write-Host $line
+    return
+}
+
 if($Action -eq 'StartSync'){& $sync -Enable;return}
 if($Action -eq 'StopSync'){& $sync -Disable;return}
 
@@ -192,6 +313,7 @@ if($Action -in @('SignIn','VerifyWrite','ResolveLocal','ResolveCloud','ResolveBo
            ($Action -eq 'ResolveCloud' -and $ConfirmDirection -ne 'CloudToLocal') -or
            ($Action -eq 'ResolveBoth' -and $ConfirmDirection -ne 'KeepBoth')){throw 'Direction confirmation does not match the action.'}
     }
+    if(Test-ForcedSyncActive){throw 'Sync is busy: a forced sync is running. Try again after it finishes.'}
     $script:resumeSync=$false
     try {
         Suspend-SyncForInteractiveAction
