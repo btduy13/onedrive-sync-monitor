@@ -14,7 +14,8 @@ function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Me
 # Task Scheduler and the Run key are in-memory fakes; Start-Process and Stop-Process refuse anything
 # outside the test folder; COM (shortcuts) is blocked. Mutex names are unique to this run, and every
 # wait that would probe the real supervisor mutex is set to 0 s, except the wait test, which names its own.
-$testRoot = [IO.Path]::GetFullPath((Join-Path $env:TEMP ('OdsmUpdateSafety-' + [guid]::NewGuid().ToString('N'))))
+# Under LOCALAPPDATA: the uninstaller only cleans install folders there (also when a runner redirects it).
+$testRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA ('Temp\OdsmUpdateSafety-' + [guid]::NewGuid().ToString('N'))))
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $runId = [guid]::NewGuid().ToString('N')

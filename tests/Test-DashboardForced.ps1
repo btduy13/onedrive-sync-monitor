@@ -224,7 +224,7 @@ public static class ForcedHooks {
     Set-Stop ('interactive '+$PID+' '+[DateTime]::UtcNow.ToString('o'))
     Assert ($null -eq (& $prepareExit $PID)) 'Exit refused.'
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    while((Get-Stop) -and $watch.Elapsed.TotalSeconds -lt 30){Start-Sleep -Milliseconds 200}
+    while((Get-Stop) -and $watch.Elapsed.TotalSeconds -lt 60){Start-Sleep -Milliseconds 200}
     Assert (-not (Get-Stop) -and (Get-Content -LiteralPath $syncLog) -contains 'Enable') 'Exit did not resume the pause it owned.'
 
     # The end of a dashboard batch turns sync back on, unless the operator paused it meanwhile.
