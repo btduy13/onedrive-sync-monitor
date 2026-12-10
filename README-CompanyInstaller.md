@@ -38,6 +38,8 @@ If this computer only has a legacy personal/one-way cloud-backup config, the ins
 
 This package uses certificate-based backup, so automatic code updates are off, even when the auto-update setting is on. A release checksum is published in the same release as its package, so it does not authenticate code that runs with a private key. **Cập nhật ngay** on the dashboard is refused and records `Failed` in `update-status.json`. To update, IT verifies the release and runs its installer as the same Windows user.
 
-The daily forced sync, its report and the 06:30 "no report" alert rule belong to the multi-library package. See `README-MultiLibrary.md`. This package does not run them.
+The daily forced sync, its report and the 06:30 "no report" alert rule belong to the multi-library package. See `README-MultiLibrary.md`. This package does not run them. Its rules are described there: a run must start within `ForcedSyncCatchUpHours` of the due time or the day is missed; no run starts while sync is paused; a run cut short by a temporary pause continues as `<RunId>-2` before its deadline; **Đồng bộ ép buộc ngay** is refused while a run is recorded as Running; cloud changes waiting over 24 hours are reported as `StaleAwaiting` instead of keeping a run `Incomplete`.
+
+`Build-CompanyInstaller.ps1` compiles the tray app from the current sources into the package and stops if that build fails; it never copies an `OneDriveSyncMonitorTray.exe` left in the source folder.
 
 Releases are not code-signed. Nothing in 1.8.0 was exercised against a live Microsoft 365 tenant before release. The EXE is unsigned. If company policy blocks it, use IT-approved software deployment; do not disable Defender or other security controls. The ZIP is an alternative container, not a security-policy bypass.
