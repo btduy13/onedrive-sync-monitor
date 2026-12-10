@@ -1270,12 +1270,12 @@ function Get-LibraryHandoffDecision {
         # Files On-Demand placeholders are OneDrive working as designed; never re-download them.
         if (-not (Test-LocalContentPresent -Item $item)) { $decision.Action = 'Drop'; $decision.Reason = 'online-only file managed by OneDrive'; return $decision }
         $cloudState = Get-LibraryCloudFilesState -Path $local
+        $missingSince = if ($null -ne $CloudMissing -and $CloudMissing.ContainsKey($Path)) { ConvertTo-LibraryUtc $CloudMissing[$Path] } else { $null }
         if ($cloudState -ge 0 -and ($cloudState -band 0x8)) {
             if ($null -ne $State.UnsyncedSince) { $State.UnsyncedSince.Remove($Path) }
             # In sync here, yet its cloud copy is gone: deleted, renamed or moved in SharePoint, and
             # OneDrive has not applied that yet. Uploading it would bring the file back. It waits
             # for OneDrive; after 24 hours it goes to review.
-            $missingSince = if ($null -ne $CloudMissing -and $CloudMissing.ContainsKey($Path)) { ConvertTo-LibraryUtc $CloudMissing[$Path] } else { $null }
             if ($null -ne $missingSince) {
                 if (($NowUtc - $missingSince).TotalHours -lt 24) { $decision.Reason = 'cloud copy is missing; waiting for OneDrive to apply the cloud change'; return $decision }
                 $decision.Action = 'Proceed'; $decision.Reason = 'cloud copy missing for 24 hours'; $decision.DeferMissing = $false; return $decision
@@ -1307,6 +1307,8 @@ function Get-LibraryHandoffDecision {
         # a different cloud version later and keep both ("<name>-<COMPUTER>"). Rescue it only while
         # OneDrive reports a stall; otherwise it stays queued and is reported as stuck.
         if (-not (Test-LibraryOneDriveStall -NowUtc $NowUtc)) { $decision.Reason = 'waiting for OneDrive (not stalled)'; return $decision }
+        # A cloud copy missing for 24 hours goes to review here too, instead of waiting for OneDrive forever.
+        if ($null -ne $missingSince -and ($NowUtc - $missingSince).TotalHours -ge 24) { $decision.DeferMissing = $false }
         $decision.Action = 'Proceed'; $decision.Reason = 'OneDrive stalled and did not sync it'; $decision.AllowCreate = $true; return $decision
     }
     # No local file (new cloud file or local deletion): OneDrive should bring it down or
@@ -2467,7 +2469,7 @@ function Get-LibraryForcedSyncAction {
     }
     $slot = Get-LibraryForcedSlot -NowUtc $NowUtc -Time ([string]$Options.ForcedSyncTime) -TimeZoneId ([string]$Options.ForcedSyncTimeZone)
     $schedule = Read-LibraryForcedFile $Root 'forced-sync-schedule.json'
-    $handled = ([string]$schedule.LastScheduledRunId -ceq $slot.Id) -or ($null -ne $record -and [string]$record.RunId -ceq $slot.Id)
+    $handled = ([string]$schedule.LastScheduledRunId -ceq $slot.Id) -or ($null -ne $record -and (Get-LibraryForcedBaseRunId $record) -ceq $slot.Id)
     if (-not $handled) {
         $action = if (-not $Options.ForcedSyncEnabled) { 'Skip' }
             elseif ($NowUtc -le $slot.Utc.AddHours([int]$Options.ForcedSyncCatchUpHours)) { 'Run' }

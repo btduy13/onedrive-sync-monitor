@@ -750,7 +750,7 @@ internal sealed partial class DashboardForm : Form
             // 5 minutes it says nothing about now.
             if (!s.MonitorExists) lastMonitor = null; else if (s.Monitor != null) lastMonitor = s.Monitor;
             var monitorAge = s.NowUtc - s.MonitorWriteUtc;
-            bool monitorStale = lastMonitor != null && monitorAge > TimeSpan.FromMinutes(5);
+            bool monitorStale = s.MonitorExists && monitorAge > TimeSpan.FromMinutes(5); // also when it was never readable
             var critical = lastMonitor != null && !monitorStale ? MonitorIssue(lastMonitor, "Critical") : null;
             var warning = lastMonitor != null && !monitorStale ? MonitorIssue(lastMonitor, "Warning") : null;
             if (critical != null) critical = "Monitor báo lỗi: " + critical;

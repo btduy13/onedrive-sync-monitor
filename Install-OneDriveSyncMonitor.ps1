@@ -108,6 +108,9 @@ if ($existing -and $null -ne $existing.NotifyItEmailEnabled) {
 if ($existing -and $null -ne $existing.AutoUpdateEnabled) {
     $autoUpdateEnabled = [bool]$existing.AutoUpdateEnabled
 }
+# Turned off only because an earlier update failed and rolled back (AutoUpdateOffReason): this
+# install is the retry, so updates come back on. A failure turns them off again before the rollback.
+if ($existing -and -not [string]::IsNullOrWhiteSpace([string]$existing.AutoUpdateOffReason)) { $autoUpdateEnabled = $true }
 if ($DisableAutoUpdate) { $autoUpdateEnabled = $false }
 if ($EnableAutoUpdate) { $autoUpdateEnabled = $true }
 if ($PromptForWebhook) {
@@ -151,6 +154,7 @@ $newConfig = [ordered]@{}
 if ($existing) { foreach ($property in $existing.PSObject.Properties) { $newConfig[$property.Name] = $property.Value } }
 $newConfig.Remove('WebhookUrl')
 $newConfig.Remove('UpdateCheckHours')
+$newConfig.Remove('AutoUpdateOffReason')
 $newConfig['WebhookUrlProtected'] = $protectedWebhook
 $newConfig['ComputerName'] = $ComputerName
 $newConfig['DiagnosticsStaleMinutes'] = 30

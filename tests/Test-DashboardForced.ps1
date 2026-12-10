@@ -483,6 +483,10 @@ public static class ForcedHooks {
         Assert ($headline.ForeColor.ToArgb() -eq $headAttention) "Monitor state.json 10 minutes old: $($headline.Text)"
         Remove-Item -LiteralPath $monitorState; Sync-Dashboard
         Assert ($headline.ForeColor.ToArgb() -eq $headGood) "No monitor state.json: $($headline.Text)"
+        # A monitor state.json that was never readable and is two hours old is not green.
+        [IO.File]::WriteAllText($monitorState,'{"Status":"Heal'); (Get-Item -LiteralPath $monitorState).LastWriteTimeUtc=[DateTime]::UtcNow.AddHours(-2); Sync-Dashboard
+        Assert ($headline.ForeColor.ToArgb() -eq $headAttention) "An unreadable two-hour-old monitor state.json: $($headline.Text)"
+        Remove-Item -LiteralPath $monitorState; Sync-Dashboard
 
         # The pause button follows the stop file, not the process.
         Write-Libraries @((New-Library 'Monitoring'))

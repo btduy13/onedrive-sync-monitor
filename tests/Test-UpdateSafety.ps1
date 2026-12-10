@@ -595,6 +595,9 @@ try {
         Assert ($status.Result -eq 'Failed' -and $status.Detail -match '^install failed: stub enable failed; rolled back to 9\.9\.8$') "status: $($status | ConvertTo-Json -Compress)"
         Assert-OneSupervisor $old.Install 'after rollback'
         Assert-OldVersionRestored $old $offset
+        # Only a rollback to a version before 1.8.0 turns automatic updates off.
+        $config = [IO.File]::ReadAllText((Join-Path $old.Install 'config.json')) | ConvertFrom-Json
+        Assert ($config.AutoUpdateEnabled -eq $true -and -not $config.AutoUpdateOffReason) "a failed update from 9.9.8 changed automatic updates: $($config | ConvertTo-Json -Compress)"
     }
 
     Invoke-Scenario 'old-updater-failed-install-one-monitor' {
@@ -777,6 +780,12 @@ try {
         Assert ($config.AutoUpdateEnabled -eq $false -and $config.WebhookUrlProtected -eq $legacyConfig.WebhookUrlProtected -and $config.ComputerName -eq 'PC01' -and
             $config.Repository -eq 'test/test') "config after the failed update: $($config | ConvertTo-Json -Compress)"
         Assert ($log -match 'automatic updates turned off') "reason not logged: $log"
+        Assert ($config.AutoUpdateOffReason -match 'stub enable failed') "reason not kept in config.json: $($config.AutoUpdateOffReason)"
+        # The retry that works turns automatic updates back on.
+        $retry = New-Package -Scenario ($scenario + '-retry') -Install $old.Install -Version '1.8.0'
+        Invoke-Updater $old $retry @{ PowerShellPath = $powershell }
+        $config = [IO.File]::ReadAllText((Join-Path $old.Install 'config.json')) | ConvertFrom-Json
+        Assert ($config.AutoUpdateEnabled -eq $true -and -not $config.AutoUpdateOffReason) "a successful retry left automatic updates off: $($config | ConvertTo-Json -Compress)"
     }
 
     Invoke-Scenario 'crash-mid-copy-repaired' {

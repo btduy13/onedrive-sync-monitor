@@ -406,7 +406,8 @@ function Undo-OneDriveMonitorUpdate {
 function Disable-OneDriveMonitorLegacyAutoUpdate {
     # A monitor before 1.8.0 keeps no record of a failed update and checks again at every start, so
     # after a rollback to it the same install would run again at once, and again. Turns its automatic
-    # updates off (config.json AutoUpdateEnabled) and logs why; the dashboard turns them back on.
+    # updates off (config.json AutoUpdateEnabled, with AutoUpdateOffReason) and logs why. The dashboard,
+    # or the next successful install, turns them back on.
     param([Parameter(Mandatory = $true)][string]$InstallPath, [string]$Version, [string]$Reason)
     $parsed = $null
     if (-not [Version]::TryParse($Version, [ref]$parsed) -or $parsed -ge [Version]'1.8.0') { return }
@@ -415,6 +416,7 @@ function Disable-OneDriveMonitorLegacyAutoUpdate {
     $config = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($null -ne $config.AutoUpdateEnabled -and -not [bool]$config.AutoUpdateEnabled) { return }
     $config | Add-Member -NotePropertyName AutoUpdateEnabled -NotePropertyValue $false -Force
+    $config | Add-Member -NotePropertyName AutoUpdateOffReason -NotePropertyValue ('{0:u} {1}' -f [DateTime]::UtcNow, $Reason) -Force
     $temporary = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
         [IO.File]::WriteAllText($temporary, ($config | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $true))

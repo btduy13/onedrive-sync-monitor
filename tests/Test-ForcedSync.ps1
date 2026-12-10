@@ -211,6 +211,14 @@ try {
     $record = Read-LibraryJson (Join-Path $root 'forced-sync.json')
     Assert ($record.RunId -eq '20261211-0500' -and $record.Status -eq 'Failed' -and $record.Summary -match 'missed' -and $record.Stage -eq 'Done') 'The missed run was not recorded as Failed "missed".'
     Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T02:00:00') -Options $options -Root $root)) 'A missed day was recorded twice.'
+    # A continuation ('<RunId>-2') counts for its day even when the schedule file is torn.
+    $recordPath = Join-Path $root 'forced-sync.json'; $schedulePath = Join-Path $root 'forced-sync-schedule.json'
+    $savedRecord = [IO.File]::ReadAllText($recordPath); $savedSchedule = [IO.File]::ReadAllText($schedulePath)
+    Save-LibraryJson ([pscustomobject]@{ RunId = '20261211-0500-2'; Trigger = 'Resume'; Status = 'Completed'; Stage = 'Done' }) $recordPath
+    [IO.File]::WriteAllText($schedulePath, '{"LastScheduled')
+    $again = Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-10T23:30:00') -Options $options -Root $root
+    Assert ($null -eq $again) "After a continuation, a torn schedule file let the day run again: $($again.Action)."
+    [IO.File]::WriteAllText($recordPath, $savedRecord); [IO.File]::WriteAllText($schedulePath, $savedSchedule)
     # Once per day: the next day is due at its own 05:00, not before.
     Assert ($null -eq (Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T21:59:00') -Options $options -Root $root)) 'A second run was due the same day.'
     Assert ((Get-LibraryForcedSyncAction -NowUtc (& $utc '2026-12-11T22:00:00') -Options $options -Root $root).Slot.Id -eq '20261212-0500') 'The next day was not due.'

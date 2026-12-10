@@ -56,6 +56,14 @@ function New-HandoffState([string]$Path) {
     $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10
     Assert ($decision.Action -eq 'Proceed') 'Stalled OneDrive no longer gets a rescue upload.'
     Assert ($decision.AllowCreate) 'The stall rescue may not create the cloud file.'
+    Assert ($decision.DeferMissing) 'A stall rescue with no cloud-missing record no longer waits for OneDrive on a missing cloud copy.'
+    # A cloud copy missing for 24 hours goes to review in the stall rescue too, instead of waiting forever.
+    $missing = @{ 'docs\a.txt' = [DateTime]::UtcNow.AddHours(-25).ToString('o') }
+    $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10 -CloudMissing $missing
+    Assert ($decision.Action -eq 'Proceed' -and -not $decision.DeferMissing) 'A stall rescue kept waiting for OneDrive after the cloud copy was missing for 24 hours.'
+    $missing['docs\a.txt'] = [DateTime]::UtcNow.AddHours(-2).ToString('o')
+    $decision = Get-LibraryHandoffDecision -Target @{} -State (New-HandoffState 'docs\a.txt') -Path 'docs\a.txt' -Minutes 10 -CloudMissing $missing
+    Assert ($decision.DeferMissing) 'A stall rescue stopped waiting before the cloud copy was missing for 24 hours.'
 }
 # 4. A conflict copy OneDrive has not synced is never uploaded here, even during a stall.
 & {
