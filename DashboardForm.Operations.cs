@@ -23,6 +23,9 @@ internal sealed partial class DashboardForm
     private Button keepBothButton, keepLocalButton, keepCloudButton, ignoreButton, cloudInfoButton, openReviewLocal;
     private string reviewLibraryId;
     private bool reviewRestoring, reviewBusy;
+    // What the review grid shows now (title and rows), to skip rebuilding an unchanged list.
+    private string reviewShownKey;
+    private const int ReviewRowLimit = 1000;
     // Test hooks: replace the helper call, the "is sync enabled" probe, and the dialogs.
     private Func<string, string, string> reviewRequest = null;
     private Func<bool> syncEnabledProbe = null;
@@ -46,6 +49,7 @@ internal sealed partial class DashboardForm
     private FlowLayoutPanel forcedText;
     private Button forceNowButton, updateNowButton;
     private IDictionary<string, object> lastForced, lastUpdate;
+    private bool forcedScheduleLate;
     private readonly ToolTip forcedTips = new ToolTip { AutoPopDelay = 30000 };
 
     // Queue tab.
@@ -70,6 +74,8 @@ internal sealed partial class DashboardForm
     private CheckBox forcedEnabledBox;
     private TextBox forcedTimeBox;
     private bool loadSettingsInputs = true;
+    // Buttons that write config.json from what the tab shows: off while config.json cannot be read.
+    private readonly List<Button> configWriters = new List<Button>();
     private const string DefaultExcluded = "*.dwl, *.dwl2, *.lck, ~$*, *.tmp, Thumbs.db, *.nwc";
     private const string DefaultEndOfDay = ".bak, .sv$, .mdf, .ldf";
     private const string DefaultPriority = ".dwg, .dwt, .dxf, .dws, .rvt, .rfa, .rte, .nwd, .nwf, .ifc, .dgn, .step, .stp, .sldprt, .sldasm, .xlsx, .xlsm, .xls, .docx, .doc, .pdf, .pptx";
@@ -80,8 +86,19 @@ internal sealed partial class DashboardForm
     private CheckBox errorsOnly;
 
     private Snapshot lastSnapshot;
-    private readonly Dictionary<string, KeyValuePair<DateTime, IDictionary<string, object>>> stateCache =
-        new Dictionary<string, KeyValuePair<DateTime, IDictionary<string, object>>>();
+
+    // The selected library's state.json, parsed on its own task (it can be 100+ MB and take
+    // seconds), only while a tab shows it, and dropped when none does. Touched on the UI thread only.
+    private sealed class StateEntry
+    {
+        public string Id, Warning;
+        public DateTime Stamp, LoadedUtc;
+        public IDictionary<string, object> State;
+    }
+    private StateEntry stateEntry;
+    private bool stateLoading, stateReload;
+    // A changed state.json is parsed again at most this often (tests lower it).
+    private static TimeSpan StateReparseInterval = TimeSpan.FromMinutes(2);
 
     // Everything one refresh shows, read off the UI thread.
     private sealed class Snapshot
@@ -91,12 +108,16 @@ internal sealed partial class DashboardForm
         public TabPage Tab;
         public bool ErrorsOnly;
         // Read in the background.
-        public DateTime NowUtc, StatusWriteUtc;
-        public bool MonitorRunning, SupervisorRunning, EmailEnabled, StatusExists, ForcedExists, UpdateExists, ForcedRequested, UpdateRequested;
-        public string StatusOversize, StopKind, StateId, StateWarning, Version, LogError;
-        public IDictionary<string, object> Status, State, Config, Forced, Update;
+        public DateTime NowUtc, StatusWriteUtc, StateStamp, MonitorWriteUtc;
+        public bool MonitorRunning, SupervisorRunning, EmailEnabled, StatusExists, ForcedExists, UpdateExists, ForcedRequested, UpdateRequested, MonitorExists;
+        public string StatusOversize, StopKind, StateId, Version, LogError, ForcedHandledSlot;
+        public IDictionary<string, object> Status, Config, Forced, Update, Monitor;
         public HashSet<string> Ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string[] LogLines;
+        // From stateEntry, on the UI thread.
+        public IDictionary<string, object> State;
+        public string StateWarning;
+        public bool StateKnown, StateLoading;
     }
 
     private static Button ActionButton(string title, EventHandler handler, int width = 145)
@@ -289,13 +310,15 @@ internal sealed partial class DashboardForm
     }
 
     // The next daily run from ForcedSyncEnabled, ForcedSyncTime and ForcedSyncTimeZone: due from
-    // that time each day until one run finishes that day.
-    private static string NextForcedText(IDictionary<string, object> config, IDictionary<string, object> run, DateTime nowUtc, out bool warn)
+    // that time each day until one run finishes that day. The supervisor starts it only within
+    // ForcedSyncCatchUpHours of the due time; after that the day is missed. handledSlot is
+    // forced-sync-schedule.json's LastScheduledRunId (yyyyMMdd-HHmm of the day's due time).
+    private static string NextForcedText(IDictionary<string, object> config, IDictionary<string, object> run, string handledSlot, DateTime nowUtc, out bool warn)
     {
         warn = true;
         object raw = null;
         if (config != null && config.TryGetValue("ForcedSyncEnabled", out raw) && raw != null && !(raw is bool)) return "Lần tới: " + Unknown;
-        if (raw is bool && !(bool)raw) return "Lịch đồng bộ ép buộc hằng ngày: đang tắt";
+        if (ForcedScheduleOff(config)) return "Lịch đồng bộ ép buộc hằng ngày: đang tắt";
         var timeText = config != null && config.ContainsKey("ForcedSyncTime") ? Value(config, "ForcedSyncTime") : "05:00";
         var zoneId = config != null && config.ContainsKey("ForcedSyncTimeZone") ? Value(config, "ForcedSyncTimeZone") : "SE Asia Standard Time";
         if (!Regex.IsMatch(timeText, @"^([01]\d|2[0-3]):[0-5]\d$")) return "Lần tới: " + Unknown + " (giờ chạy không hợp lệ)";
@@ -306,16 +329,28 @@ internal sealed partial class DashboardForm
         var due = now.Date + TimeSpan.ParseExact(timeText, @"hh\:mm", CultureInfo.InvariantCulture);
         var finished = ParseUtc(Value(run, "FinishedUtc"));
         bool doneToday = finished.HasValue && Value(run, "Status") != "Running" && TimeZoneInfo.ConvertTimeFromUtc(finished.Value, zone) >= due;
-        // A run missed by more than ForcedSyncCatchUpHours is not started that day (engineers are working).
+        // A run not started within ForcedSyncCatchUpHours is not started that day (engineers are working).
         int catchUp;
-        if (!int.TryParse(Value(config, "ForcedSyncCatchUpHours"), NumberStyles.Integer, CultureInfo.InvariantCulture, out catchUp) || catchUp < 0 || catchUp > 12) catchUp = 3;
+        if (!int.TryParse(Value(config, "ForcedSyncCatchUpHours"), NumberStyles.Integer, CultureInfo.InvariantCulture, out catchUp)) catchUp = 3;
+        catchUp = Math.Min(12, Math.Max(0, catchUp));
         var daily = " (hằng ngày lúc " + timeText + ")";
+        var tomorrow = " · Lần tới: " + due.AddDays(1).ToString("dd/MM HH:mm") + daily;
         warn = false;
         if (now < due) return "Lần tới: " + due.ToString("dd/MM HH:mm") + daily;
         if (doneToday || ForcedRunActive(run, nowUtc)) return "Lần tới: " + due.AddDays(1).ToString("dd/MM HH:mm") + daily;
+        // The supervisor's first start after the due time marks the day handled without a run.
+        if (handledSlot == due.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture) && Value(run, "Status") != "Running")
+            return "Hôm nay không chạy theo lịch (supervisor khởi động lần đầu sau giờ chạy)" + tomorrow;
         warn = true;
-        if (now < due.AddHours(catchUp)) return "Đến hạn từ " + timeText + " hôm nay nhưng chưa chạy xong — chạy ở chu kỳ đồng bộ tới" + daily;
-        return "Hôm nay chưa chạy (quá " + catchUp + " giờ sau " + timeText + ") · Lần tới: " + due.AddDays(1).ToString("dd/MM HH:mm") + daily;
+        var lastStart = due.AddHours(catchUp);
+        if (now < lastStart) return "Đến hạn lúc " + timeText + " hôm nay, chưa chạy — supervisor phải bắt đầu trước " + lastStart.ToString("HH:mm") + ", nếu không hôm nay bị lỡ" + daily;
+        return "Hôm nay chưa chạy: không bắt đầu trong " + catchUp + " giờ sau " + timeText + " nên bị lỡ" + tomorrow;
+    }
+
+    private static bool ForcedScheduleOff(IDictionary<string, object> config)
+    {
+        object raw;
+        return config != null && config.TryGetValue("ForcedSyncEnabled", out raw) && raw is bool && !(bool)raw;
     }
 
     // Shows the last forced run and the update state; returns the run record shown.
@@ -381,13 +416,17 @@ internal sealed partial class DashboardForm
                     " · cần xử lý " + Number(library, "Review", ref libraryUnknown) +
                     " · còn chờ " + Number(library, "Pending", ref libraryUnknown);
                 // Fields added later read as 0 or empty when a record does not have them.
-                long failedPaths, notApplied;
+                long failedPaths, notApplied, staleAwaiting;
                 long.TryParse(Value(library, "Failed"), NumberStyles.Integer, CultureInfo.InvariantCulture, out failedPaths);
                 long.TryParse(Value(library, "CloudNotApplied"), NumberStyles.Integer, CultureInfo.InvariantCulture, out notApplied);
+                long.TryParse(Value(library, "StaleAwaiting"), NumberStyles.Integer, CultureInfo.InvariantCulture, out staleAwaiting);
                 if (failedPaths > 0) { line += " · chuyển lỗi " + failedPaths.ToString("N0"); libraryProblem = true; }
-                if (notApplied > 0)
+                // Cloud changes OneDrive has not brought down for over 24 hours no longer hold a run
+                // Incomplete, but they are still not on this machine.
+                if (staleAwaiting > 0) { line += " · " + staleAwaiting.ToString("N0") + " thay đổi trên cloud quá 24 giờ chưa về máy"; libraryProblem = true; }
+                if (notApplied > 0 || staleAwaiting > 0)
                 {
-                    line += " · Thay đổi trên cloud OneDrive chưa tải về: " + notApplied.ToString("N0");
+                    if (notApplied > 0) line += " · Thay đổi trên cloud OneDrive chưa tải về: " + notApplied.ToString("N0");
                     libraryProblem = true;
                     object rawPaths;
                     var notAppliedPaths = library.TryGetValue("NotAppliedPaths", out rawPaths) ? StringList(rawPaths) : new List<string>();
@@ -405,7 +444,10 @@ internal sealed partial class DashboardForm
         }
 
         bool nextWarn;
-        var next = NextForcedText(s.Config, run, s.NowUtc, out nextWarn);
+        var next = NextForcedText(s.Config, run, s.ForcedHandledSlot, s.NowUtc, out nextWarn);
+        // Today's run late or missed, or a schedule that cannot run: not green (a schedule
+        // turned off on purpose is only shown here).
+        forcedScheduleLate = nextWarn && !ForcedScheduleOff(s.Config);
         if (s.ForcedRequested) next += " · Đã yêu cầu chạy ngay, chờ chu kỳ tới";
         SetLine(forcedNext, next, nextWarn ? Warn : Muted);
         ShowUpdate(s);
@@ -544,7 +586,7 @@ internal sealed partial class DashboardForm
         endOfDayExtensions = PatternRow(stack, "Chỉ quét cuối ngày:");
         priorityExtensions = PatternRow(stack, "Ưu tiên (bản vẽ, file native):");
         var optionsRow = ActionRow(); optionsRow.Width = 900;
-        optionsRow.Controls.Add(ActionButton("Lưu thiết lập đồng bộ", (s, e) => SaveSyncOptions(), 180));
+        optionsRow.Controls.Add(ConfigWriter(ActionButton("Lưu thiết lập đồng bộ", (s, e) => SaveSyncOptions(), 180)));
         optionsRow.Controls.Add(ActionButton("Khôi phục mặc định", (s, e) => { handoffMinutes.Value = 10; transferThreads.Value = 4; endOfDayHour.Value = 18; excludedPatterns.Text = DefaultExcluded; endOfDayExtensions.Text = DefaultEndOfDay; priorityExtensions.Text = DefaultPriority; }, 160));
         stack.Controls.Add(optionsRow);
         stack.Controls.Add(Note("Đăng nhập và kiểm tra quyền ghi mở cửa sổ PowerShell để bạn xác nhận tài khoản. Đồng bộ tạm dừng trong lúc thao tác rồi tự chạy lại.", 36));
@@ -556,14 +598,14 @@ internal sealed partial class DashboardForm
         forcedTimeBox = new TextBox { Width = 60, Margin = new Padding(4, 8, 4, 4), Text = "05:00" };
         forcedRow.Controls.Add(forcedTimeBox);
         forcedRow.Controls.Add(new Label { Text = "(HH:mm, giờ Việt Nam)", AutoSize = true, Margin = new Padding(4, 12, 14, 0) });
-        forcedRow.Controls.Add(ActionButton("Lưu lịch", (s, e) => SaveForcedSchedule(), 100));
+        forcedRow.Controls.Add(ConfigWriter(ActionButton("Lưu lịch", (s, e) => SaveForcedSchedule(), 100)));
         stack.Controls.Add(forcedRow);
         stack.Controls.Add(Note("Đồng bộ ép buộc đọc hết thay đổi trên cloud, quét toàn bộ file trên máy và chuyển mọi file đang chờ, để sáng ra dữ liệu trên máy chủ đã mới.", 24));
 
         stack.Controls.Add(SectionTitle("THÔNG BÁO"));
         var alertRow = ActionRow(); alertRow.Width = 900;
         emailButton = ActionButton("Email IT: —", (s, e) => TogglePreference("Email", "email IT"), 140);
-        alertRow.Controls.Add(emailButton);
+        alertRow.Controls.Add(ConfigWriter(emailButton));
         alertRow.Controls.Add(ActionButton("Gửi cảnh báo thử", (s, e) => SendTestAlert(), 150));
         stack.Controls.Add(alertRow);
         var webhookRow = ActionRow(); webhookRow.Width = 900;
@@ -577,7 +619,7 @@ internal sealed partial class DashboardForm
         machineRow.Controls.Add(new Label { Text = "Tên máy trong cảnh báo:", AutoSize = true, Margin = new Padding(4, 12, 4, 0) });
         machineLabel = new TextBox { Width = 260, Margin = new Padding(4, 8, 4, 4) };
         machineRow.Controls.Add(machineLabel);
-        machineRow.Controls.Add(ActionButton("Lưu tên máy", (s, e) => SaveMachineName(), 110));
+        machineRow.Controls.Add(ConfigWriter(ActionButton("Lưu tên máy", (s, e) => SaveMachineName(), 110)));
         stack.Controls.Add(machineRow);
         configSummary = Note("", 24);
         stack.Controls.Add(configSummary);
@@ -596,7 +638,7 @@ internal sealed partial class DashboardForm
         updateButton = ActionButton("Tự cập nhật: —", (s, e) => TogglePreference("AutoUpdate", "tự cập nhật"), 150);
         recoveryButton = ActionButton("Tự khắc phục: —", (s, e) => TogglePreference("SafeRecovery", "tự khắc phục an toàn"), 160);
         stallRestartButton = ActionButton("Tự khởi động lại OneDrive khi kẹt: —", (s, e) => TogglePreference("StallRestart", "tự khởi động lại OneDrive khi OneDrive kẹt quá 30 phút (tối đa 1 lần/2 giờ, không xóa hay sửa file)"), 260);
-        systemRow.Controls.Add(updateButton); systemRow.Controls.Add(recoveryButton); systemRow.Controls.Add(stallRestartButton);
+        systemRow.Controls.Add(ConfigWriter(updateButton)); systemRow.Controls.Add(ConfigWriter(recoveryButton)); systemRow.Controls.Add(ConfigWriter(stallRestartButton));
         systemRow.Controls.Add(ActionButton("Mở thư mục cấu hình", (s, e) => OpenPath(installPath), 170));
         stack.Controls.Add(systemRow);
         versionLabel = Note("", 24);
@@ -611,6 +653,14 @@ internal sealed partial class DashboardForm
             RefreshVisibleTab(false);
             RefreshData();
         };
+        // A hidden dashboard keeps no parsed state.json.
+        VisibleChanged += (s, e) => { if (!Visible) stateEntry = null; };
+    }
+
+    private Button ConfigWriter(Button button)
+    {
+        configWriters.Add(button);
+        return button;
     }
 
     // ---- JSON and path helpers -------------------------------------------------
@@ -664,16 +714,15 @@ internal sealed partial class DashboardForm
         return items.Cast<object>().Select(x => Convert.ToString(x)).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
     }
 
-    // Called on the refresh task only; the UI thread only drops entries (ForgetState).
-    private IDictionary<string, object> LibraryState(string id)
+    // Runs on its own task. Keeps only what the review list and the queue show: the whole
+    // file (Files holds every tracked file) is hundreds of MB once parsed.
+    private static StateEntry ParseState(string path, string id, StateEntry previous)
     {
-        var path = Path.Combine(installPath, "libraries", id, "state.json");
-        if (!File.Exists(path)) return null;
-        var stamp = File.GetLastWriteTimeUtc(path);
-        KeyValuePair<DateTime, IDictionary<string, object>> cached;
-        bool hasCached;
-        lock (stateCache) hasCached = stateCache.TryGetValue(id, out cached);
-        if (hasCached && cached.Key == stamp) return cached.Value;
+        var entry = new StateEntry { Id = id, LoadedUtc = DateTime.UtcNow };
+        if (!File.Exists(path)) return entry;
+        entry.Stamp = File.GetLastWriteTimeUtc(path);
+        entry.Warning = OversizeJsonWarning(path);
+        if (entry.Warning != null) return entry;
         // The supervisor replaces this file often; retry briefly instead of showing an empty list.
         IDictionary<string, object> state = null;
         for (int attempt = 0; attempt < 4 && state == null; attempt++)
@@ -681,19 +730,59 @@ internal sealed partial class DashboardForm
             if (attempt > 0) System.Threading.Thread.Sleep(60);
             state = ReadJson(path);
         }
-        if (state == null) return hasCached ? cached.Value : null;
-        // state.json can be tens of MB: keep only the library being looked at in memory.
-        lock (stateCache)
+        if (state == null)
         {
-            if (!stateCache.ContainsKey(id)) stateCache.Clear();
-            stateCache[id] = new KeyValuePair<DateTime, IDictionary<string, object>>(stamp, state);
+            if (previous == null) return entry;
+            return new StateEntry { Id = id, Warning = previous.Warning, Stamp = previous.Stamp, LoadedUtc = entry.LoadedUtc, State = previous.State };
         }
-        return state;
+        var kept = new Dictionary<string, object>();
+        object raw;
+        foreach (var key in new[] { "ReviewPaths", "ReviewReasons", "PendingPaths" })
+            if (state.TryGetValue(key, out raw)) kept[key] = raw;
+        var files = state.TryGetValue("Files", out raw) ? raw as IDictionary<string, object> : null;
+        if (files != null)
+        {
+            // The queue only asks whether a pending file is already tracked.
+            var tracked = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var pending in StringList(kept.TryGetValue("PendingPaths", out raw) ? raw : null))
+                if (files.ContainsKey(pending)) tracked[pending] = null;
+            kept["Files"] = tracked;
+        }
+        entry.State = kept;
+        return entry;
     }
 
+    // Puts the parsed state.json of the library shown into the snapshot, and starts a parse
+    // when a visible tab needs it: the queue, or the review list when status.json reports files
+    // to review. The headline and the forced panel never wait for it.
+    private void LoadStateIfShown(Snapshot s, int reportedReview)
+    {
+        bool shown = Visible && s.StateId != null && (tabs.SelectedTab == queueTab || (tabs.SelectedIndex == 0 && reportedReview > 0));
+        if (!shown) stateEntry = null;
+        var entry = stateEntry != null && stateEntry.Id == s.StateId ? stateEntry : null;
+        s.State = entry == null ? null : entry.State;
+        s.StateWarning = entry == null ? null : entry.Warning;
+        s.StateKnown = entry != null;
+        s.StateLoading = stateLoading;
+        if (!shown || stateLoading) return;
+        if (entry != null && !stateReload && (entry.Stamp == s.StateStamp || s.NowUtc - entry.LoadedUtc < StateReparseInterval)) return;
+        stateReload = false;
+        stateLoading = s.StateLoading = true;
+        var id = s.StateId;
+        var path = Path.Combine(installPath, "libraries", id, "state.json");
+        OffUi(() => ParseState(path, id, entry), TaskCreationOptions.LongRunning).ContinueWith(t =>
+        {
+            stateLoading = false;
+            if (IsDisposed) return;
+            if (!t.IsFaulted && Visible) stateEntry = t.Result;
+            RefreshData();
+        }, ui);
+    }
+
+    // After a manual action or "Làm mới": parse state.json again at the next refresh.
     private void ForgetState(string id)
     {
-        lock (stateCache) { if (id == null) stateCache.Clear(); else stateCache.Remove(id); }
+        stateReload = true;
     }
 
     // status.json is only rewritten when a library finishes its cycle, which can take minutes.
@@ -717,6 +806,18 @@ internal sealed partial class DashboardForm
         try { return Regex.IsMatch(File.ReadAllText(path), @"^\s*interactive\s+\d+") ? "interactive" : "operator"; }
         catch (IOException) { return "operator"; }
         catch (UnauthorizedAccessException) { return "operator"; }
+    }
+
+    private static IDictionary<string, object> LibraryRow(IDictionary<string, object> status, string id)
+    {
+        object raw;
+        var items = status != null && status.TryGetValue("Libraries", out raw) ? raw as IList : null;
+        foreach (object item in items ?? new object[0])
+        {
+            var row = item as IDictionary<string, object>;
+            if (row != null && Value(row, "Id") == id) return row;
+        }
+        return null;
     }
 
     private static string FirstLibraryId(IDictionary<string, object> status)
@@ -755,10 +856,16 @@ internal sealed partial class DashboardForm
         s.StateId = s.SelectedId ?? FirstLibraryId(s.Status);
         if (s.StateId != null)
         {
-            s.State = LibraryState(s.StateId);
-            if (s.State == null) s.StateWarning = OversizeJsonWarning(Path.Combine(libraryRoot, s.StateId, "state.json"));
+            // Only its time here: the file itself is parsed by LoadStateIfShown.
+            var statePath = Path.Combine(libraryRoot, s.StateId, "state.json");
+            if (File.Exists(statePath)) s.StateStamp = File.GetLastWriteTimeUtc(statePath);
             s.Ignored = IgnoredPaths(s.StateId);
         }
+        // The monitor's own verdict, rewritten every cycle.
+        var monitorPath = Path.Combine(installPath, "state.json");
+        s.MonitorExists = File.Exists(monitorPath);
+        if (s.MonitorExists) { s.MonitorWriteUtc = File.GetLastWriteTimeUtc(monitorPath); s.Monitor = ReadJson(monitorPath); }
+        s.ForcedHandledSlot = Value(ReadJson(Path.Combine(libraryRoot, "forced-sync-schedule.json")), "LastScheduledRunId");
         s.Config = ReadJson(Path.Combine(installPath, "config.json"));
         s.Version = Value(ReadJson(Path.Combine(installPath, "version.json")), "version");
         var forcedPath = Path.Combine(libraryRoot, "forced-sync.json");
@@ -846,7 +953,7 @@ internal sealed partial class DashboardForm
         string root;
         var key = id + "|" + relative;
         if (id == null || relative == null || !roots.TryGetValue(id, out root) || !localLookups.Add(key)) return;
-        Task.Factory.StartNew(() => LocalFile(root, relative)).ContinueWith(t =>
+        OffUi(() => LocalFile(root, relative)).ContinueWith(t =>
         {
             localLookups.Remove(key);
             localInfo[key] = t.IsFaulted ? null : t.Result;
@@ -858,7 +965,7 @@ internal sealed partial class DashboardForm
     {
         string root, full, ioFull;
         if (id == null || relative == null || !roots.TryGetValue(id, out root) || !TryResolveLibraryLocalPath(root, relative, out full, out ioFull)) return;
-        Task.Factory.StartNew(() => File.Exists(ioFull)).ContinueWith(t =>
+        OffUi(() => File.Exists(ioFull)).ContinueWith(t =>
         {
             if (t.IsFaulted || !t.Result) OpenFolder(ParentLocalPath(full));
             else RevealFile(full);
@@ -950,8 +1057,12 @@ internal sealed partial class DashboardForm
             stallRestartButton.Text = "Tự khởi động lại OneDrive khi kẹt: " + (ConfigFlag(config, "StallRestartEnabled") ? "bật" : "tắt");
             var configured = !string.IsNullOrWhiteSpace(Value(config, "WebhookUrlProtected")) || !string.IsNullOrWhiteSpace(Value(config, "WebhookUrl"));
             configSummary.Text = "Webhook: " + (configured ? "đã lưu (mã hóa cho tài khoản Windows này)" : "chưa thiết lập") + "  ·  Email IT: " + (mail ? "bật" : "tắt");
+            // Inputs filled with defaults would overwrite the real values at the next save: wait
+            // for a good read (every refresh tries again) before filling them or allowing a save.
+            foreach (var button in configWriters) button.Enabled = config != null;
+            if (config == null) configSummary.Text = "Không đọc được config.json — chưa lưu được thiết lập, đang thử đọc lại…";
             versionLabel.Text = "Phiên bản " + s.Version + "  ·  Dữ liệu: " + installPath;
-            if (fresh && loadSettingsInputs)
+            if (fresh && loadSettingsInputs && config != null)
             {
                 loadSettingsInputs = false;
                 machineLabel.Text = Value(config, "ComputerName");
@@ -986,22 +1097,24 @@ internal sealed partial class DashboardForm
         var id = SelectedId();
         var s = lastSnapshot;
         bool sameLibrary = id != null && id == reviewLibraryId;
-        var keepSelected = new HashSet<string>(sameLibrary ? SelectedRowPaths() : new List<string>(), StringComparer.Ordinal);
-        var currentRow = sameLibrary ? reviewGrid.CurrentRow : null;
-        var keepCurrent = currentRow == null ? null : currentRow.Tag as string;
-        int firstIndex = sameLibrary && reviewGrid.Rows.Count > 0 ? reviewGrid.FirstDisplayedScrollingRowIndex : -1;
-        var keepFirst = firstIndex >= 0 && firstIndex < reviewGrid.Rows.Count ? reviewGrid.Rows[firstIndex].Tag as string : null;
-        reviewRestoring = true;
-        reviewGrid.Rows.Clear();
-        reviewLibraryId = id;
-        if (id == null) { reviewRestoring = false; reviewTitle.Text = "File cần xử lý"; ShowComparison(); return; }
-        if (s == null || s.StateId != id)
+        bool otherLibrary = id != null && (s == null || s.StateId != id);
+        if (id == null || otherLibrary || !s.StateKnown)
         {
-            // Another library was picked: its state.json is read in the background.
-            reviewRestoring = false;
-            reviewTitle.Text = "Đang đọc danh sách…";
+            // state.json not parsed (yet, or dropped while hidden): the same library keeps the
+            // rows it shows until the next parse, unless status.json says nothing is left.
+            bool nothingLeft = id != null && rowData.ContainsKey(id) && Count(rowData[id], "ReviewRequired") == 0;
+            if (id == null || otherLibrary || !sameLibrary || nothingLeft)
+            {
+                reviewShownKey = null;
+                reviewRestoring = true;
+                reviewGrid.Rows.Clear();
+                reviewLibraryId = id;
+                reviewRestoring = false;
+                reviewTitle.Text = id == null ? "File cần xử lý" : nothingLeft && !otherLibrary ? "Không có file cần xử lý" : "Đang đọc danh sách…";
+            }
             ShowComparison();
-            RefreshData();
+            // Another library was picked: its state.json is read in the background.
+            if (otherLibrary) RefreshData();
             return;
         }
         try
@@ -1010,18 +1123,43 @@ internal sealed partial class DashboardForm
             object reviewRaw, reasonsRaw;
             var reviewPaths = state != null && state.TryGetValue("ReviewPaths", out reviewRaw) ? StringList(reviewRaw) : new List<string>();
             var reasons = state != null && state.TryGetValue("ReviewReasons", out reasonsRaw) ? reasonsRaw as IDictionary<string, object> : null;
-            foreach (var path in reviewPaths.Where(p => !s.Ignored.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            var paths = reviewPaths.Where(p => !s.Ignored.Contains(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            // Each grid row costs the UI thread about 0.3 ms: show the first rows only, like the queue.
+            var rows = paths.Take(ReviewRowLimit).Select(path =>
             {
                 object reason = null;
                 if (reasons != null) reasons.TryGetValue(path, out reason);
-                bool busy = IsInFlight(id, path);
-                int index = reviewGrid.Rows.Add(Leaf(path), Folder(path), busy ? "Đang xử lý…" : FriendlyReason(Convert.ToString(reason)));
-                reviewGrid.Rows[index].Tag = path;
-                reviewGrid.Rows[index].Cells[2].ToolTipText = Convert.ToString(reason);
-                if (busy) reviewGrid.Rows[index].DefaultCellStyle.ForeColor = Color.Gray;
+                return new { Path = path, Reason = Convert.ToString(reason), Busy = IsInFlight(id, path) };
+            }).ToList();
+            var title = state == null && s.StateWarning != null ? s.StateWarning :
+                paths.Count == 0 ? "Không có file cần xử lý" :
+                paths.Count > ReviewRowLimit ? "File cần xử lý (" + paths.Count.ToString("N0") + ", hiện " + ReviewRowLimit.ToString("N0") + " file đầu)" :
+                "File cần xử lý (" + paths.Count + ")";
+            // Nothing changed since the last refresh: keep the rows, the selection and the scroll.
+            var key = title + "\n" + string.Join("\n", rows.Select(r => r.Path + "\t" + r.Reason + "\t" + r.Busy));
+            if (sameLibrary && key == reviewShownKey)
+            {
+                localInfo.Clear();
+                ShowComparison();
+                return;
             }
-            reviewTitle.Text = state == null && s.StateWarning != null ? s.StateWarning :
-                reviewGrid.Rows.Count == 0 ? "Không có file cần xử lý" : "File cần xử lý (" + reviewGrid.Rows.Count + ")";
+            reviewShownKey = key;
+            var keepSelected = new HashSet<string>(sameLibrary ? SelectedRowPaths() : new List<string>(), StringComparer.Ordinal);
+            var currentRow = sameLibrary ? reviewGrid.CurrentRow : null;
+            var keepCurrent = currentRow == null ? null : currentRow.Tag as string;
+            int firstIndex = sameLibrary && reviewGrid.Rows.Count > 0 ? reviewGrid.FirstDisplayedScrollingRowIndex : -1;
+            var keepFirst = firstIndex >= 0 && firstIndex < reviewGrid.Rows.Count ? reviewGrid.Rows[firstIndex].Tag as string : null;
+            reviewRestoring = true;
+            reviewGrid.Rows.Clear();
+            reviewLibraryId = id;
+            foreach (var row in rows)
+            {
+                int index = reviewGrid.Rows.Add(Leaf(row.Path), Folder(row.Path), row.Busy ? "Đang xử lý…" : FriendlyReason(row.Reason));
+                reviewGrid.Rows[index].Tag = row.Path;
+                reviewGrid.Rows[index].Cells[2].ToolTipText = row.Reason;
+                if (row.Busy) reviewGrid.Rows[index].DefaultCellStyle.ForeColor = Color.Gray;
+            }
+            reviewTitle.Text = title;
             // Rows were rebuilt, so put back what the operator had: same files selected, same current row, same first visible row.
             DataGridViewRow current = null, first = null;
             foreach (DataGridViewRow row in reviewGrid.Rows)
@@ -1040,7 +1178,7 @@ internal sealed partial class DashboardForm
             int scrollTo = first != null ? first.Index : Math.Min(firstIndex, reviewGrid.Rows.Count - 1);
             if (scrollTo >= 0) try { reviewGrid.FirstDisplayedScrollingRowIndex = scrollTo; } catch (InvalidOperationException) { }
         }
-        catch (Exception ex) { reviewTitle.Text = "Không đọc được danh sách: " + ex.Message; }
+        catch (Exception ex) { reviewShownKey = null; reviewTitle.Text = "Không đọc được danh sách: " + ex.Message; }
         reviewRestoring = false;
         // Local file facts are looked up again on every refresh.
         localInfo.Clear();
@@ -1096,6 +1234,13 @@ internal sealed partial class DashboardForm
         catch (InvalidOperationException) { } // includes ObjectDisposedException
     }
 
+    // Task.Factory.StartNew alone uses TaskScheduler.Current, which is the UI thread inside a
+    // ContinueWith(..., ui): a parse or helper started from there would freeze the window.
+    private static Task<T> OffUi<T>(Func<T> work, TaskCreationOptions options = TaskCreationOptions.None)
+    {
+        return Task.Factory.StartNew(work, System.Threading.CancellationToken.None, options, TaskScheduler.Default);
+    }
+
     private void ShowComparison()
     {
         if (compareText == null) return;
@@ -1139,7 +1284,7 @@ internal sealed partial class DashboardForm
         selectedPendingPath = null;
         queueLibraryId = id;
         if (id == null || !roots.ContainsKey(id)) { queueSummary.Text = "Chọn thư viện ở tab Tổng quan để xem file đang chờ."; ShowQueueLocal(); return; }
-        if (s == null || s.StateId != id) { queueSummary.Text = "Đang đọc hàng đợi…"; ShowQueueLocal(); return; }
+        if (s == null || s.StateId != id || !s.StateKnown) { queueSummary.Text = "Đang đọc hàng đợi…"; ShowQueueLocal(); return; }
         try
         {
             var state = s.State;
@@ -1178,7 +1323,7 @@ internal sealed partial class DashboardForm
         queueLocal.Text = "Bản trên máy: đang kiểm tra…";
         string root;
         if (!roots.TryGetValue(id, out root)) return;
-        Task.Factory.StartNew(() => LocalFile(root, path)).ContinueWith(t =>
+        OffUi(() => LocalFile(root, path)).ContinueWith(t =>
         {
             if (IsDisposed || queueLibraryId != id || selectedPendingPath != path) return;
             var local = t.IsFaulted ? null : t.Result;
@@ -1318,7 +1463,7 @@ internal sealed partial class DashboardForm
         compareText.Text = "Đang xử lý " + total + " file…";
         RefreshReview();
         Action<int> progress = done => PostToUi(() => { if (reviewBusy) compareText.Text = "Đang xử lý " + done + "/" + total + " file…"; });
-        Task.Factory.StartNew(() =>
+        OffUi(() =>
         {
             // A file with no local copy cannot be kept from this machine; checking needs the library folder.
             var todo = needsLocal ? paths.Where(p => LocalFile(root, p) != null).ToList() : paths.ToList();
@@ -1383,6 +1528,9 @@ internal sealed partial class DashboardForm
     private static string HelperError(string raw)
     {
         var reason = Regex.Replace((raw ?? "").Trim().Split('\n')[0].Trim(), @"^.*\.ps1\s*:\s*", "");
+        if (reason.Contains("A forced sync is already running"))
+            return "Đồng bộ ép buộc đang chạy (forced-sync.json ghi Đang chạy) nên không gửi thêm yêu cầu. " +
+                "Nếu mục Đồng bộ ép buộc báo mất tín hiệu, supervisor sẽ chạy tiếp hoặc đóng lần chạy đó khi chạy lại; thử lại sau khi lần chạy kết thúc.";
         return reason.Length == 0 ? "lỗi không rõ" : reason;
     }
 
@@ -1408,7 +1556,7 @@ internal sealed partial class DashboardForm
         cloudInfo[key] = "Bản cloud: đang tải thông tin…";
         ShowComparison();
         cloudInfoButton.Enabled = false;
-        Task.Factory.StartNew(() => RunCapture("CloudInfo", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path)))
+        OffUi(() => RunCapture("CloudInfo", " -LibraryId " + Quote(id) + " -RelativePath " + Quote(path)))
             .ContinueWith(t =>
             {
                 string line;
@@ -1488,7 +1636,7 @@ internal sealed partial class DashboardForm
     {
         pendingActions.Add(action);
         lock (inFlightReviews) runningActions++;
-        Task.Factory.StartNew(() => RunCapture(action, extra, 30000, secret)).ContinueWith(t =>
+        OffUi(() => RunCapture(action, extra, 30000, secret)).ContinueWith(t =>
         {
             lock (inFlightReviews) runningActions--;
             pendingActions.Remove(action);

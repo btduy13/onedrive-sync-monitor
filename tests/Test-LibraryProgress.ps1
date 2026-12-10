@@ -77,12 +77,18 @@ public static class ProgressHooks {
     $instance=[Reflection.BindingFlags]'NonPublic,Instance'
     $refreshRunning=$type.GetField('refreshRunning',$instance)
     $refreshAgain=$type.GetField('refreshAgain',$instance)
-    # Refreshes run on a background task: ask for one and pump messages until it is applied.
+    $stateLoading=$type.GetField('stateLoading',$instance)
+    # Most steps below rewrite state.json and expect the next refresh to show it; the
+    # two-minute reparse limit gets its own test at the end.
+    $reparseInterval=$type.GetField('StateReparseInterval',[Reflection.BindingFlags]'NonPublic,Static')
+    $reparseInterval.SetValue($null,[TimeSpan]::Zero)
+    # Refreshes, and the state.json parse a refresh starts, run on background tasks: ask for
+    # one and pump messages until both are applied.
     function Sync-Dashboard {
         $form.RefreshData()
         $watch=[Diagnostics.Stopwatch]::StartNew()
         do { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 }
-        while(($refreshRunning.GetValue($form) -or $refreshAgain.GetValue($form)) -and $watch.Elapsed.TotalSeconds -lt 30)
+        while(($refreshRunning.GetValue($form) -or $refreshAgain.GetValue($form) -or $stateLoading.GetValue($form)) -and $watch.Elapsed.TotalSeconds -lt 30)
         [Windows.Forms.Application]::DoEvents()
     }
     function Wait-Until([scriptblock]$Condition,[string]$Message) {
@@ -230,6 +236,46 @@ public static class ProgressHooks {
             Assert ($grid.Rows.Count -eq 0 -and $reviewTitle -like 'state.json*MB*') "Oversized state.json was parsed: $($grid.Rows.Count) rows, '$reviewTitle'"
         } finally { $limitField.SetValue($null,$oldLimit) }
 
+        # The review list shows at most 1,000 rows (each row costs the UI thread), and a list
+        # that did not change is not rebuilt.
+        $reviewTitle=$type.GetField('reviewTitle',$instance).GetValue($form)
+        $many=1..1500 | ForEach-Object {'many\file{0:0000}.dwg' -f $_}
+        Write-UiState $many
+        Sync-Dashboard
+        Assert ($grid.Rows.Count -eq 1000 -and $reviewTitle.Text -like '*1?500*1?000*') "Review list not capped: $($grid.Rows.Count) rows, '$($reviewTitle.Text)'"
+        $row=$grid.Rows[5]
+        $type.GetMethod('ForgetState',$instance).Invoke($form,@('lib1'))
+        Sync-Dashboard
+        Assert ([object]::ReferenceEquals($row,$grid.Rows[5])) 'An unchanged review list was rebuilt.'
+
+        # state.json (hundreds of MB on a big library) is never parsed by the refresh that feeds
+        # the headline, at most every two minutes, and only while a tab shows it.
+        $snapshot=$type.GetMethod('Collect',$instance).Invoke($form,@($type.GetMethod('NewSnapshot',$instance).Invoke($form,$null)))
+        Assert ($null -eq $snapshot.GetType().GetField('State').GetValue($snapshot)) 'The headline refresh parsed state.json.'
+        $reparseInterval.SetValue($null,[TimeSpan]::FromMinutes(2))
+        try {
+            Write-UiState ($many | Select-Object -First 10)
+            Sync-Dashboard
+            Assert ($grid.Rows.Count -eq 1000) 'state.json was parsed again within two minutes of the last parse.'
+            $type.GetMethod('ForgetState',$instance).Invoke($form,@('lib1'))
+            Sync-Dashboard
+            Assert ($grid.Rows.Count -eq 10) 'A refresh after a manual action did not parse state.json again.'
+        } finally { $reparseInterval.SetValue($null,[TimeSpan]::Zero) }
+        $stateEntry=$type.GetField('stateEntry',$instance)
+        $tabs=$type.GetField('tabs',$instance).GetValue($form)
+        Assert ($null -ne $stateEntry.GetValue($form)) 'The review list has no parsed state.json.'
+        $tabs.SelectedTab=$type.GetField('logTab',$instance).GetValue($form); Sync-Dashboard
+        Assert ($null -eq $stateEntry.GetValue($form)) 'Parsed state.json kept while no tab shows it.'
+        $tabs.SelectedIndex=0; Sync-Dashboard
+        Assert ($grid.Rows.Count -eq 10 -and $null -ne $stateEntry.GetValue($form)) 'The review list was not read again when its tab came back.'
+        $form.Hide(); [Windows.Forms.Application]::DoEvents()
+        Assert ($null -eq $stateEntry.GetValue($form)) 'A hidden dashboard kept the parsed state.json.'
+        $form.Show(); Sync-Dashboard
+        $noReview=[IO.File]::ReadAllText($statusPath) -replace '"ReviewRequired":\s*\d+','"ReviewRequired":0'
+        [IO.File]::WriteAllText($statusPath,$noReview)
+        Sync-Dashboard
+        Assert ($null -eq $stateEntry.GetValue($form)) 'state.json was parsed for a library with nothing to review.'
+
         # A hung helper is killed at its timeout and reported as an error.
         Set-Content -LiteralPath (Join-Path $uiRoot 'Manage-OneDriveSyncMonitorUi.ps1') -Value 'Start-Sleep -Seconds 60'
         $type.GetField('reviewTimeoutMs',$instance).SetValue($form,2000)
@@ -239,4 +285,4 @@ public static class ProgressHooks {
         Assert ($timeoutError -like '*helper*' -and $watch.Elapsed.TotalSeconds -lt 20) "Hung helper not stopped at the timeout ($([int]$watch.Elapsed.TotalSeconds) s): $timeoutError"
     } finally { $form.Dispose() }
 }
-'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions, KeepSyncPaused/sync resume, in-flight exclusion, no neighbour reselection, oversized status.json, batch in flight through the real entry, hide on close mid-batch, state.json size guard, helper timeout (Desktop).'
+'PASS: progress published before Graph, aggregate recovery, preserved libraries/counters, review budget/rotation, UI stale indication, review list refresh and bulk actions, KeepSyncPaused/sync resume, in-flight exclusion, no neighbour reselection, oversized status.json, batch in flight through the real entry, hide on close mid-batch, state.json size guard, review list capped at 1,000 rows and not rebuilt when unchanged, state.json parsed off the headline refresh, at most every two minutes and only while shown, helper timeout (Desktop).'

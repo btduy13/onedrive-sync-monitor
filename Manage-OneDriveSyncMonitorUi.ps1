@@ -42,7 +42,9 @@ function Save-Preference {
     $temporary=Join-Path $app ('config.ui-'+[guid]::NewGuid().ToString('N')+'.tmp')
     try {
         $Config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $temporary -Encoding UTF8
-        Move-Item -LiteralPath $temporary -Destination $configPath -Force
+        # Replaced in place, never deleted then moved: a reader must never find config.json missing.
+        if(Test-Path -LiteralPath $configPath -PathType Leaf){[IO.File]::Replace($temporary,$configPath,[NullString]::Value)}
+        else{Move-Item -LiteralPath $temporary -Destination $configPath}
     } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }
 
@@ -282,6 +284,11 @@ if($Action -eq 'CloudInfo'){
 }
 
 if($Action -eq 'ForceSyncNow'){
+    # A record still Running (even with a stale heartbeat) is resumed or closed by the supervisor;
+    # a request now would only start a second run right after it.
+    $forcedRecord=$null
+    try{$forcedRecord=Read-LibraryJson (Join-Path $libraries 'forced-sync.json')}catch{}
+    if($forcedRecord -and [string]$forcedRecord.Status -eq 'Running'){throw 'A forced sync is already running (forced-sync.json says Running); no new request was made.'}
     # Only a request file: no pause, no mutex. The supervisor deletes it when the run starts.
     $waiting=Submit-Request (Join-Path $libraries 'forced-sync.request') ([ordered]@{RequestedUtc=[DateTime]::UtcNow.ToString('o');RequestedBy='dashboard'})
     $line=if($waiting){'Forced sync was already requested at '+$waiting+'.'}else{'Forced sync requested.'}

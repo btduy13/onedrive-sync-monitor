@@ -41,7 +41,7 @@ Tài liệu Microsoft: [Tạo Teams webhook bằng Workflows](https://learn.micr
 
 Mục tiêu: sáng ra, đội kỹ sư thấy dữ liệu SharePoint mới trên thư mục chia sẻ của máy chủ. Từ 1.8.0, bộ đồng bộ nhiều thư viện chạy một lượt đồng bộ ép buộc mỗi ngày. Phần mềm chạy trong phiên Windows đang đăng nhập, nên tài khoản trên máy chủ phải luôn đăng nhập. Bật tự đăng nhập sau khi khởi động lại máy. Khi máy tắt hoặc tài khoản đăng xuất, phần mềm không chạy và không thể cảnh báo.
 
-**Khi nào chạy.** Mặc định 05:00 giờ Việt Nam, mỗi ngày một lần. Nếu bộ đồng bộ chưa chạy đúng giờ, lượt đồng bộ bắt đầu ở chu kỳ đầu tiên sau khi nó chạy, nhưng chỉ trong `ForcedSyncCatchUpHours` (mặc định 3 giờ) kể từ giờ hẹn. Quá hạn đó, ngày hôm ấy ghi là `Failed` với tóm tắt "missed" và không chạy, vì kỹ sư đang làm việc. Nút **Đồng bộ ép buộc ngay** chạy ở chu kỳ tới, vào bất kỳ giờ nào.
+**Khi nào chạy.** Mặc định 05:00 giờ Việt Nam, mỗi ngày một lần. Lượt theo lịch luôn phải bắt đầu trong `ForcedSyncCatchUpHours` (mặc định 3 giờ) kể từ giờ hẹn, kể cả khi bộ đồng bộ đang chạy lúc đến giờ: nó bắt đầu ở chu kỳ đầu tiên sau giờ hẹn. Quá hạn đó, ngày hôm ấy ghi là `Failed` với tóm tắt "missed" và không chạy, vì kỹ sư đang làm việc. Khi đồng bộ đang tạm dừng (có file `supervisor.stop`), bộ đồng bộ không bắt đầu lượt nào (theo lịch, chạy bù hay chạy tay); nó chờ, và việc chờ không tự làm mất ngày đó. Nút **Đồng bộ ép buộc ngay** chạy ở chu kỳ tới, vào bất kỳ giờ nào. Nút bị từ chối khi `forced-sync.json` còn ghi đang chạy, kể cả khi mất tín hiệu. Yêu cầu chạy tay có trước giờ bắt đầu của một lượt được coi là đã thực hiện và bị xóa khi lượt đó kết thúc.
 
 **Nó làm gì.** Với mỗi thư viện, theo thứ tự:
 
@@ -61,7 +61,9 @@ Mục tiêu: sáng ra, đội kỹ sư thấy dữ liệu SharePoint mới trên
 | Chưa hoàn tất | `Incomplete` | Hết giờ hoặc hết thời gian chờ mà còn việc, thư viện bị chặn, file kẹt, thay đổi cloud OneDrive chưa áp dụng, operator tạm dừng, hoặc có file chuyển lỗi. |
 | Thất bại | `Failed` | Lần chạy không bắt đầu được hoặc chết giữa chừng, hoặc ngày đó bị bỏ lỡ. |
 
-Mỗi thư viện có trạng thái riêng: Hoàn tất, Chưa xong, Bị chặn, Bỏ qua. Các số theo thư viện: thay đổi cloud, đã quét, tải về (cloud → máy), tải lên (máy → cloud), đã xác minh, chờ OneDrive, kẹt, cần xử lý, còn chờ, chuyển lỗi, và "Thay đổi trên cloud OneDrive chưa tải về" kèm tối đa 20 đường dẫn. Khi dòng ghi "Mất tín hiệu", bộ đồng bộ đã dừng giữa lượt chạy. Trong lúc chạy, thao tác xử lý file thủ công bị từ chối và cập nhật phần mềm phải chờ.
+Mỗi thư viện có trạng thái riêng: Hoàn tất, Chưa xong, Bị chặn, Bỏ qua. Các số theo thư viện: thay đổi cloud, đã quét, tải về (cloud → máy), tải lên (máy → cloud), đã xác minh, chờ OneDrive, kẹt, cần xử lý, còn chờ, chuyển lỗi, và "Thay đổi trên cloud OneDrive chưa tải về" kèm tối đa 20 đường dẫn. Khi dòng ghi "Mất tín hiệu", bộ đồng bộ đã dừng giữa lượt chạy. Trong lúc chạy, thao tác xử lý file thủ công bị từ chối và cập nhật phần mềm phải chờ. Thay đổi trên cloud mà OneDrive chưa áp dụng sau hơn 24 giờ không còn giữ lượt chạy ở "Chưa hoàn tất"; chúng được báo riêng (`StaleAwaiting`), bảng theo dõi ghi "N thay đổi trên cloud quá 24 giờ chưa về máy".
+
+Dòng tiêu đề của bảng theo dõi chỉ xanh khi mọi thứ ổn: nó chuyển đỏ khi monitor báo lỗi Critical trong `state.json` (ví dụ OneDrive.exe không chạy), vàng khi monitor có cảnh báo, chưa cập nhật quá 5 phút, `status.json` không đọc được 3 lần liền, hoặc lượt đồng bộ ép buộc hôm nay chưa chạy hay bị lỡ.
 
 **Báo cáo cho IT.** Sau mỗi lần chạy, monitor gửi một báo cáo qua webhook (một báo cáo cho mỗi lần chạy). Nếu gửi lỗi, nó thử lại ở chu kỳ sau. Nếu chưa có webhook, báo cáo chỉ nằm trong `monitor.log`. Tiêu đề (`subject`): `Forced sync <Completed|Incomplete|Failed>: <tên máy> (run <yyyyMMdd-HHmm>)`.
 
@@ -83,6 +85,7 @@ Mỗi thư viện có trạng thái riêng: Hoàn tất, Chưa xong, Bị chặn
 - **Tạm dừng tạm thời:** thao tác thủ công trên một file hoặc đăng nhập, kiểm tra quyền ghi tự tạm dừng đồng bộ rồi bật lại. Nếu tiến trình thao tác bị đóng giữa chừng, monitor thấy nó đã thoát và tự tiếp tục đồng bộ (ghi `RECOVERY` trong `monitor.log`).
 - Operator pause kéo dài hơn 60 phút gây cảnh báo `Library.Paused`.
 - Lúc operator pause, đồng bộ ép buộc không chạy. IT nhận báo cáo `Failed` với tóm tắt "No forced sync ran: sync is paused." Nút **Đồng bộ ép buộc ngay** chỉ chạy sau khi tiếp tục đồng bộ.
+- Tạm dừng tạm thời (thao tác trên bảng theo dõi, installer, updater) giữa lượt đồng bộ ép buộc: lượt đó kết thúc `Incomplete` với tóm tắt ghi đã tạm dừng, nhưng ngày đó chưa mất. Khi hết tạm dừng mà hạn chót ban đầu chưa qua, bộ đồng bộ chạy tiếp một lượt `<RunId>-2` (rồi `-3`…), Trigger `Resume`, cùng hạn chót.
 
 ## Cảnh báo IT có thể nhận từ 1.8.0
 
@@ -97,7 +100,7 @@ Mỗi thư viện có trạng thái riêng: Hoàn tất, Chưa xong, Bị chặn
 
 Dùng bộ cài của bản phát hành mới nhất, bằng **tài khoản Windows sẽ dùng phần mềm**: giải nén ZIP rồi chạy `OneClick-Setup.cmd`, hoặc chạy script PowerShell một file `OneDriveSyncMonitor-MultiLibrary-AllInOne-vX.Y.Z-PowerShell-OneClick.ps1` (xem `README-MultiLibrary.md`). Installer dừng các instance của chính phần mềm trong thư mục cài của user hiện tại, thay các mục tự khởi động cũ, rồi khởi chạy bản mới; nó không dừng PowerShell hoặc OneDrive không liên quan. Cấu hình và log được giữ lại. Nếu backup Graph trước đó đang bật, installer thử bật lại sau nâng cấp; nếu xác thực thất bại, nó cảnh báo và để backup tắt. Installer dùng Startup của user nếu chính sách máy chặn tạo Scheduled Task. Giữ cửa sổ cài đặt mở cho đến khi báo hoàn tất.
 
-Sau khi cài, biểu tượng OneDrive Sync Monitor xuất hiện ở vùng khay hệ thống cạnh đồng hồ. Nhấp đúp icon để mở log; nhấp phải để xem trạng thái, gửi test alert, bật/tắt mục **Gửi email IT**, mở thư mục dữ liệu, khởi động lại monitor hoặc ẩn icon. Chọn “Ẩn icon và tiếp tục chạy nền” chỉ đóng giao diện; monitor vẫn chạy. Chọn “Dừng monitor và thoát icon” mới dừng cả monitor.
+Sau khi cài, biểu tượng OneDrive Sync Monitor xuất hiện ở vùng khay hệ thống cạnh đồng hồ. Nhấp đúp icon để mở bảng theo dõi; nhấp phải để xem trạng thái, **Mở bảng theo dõi**, mở log monitor, mở thư mục dữ liệu, gửi test alert, bật/tắt mục **Gửi email IT**, khởi động lại monitor, xem trạng thái từng thư viện hoặc ẩn icon. Chọn “Ẩn icon và tiếp tục chạy nền” chỉ đóng giao diện; monitor vẫn chạy. Chọn “Dừng monitor và thoát icon” mới dừng cả monitor.
 
 Bộ cài sẽ hỏi URL webhook Power Automate. URL không nằm trong EXE, nên phải lấy từ flow của công ty và dán riêng trên mỗi máy. Nếu bỏ trống, tool vẫn ghi log local nhưng **không gửi cảnh báo tới IT**. Sau khi cài, wizard gửi một cảnh báo `TEST ONLY`; kiểm tra Teams **và** email IT trước khi tin vào cảnh báo tự động. Mỗi máy mặc định dùng tên máy Windows của chính nó.
 

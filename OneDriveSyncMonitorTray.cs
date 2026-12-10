@@ -711,6 +711,8 @@ internal sealed partial class DashboardForm : Form
     // Everything that touches the disk or WMI runs on one background task; only its result is
     // applied on the UI thread. A refresh asked for while one runs is done once afterwards.
     private bool refreshRunning, refreshAgain;
+    private IDictionary<string, object> lastMonitor;
+    private int statusReadFailures;
 
     public void RefreshData()
     {
@@ -718,7 +720,7 @@ internal sealed partial class DashboardForm : Form
         if (refreshRunning) { refreshAgain = true; return; }
         refreshRunning = true;
         var request = NewSnapshot();
-        Task.Factory.StartNew(() => Collect(request), TaskCreationOptions.LongRunning).ContinueWith(t =>
+        OffUi(() => Collect(request), TaskCreationOptions.LongRunning).ContinueWith(t =>
         {
             refreshRunning = false;
             if (IsDisposed) return;
@@ -742,19 +744,39 @@ internal sealed partial class DashboardForm : Form
             DataLoadSucceeded = false;
             bool running = s.MonitorRunning, syncing = s.SupervisorRunning;
             pauseButton.Text = s.StopKind != null && syncing ? "Sẽ dừng sau chu kỳ hiện tại" : syncing ? "Tạm dừng đồng bộ" : "Tiếp tục đồng bộ";
+            LoadStateIfShown(s, Count(LibraryRow(s.Status, s.StateId), "ReviewRequired"));
             var forced = ShowForced(s);
+            // The monitor's state.json: a half-written file keeps the last good one; older than
+            // 5 minutes it says nothing about now.
+            if (!s.MonitorExists) lastMonitor = null; else if (s.Monitor != null) lastMonitor = s.Monitor;
+            var monitorAge = s.NowUtc - s.MonitorWriteUtc;
+            bool monitorStale = lastMonitor != null && monitorAge > TimeSpan.FromMinutes(5);
+            var critical = lastMonitor != null && !monitorStale ? MonitorIssue(lastMonitor, "Critical") : null;
+            var warning = lastMonitor != null && !monitorStale ? MonitorIssue(lastMonitor, "Warning") : null;
+            if (critical != null) critical = "Monitor báo lỗi: " + critical;
             if (s.StatusOversize != null)
             {
                 // Never parsed: keep the last rows and say why they are not updating.
-                SetHeadline(s.StatusOversize, HeadAttention);
+                SetHeadline(critical ?? s.StatusOversize, critical != null ? HeadBad : HeadAttention);
                 RefreshVisibleTab();
                 return;
             }
-            if (s.Status == null && s.StatusExists) return; // torn read while the supervisor writes: keep the last rows
+            if (s.Status == null && s.StatusExists)
+            {
+                // A torn read while the supervisor writes keeps the last rows. A file that stays
+                // unreadable, or stops changing, must not keep the last (green) headline.
+                statusReadFailures++;
+                var unreadAge = s.NowUtc - s.StatusWriteUtc;
+                if (critical != null) SetHeadline(critical, HeadBad);
+                else if (statusReadFailures >= 3) SetHeadline("Không đọc được status.json (" + statusReadFailures + " lần liên tiếp) — xem log sync", HeadAttention);
+                else if (unreadAge > TimeSpan.FromMinutes(15)) SetHeadline("Đồng bộ chậm, chưa cập nhật " + (int)unreadAge.TotalMinutes + " phút", HeadAttention);
+                return;
+            }
+            statusReadFailures = 0;
             object rawLibraries = null;
             if (s.Status == null || !s.Status.TryGetValue("Libraries", out rawLibraries))
             {
-                SetHeadline(!syncing ? "Đồng bộ chưa chạy" : "Đang chờ kết quả kiểm tra đầu tiên…", HeadAttention);
+                SetHeadline(critical ?? (!syncing ? "Đồng bộ chưa chạy" : "Đang chờ kết quả kiểm tra đầu tiên…"), critical != null ? HeadBad : HeadAttention);
                 summary.Text = "Chưa có dữ liệu thư viện";
                 activity.Text = "Kiểm tra đăng nhập cloud trong tab Cài đặt.";
                 libraries.Rows.Clear();
@@ -813,8 +835,10 @@ internal sealed partial class DashboardForm : Form
             bool forcedActive = ForcedRunActive(forced, s.NowUtc);
             // Green only when every library is in a known healthy state and nothing else is wrong.
             // A long cycle alone is not a fault; a stopped or paused supervisor, silence, a
-            // library that cannot sync, an unknown state or a failed forced sync are.
-            if (s.StopKind != null && syncing) SetHeadline("Sẽ dừng đồng bộ sau chu kỳ hiện tại", HeadAttention);
+            // library that cannot sync, an unknown state, a failed or missed forced sync, and
+            // what the monitor reports (OneDrive stopped, signed out, stalled) are.
+            if (critical != null) SetHeadline(critical, HeadBad);
+            else if (s.StopKind != null && syncing) SetHeadline("Sẽ dừng đồng bộ sau chu kỳ hiện tại", HeadAttention);
             else if (!syncing && s.StopKind == "interactive") SetHeadline("Đồng bộ tạm dừng trong lúc xử lý file thủ công", HeadAttention);
             else if (!syncing && s.StopKind != null) SetHeadline("Đồng bộ đang tạm dừng", HeadAttention);
             else if (!syncing) SetHeadline("Đồng bộ đã dừng — bấm Tiếp tục đồng bộ", HeadBad);
@@ -826,11 +850,14 @@ internal sealed partial class DashboardForm : Form
             else if (forcedStatus == "Running" && !forcedActive) SetHeadline("Đồng bộ ép buộc mất tín hiệu — xem mục Đồng bộ ép buộc", HeadBad);
             else if (forced != null && forcedStatus != "Running" && forcedStatus != "Completed")
                 SetHeadline("Đồng bộ ép buộc gần nhất " + (forcedStatus == "Failed" ? "thất bại" : forcedStatus == "Incomplete" ? "chưa hoàn tất" : "chưa rõ kết quả") + " — xem mục Đồng bộ ép buộc", HeadAttention);
+            else if (forcedScheduleLate) SetHeadline("Đồng bộ ép buộc hôm nay chưa chạy đúng lịch — xem mục Đồng bộ ép buộc", HeadAttention);
             else if (health[Health.NeedsWriteCheck] > 0) SetHeadline(health[Health.NeedsWriteCheck] + " thư viện cần kiểm tra quyền ghi — Cài đặt → Kiểm tra quyền ghi", HeadAttention);
             else if (health[Health.Retrying] > 0) SetHeadline(health[Health.Retrying] + " thư viện đang thử lại file lỗi — xem log sync", HeadAttention);
             else if (forcedActive) SetHeadline("Đang đồng bộ ép buộc · " + TranslateOrUnknown(StageNames, Value(forced, "Stage")), HeadInfo);
             else if (health[Health.Working] > 0) SetHeadline("Đang kiểm tra / xử lý " + health[Health.Working] + " thư viện — chưa hoàn tất chu kỳ", HeadInfo);
             else if (review > 0) SetHeadline(review + " file cần bạn quyết định", HeadAttention);
+            else if (running && monitorStale) SetHeadline("Monitor chưa cập nhật trạng thái " + (int)monitorAge.TotalMinutes + " phút — xem log monitor", HeadAttention);
+            else if (warning != null) SetHeadline("Monitor cảnh báo: " + warning, HeadAttention);
             else if (pending > 0) SetHeadline("Đang xử lý " + pending.ToString("N0") + " file", HeadInfo);
             else if (!running) SetHeadline("Đồng bộ ổn · Monitor cảnh báo chưa chạy", HeadAttention);
             else SetHeadline("Mọi thứ đã đồng bộ", HeadGood);
@@ -853,6 +880,24 @@ internal sealed partial class DashboardForm : Form
         }
         finally { rebuildingLibraries = false; }
     }
+
+    // The first issue of this severity in the monitor's state.json (its own English text), or null.
+    private static string MonitorIssue(IDictionary<string, object> monitor, string severity)
+    {
+        object raw;
+        var issues = monitor.TryGetValue("Issues", out raw) ? raw as IList : null;
+        var messages = new List<string>();
+        foreach (object entry in issues ?? new object[0])
+        {
+            var issue = entry as IDictionary<string, object>;
+            if (issue != null && Value(issue, "Severity") == severity)
+                messages.Add(Value(issue, "Message").Trim().Length > 0 ? Value(issue, "Message").Trim() : Value(issue, "Code"));
+        }
+        if (messages.Count == 0) return null;
+        var first = messages[0].Length > 110 ? messages[0].Substring(0, 110).TrimEnd() + "…" : messages[0];
+        return messages.Count == 1 ? first : first + " (+" + (messages.Count - 1) + " vấn đề khác)";
+    }
+
     private void SetHeadline(string text, Color color)
     {
         headline.Text = text;
