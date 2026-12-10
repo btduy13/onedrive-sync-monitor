@@ -31,6 +31,12 @@ $script:LastGoodConfig = $null
 $script:ConfigReadError = ''
 # When config.json became unreadable; a save in progress is not worth an alert, a lasting fault is.
 $script:ConfigUnreadableSinceUtc = $null
+# The saved webhook secret cannot be decrypted (shown in state.json as WebhookUnreadable).
+$script:WebhookUnreadable = $false
+# state.json could not be written: the last state is kept here so alerts are not sent again each cycle.
+$script:UnsavedState = $null
+# A webhook send that timed out may have been delivered: the forced sync report is not sent again before this.
+$script:ForcedReportNotBeforeUtc = $null
 
 if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\monitor.log'
@@ -84,7 +90,11 @@ function Save-MonitorJson {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value)
     Ensure-ParentDirectory -Path $Path
     $temp = $Path + '.tmp'
-    [IO.File]::WriteAllText($temp, ($Value | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($Value | ConvertTo-Json -Depth 10))
+    # Flushed to disk before the replace: an unflushed file can survive a power cut as zeros.
+    $stream = New-Object IO.FileStream($temp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+    finally { $stream.Dispose() }
     if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
     else { [IO.File]::Move($temp, $Path) }
 }
@@ -148,6 +158,7 @@ function Get-MonitorConfig {
     }
 
     $script:ConfigReadError = ''
+    $webhookError = ''
     # Missing counts as unreadable: the installer always writes config.json, and a writer that deletes
     # before it moves leaves it missing for a moment (the read retries cover that moment).
     try {
@@ -173,8 +184,16 @@ function Get-MonitorConfig {
             $config.WebhookUrl = [string]$raw.WebhookUrl
         }
         elseif (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrlProtected)) {
-            $config.WebhookUrl = Get-ProtectedStringPlainText -ProtectedValue ([string]$raw.WebhookUrlProtected)
+            # A secret this Windows user cannot decrypt (password reset, copied profile) is not a torn
+            # config: the other settings apply, the webhook stays empty and is read again next cycle.
+            try { $config.WebhookUrl = Get-ProtectedStringPlainText -ProtectedValue ([string]$raw.WebhookUrlProtected); $webhookError = '' }
+            catch { $webhookError = $_.Exception.Message }
         }
+        if ($webhookError -and -not $script:WebhookUnreadable) {
+            Write-MonitorLog "ERROR the saved webhook cannot be decrypted by this Windows user; alerts and forced sync reports wait until it is entered again: $webhookError"
+        }
+        elseif (-not $webhookError -and $script:WebhookUnreadable) { Write-MonitorLog 'INFO the saved webhook can be read again.' }
+        $script:WebhookUnreadable = [bool]$webhookError
     }
     catch {
         # A torn or hand-edited config must not empty the webhook or turn auto-update back on:
@@ -650,7 +669,9 @@ function Get-OneDriveAccounts {
         }
     }
 
-    # Fallback for machines where the account registry key is not populated yet.
+    # Fallback for machines where the account registry key is not populated yet. Not when the key
+    # exists: an unlinked account leaves the variable this process inherited at logon.
+    if (Test-Path -LiteralPath $registryRoot) { return $accounts }
     foreach ($environmentName in @('OneDriveCommercial', 'OneDriveConsumer', 'OneDrive')) {
         $folder = [Environment]::GetEnvironmentVariable($environmentName)
         if ([string]::IsNullOrWhiteSpace($folder)) { continue }
@@ -766,6 +787,9 @@ function Get-AccountSnapshot {
             FilesDownloaded           = Get-LongValue -Map $diagnostics -Name 'numFileDownloads'
             SuccessfulBytesUploaded   = Get-LongValue -Map $diagnostics -Name 'successfulBytesUploadedTotal'
             SuccessfulBytesDownloaded = Get-LongValue -Map $diagnostics -Name 'successfulBytesDownloadedTotal'
+            # Bytes of the transfers in flight: a large file moves these long before it completes.
+            BytesUploaded             = Get-LongValue -Map $diagnostics -Name 'BytesUploaded'
+            BytesDownloaded           = Get-LongValue -Map $diagnostics -Name 'BytesDownloaded'
         }
         NoProgressSinceUtc    = $null
     }
@@ -805,7 +829,7 @@ function Add-AccountIssues {
 
     if ($Snapshot.Progress.PendingChanges -gt 0 -and $null -ne $PreviousSnapshot) {
         $progressMoved = $false
-        foreach ($fieldName in @('FilesUploaded', 'FilesDownloaded', 'SuccessfulBytesUploaded', 'SuccessfulBytesDownloaded')) {
+        foreach ($fieldName in @('FilesUploaded', 'FilesDownloaded', 'SuccessfulBytesUploaded', 'SuccessfulBytesDownloaded', 'BytesUploaded', 'BytesDownloaded')) {
             $previousValue = Get-ObjectLongValue -Object $PreviousSnapshot.Progress -Name $fieldName
             if ([long]$Snapshot.Progress.$fieldName -ne $previousValue) { $progressMoved = $true; break }
         }
@@ -822,9 +846,8 @@ function Add-AccountIssues {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($Snapshot.OnlineStatus) -and $Snapshot.OnlineStatus -ne 'Completed') {
-        $Issues.Value += New-MonitorIssue -Code 'Account.OnlineStatus' -Severity Critical -Account $Snapshot.Name -Message "OneDrive account online check is '$($Snapshot.OnlineStatus)'."
-    }
+    # GetOnlineStatus is kept for the record only: no value of it is known to mean failure (a healthy,
+    # signed-in OneDrive shows a number such as 2). A failed sign-in shows in LastSignInResult.
     if (-not [string]::IsNullOrWhiteSpace($Snapshot.LastSignInResult) -and $Snapshot.LastSignInResult -ne '0') {
         $Issues.Value += New-MonitorIssue -Code 'Account.SignIn' -Severity Critical -Account $Snapshot.Name -Message "OneDrive sign-in result is '$($Snapshot.LastSignInResult)'."
     }
@@ -845,10 +868,14 @@ function Add-AccountIssues {
         @{ Name = 'UploadErrors'; Label = 'upload error event(s)' },
         @{ Name = 'RealizerErrors'; Label = 'file realization error(s)' }
     )
+    # The counters are totals since OneDrive started: only growth since the last cycle is news, and the
+    # issue clears when it stops. A torn read counts as zero, so both reads must be whole.
+    if ($null -eq $previousCounters -or $PreviousSnapshot.DiagnosticsReadable -ne $true -or -not $Snapshot.DiagnosticsReadable) { return }
     foreach ($field in $failureFields) {
         $value = [long]$counters.($field.Name)
-        if ($value -le 0) { continue }
-        $Issues.Value += New-MonitorIssue -Code ("Sync.{0}" -f $field.Name) -Severity Warning -Account $Snapshot.Name -Message "OneDrive reports $value $($field.Label)."
+        $growth = $value - (Get-ObjectLongValue -Object $previousCounters -Name $field.Name)
+        if ($growth -le 0) { continue }
+        $Issues.Value += New-MonitorIssue -Code ("Sync.{0}" -f $field.Name) -Severity Warning -Account $Snapshot.Name -Message "OneDrive reports $growth new $($field.Label) ($value in total)."
     }
 }
 
@@ -868,6 +895,7 @@ function Get-IssueFingerprint {
 }
 
 function Read-MonitorState {
+    if ($null -ne $script:UnsavedState) { return $script:UnsavedState }
     return Read-MonitorJsonOrNull -Path $StatePath
 }
 
@@ -875,9 +903,12 @@ function Write-MonitorState {
     param([Parameter(Mandatory = $true)]$State)
     try {
         Save-MonitorJson -Path $StatePath -Value $State
+        $script:UnsavedState = $null
     }
     catch {
         Write-MonitorLog "WARN state file could not be saved: $($_.Exception.Message)"
+        # Kept in memory, in the shape a read of the file gives, so the next cycle still knows what was sent.
+        $script:UnsavedState = $State | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     }
 }
 
@@ -1030,6 +1061,7 @@ function Send-WebhookAlert {
         })
     }
 
+    $script:WebhookTimedOut = $false
     try {
         $json = $payload | ConvertTo-Json -Depth 10
         # Send bytes: PS 5.1 encodes a string body as ISO-8859-1, losing non-ASCII text.
@@ -1038,6 +1070,8 @@ function Send-WebhookAlert {
         return $true
     }
     catch {
+        # A timeout may still have been delivered (a slow flow answers late).
+        $script:WebhookTimedOut = $_.Exception -is [Net.WebException] -and $_.Exception.Status -eq [Net.WebExceptionStatus]::Timeout
         Write-MonitorLog "ERROR webhook failed: $($_.Exception.Message)"
         return $false
     }
@@ -1087,11 +1121,30 @@ function Get-RecentSupervisorRestarts {
         Where-Object { $null -ne $_ -and ($NowUtc - $_).TotalMinutes -lt 60 })
 }
 
+function Get-SupervisorCrashLoop {
+    # A crash loop starts at 3 restarts in an hour and lasts (CrashLoop in supervisor-recovery.json) until
+    # the supervisor has been up 30 minutes after its last restart: its status or forced-sync heartbeat
+    # was written more than 30 minutes after it. That also ends the count of restarts.
+    param([string]$LibrariesRoot = $script:LibrariesRoot, $Record, [DateTime]$NowUtc)
+    $times = @(@($Record.Restarts) | ForEach-Object { ConvertTo-MonitorUtcDateTime $_ } | Where-Object { $null -ne $_ } | Sort-Object -Descending)
+    if ($times.Count -gt 0) {
+        $status = Read-MonitorJsonOrNull -Path (Join-Path $LibrariesRoot 'status.json')
+        $forced = Read-ForcedSyncRecord -LibrariesRoot $LibrariesRoot
+        foreach ($value in @($status.CheckedUtc, $forced.HeartbeatUtc)) {
+            $alive = ConvertTo-MonitorUtcDateTime $value
+            if ($null -ne $alive -and $alive -gt $times[0].AddMinutes(30)) { return [pscustomobject]@{ Active = $false; Restarts = @() } }
+        }
+    }
+    $restarts = @(Get-RecentSupervisorRestarts -Record $Record -NowUtc $NowUtc)
+    return [pscustomobject]@{ Active = ($Record.CrashLoop -eq $true -or $restarts.Count -ge 3); Restarts = $restarts }
+}
+
 function Get-SupervisorCrashLoopIssue {
-    # Each restarted supervisor publishes a fresh status, so only the restart count shows a crash loop.
+    # Each restarted supervisor publishes a fresh status, so only the restart history shows a crash loop.
     param([string]$LibrariesRoot = $script:LibrariesRoot, [DateTime]$NowUtc)
-    $restarts = @(Get-RecentSupervisorRestarts -Record (Read-MonitorJsonOrNull -Path (Join-Path $LibrariesRoot 'supervisor-recovery.json')) -NowUtc $NowUtc)
-    if ($restarts.Count -lt 3) { return $null }
+    $loop = Get-SupervisorCrashLoop -LibrariesRoot $LibrariesRoot -Record (Read-MonitorJsonOrNull -Path (Join-Path $LibrariesRoot 'supervisor-recovery.json')) -NowUtc $NowUtc
+    if (-not $loop.Active) { return $null }
+    $restarts = @($loop.Restarts)
     $lastError = 'supervisor-error.log has no entry.'
     try {
         # Entries start with their UTC time ({0:u}) and are separated by a blank line.
@@ -1214,6 +1267,7 @@ function Invoke-ForcedSyncReport {
     if ([string]::IsNullOrWhiteSpace([string]$Config.WebhookUrl)) {
         # Without a readable config.json the webhook is unknown, not absent: the report waits.
         if ($script:ConfigReadError) { Write-MonitorLog "WARN forced sync report for run $($report.RunId) waits until config.json can be read."; return }
+        if ($script:WebhookUnreadable) { Write-MonitorLog "WARN forced sync report for run $($report.RunId) waits until the webhook can be read."; return }
         Write-MonitorLog "INFO forced sync report (no webhook configured): $text"
     }
     else {
@@ -1221,7 +1275,12 @@ function Invoke-ForcedSyncReport {
             Status = $report.Status; Subject = $subject; Lines = $lines; Text = $text; Computer = $computer
             TimestampUtc = $NowUtc.ToString('o'); TimestampLocal = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); Issues = @(); Accounts = @()
         }
-        if (-not (Send-WebhookAlert -Url ([string]$Config.WebhookUrl) -Result $result -Reason 'forced-sync' -SendItEmail ([bool]$Config.NotifyItEmailEnabled))) { return }
+        if ($null -ne $script:ForcedReportNotBeforeUtc -and $NowUtc -lt $script:ForcedReportNotBeforeUtc) { return }
+        if (-not (Send-WebhookAlert -Url ([string]$Config.WebhookUrl) -Result $result -Reason 'forced-sync' -SendItEmail ([bool]$Config.NotifyItEmailEnabled))) {
+            # A send that timed out may have arrived: wait 5 minutes before sending it again.
+            $script:ForcedReportNotBeforeUtc = if ($script:WebhookTimedOut) { $NowUtc.AddMinutes(5) } else { $null }
+            return
+        }
     }
     $saved = [ordered]@{ RunId = [string]$reported.RunId; ReportedStatus = [string]$reported.ReportedStatus; PausedRunId = [string]$reported.PausedRunId }
     if ($report.Paused) { $saved.PausedRunId = $report.RunId }
@@ -1372,16 +1431,6 @@ function Invoke-OneDriveCheck {
         Text         = "OneDrive $status | $computer | $timestampLocal | $issueText"
     }
 
-    $newFailure = $false
-    foreach ($snapshot in $accountSnapshots) {
-        $previousSnapshot = Get-PreviousAccount -State $state -Name $snapshot.Name
-        if ($null -eq $previousSnapshot) { continue }
-        foreach ($fieldName in @('FailedUploads', 'FailedDownloads', 'Warnings', 'UploadErrors', 'RealizerErrors')) {
-            $priorCount = Get-ObjectLongValue -Object $previousSnapshot.ErrorCounters -Name $fieldName
-            if ([long]$snapshot.ErrorCounters.$fieldName -gt $priorCount) { $newFailure = $true }
-        }
-    }
-
     $sendAlert = $false
     $reason = 'initial'
     if ($null -eq $state) {
@@ -1462,6 +1511,7 @@ function Invoke-OneDriveCheck {
         Accounts     = $stateAccounts
         OneDriveExePath = $oneDriveExePath
         LibraryWatch = $libraryWatch
+        WebhookUnreadable = [bool]$script:WebhookUnreadable
     })
 
     $summary = if ($issues.Count -eq 0) { 'no issues' } else { (@($issues | ForEach-Object { "$($_.Severity):$($_.Code)" }) -join ', ') }
@@ -1551,9 +1601,11 @@ function Get-TrustedOneDriveExecutable {
 }
 
 function Get-StallRestartDecision {
-    param([bool]$Enabled, [bool]$Stalled, $StallSinceUtc, $LastRestartUtc, [int]$Minutes, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    param([bool]$Enabled, [bool]$Stalled, $StallSinceUtc, $LastRestartUtc, [int]$Minutes, [DateTime]$NowUtc = [DateTime]::UtcNow, [bool]$ForcedSyncActive = $false)
     if (-not $Enabled) { return 'Disabled' }
     if (-not $Stalled) { return 'NotStalled' }
+    # A restart would cut off the forced sync, which needs OneDrive running.
+    if ($ForcedSyncActive) { return 'Waiting' }
     if ($null -eq $StallSinceUtc -or ($NowUtc - $StallSinceUtc).TotalMinutes -lt $Minutes) { return 'Waiting' }
     if ($null -ne $LastRestartUtc -and ($NowUtc - $LastRestartUtc).TotalMinutes -lt 120) { return 'Cooldown' }
     return 'Restart'
@@ -1572,7 +1624,8 @@ function Invoke-OneDriveStallRecovery {
     $last = if ($record) { ConvertTo-MonitorUtcDateTime $record.LastRestartUtc } else { $null }
     if ($stalled -and $null -eq $since) { $since = [DateTime]::UtcNow }
     if (-not $stalled) { $since = $null }
-    $decision = Get-StallRestartDecision -Enabled ([bool]$Config.StallRestartEnabled) -Stalled $stalled -StallSinceUtc $since -LastRestartUtc $last -Minutes ([int]$Config.StallRestartMinutes)
+    $decision = Get-StallRestartDecision -Enabled ([bool]$Config.StallRestartEnabled) -Stalled $stalled -StallSinceUtc $since -LastRestartUtc $last -Minutes ([int]$Config.StallRestartMinutes) `
+        -ForcedSyncActive (Test-ForcedSyncActive -Record (Read-ForcedSyncRecord) -NowUtc ([DateTime]::UtcNow))
     $exe = $null
     try {
         if ($decision -eq 'Restart') { $exe = Get-TrustedOneDriveExecutable }
@@ -1645,19 +1698,22 @@ function Invoke-SafeMultiLibraryRecovery {
     $stop = Join-Path $DataRoot 'supervisor.stop'
     $recoveryPath = Join-Path $DataRoot 'supervisor-recovery.json'
     $lastAttempt = ''
-    $restarts = @()
+    $stored = $null
     if (Test-Path -LiteralPath $recoveryPath -PathType Leaf) {
         try {
             $stored = Get-Content -LiteralPath $recoveryPath -Raw -ErrorAction Stop | ConvertFrom-Json
             $parsedAttempt = ConvertTo-MonitorUtcDateTime $stored.LastAttemptUtc
             $lastAttempt = if($null -eq $parsedAttempt){'invalid'}else{$parsedAttempt.ToString('o')}
-            $restarts = @(Get-RecentSupervisorRestarts -Record $stored -NowUtc $NowUtc)
         }
-        catch { Write-MonitorLog 'WARN multi-library recovery state is unreadable; automatic restart skipped.'; return }
+        # Empty, zeros (a power cut) or another shape: as if missing, so a dead supervisor is still
+        # restarted, and the restart rewrites the file.
+        catch { Write-MonitorLog 'WARN multi-library recovery state is unreadable; treated as no earlier restart.'; $stored = $null; $lastAttempt = '' }
     }
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
-    # A supervisor that keeps dying (3 restarts in an hour) is restarted only every 30 minutes.
-    $cooldown = if ($restarts.Count -ge 3) { 30 } else { 5 }
+    # A supervisor that keeps dying is restarted only every 30 minutes, until it stays up 30 minutes.
+    $loop = Get-SupervisorCrashLoop -LibrariesRoot $DataRoot -Record $stored -NowUtc $NowUtc
+    $restarts = @($loop.Restarts)
+    $cooldown = if ($loop.Active) { 30 } else { 5 }
     $precheck = Get-MultiLibraryRecoveryDecision -SafeRecoveryEnabled ([bool]$Config.SafeRecoveryEnabled) `
         -RegisteredCommand $registered -ExpectedCommand $expected -StopRequested (Test-Path -LiteralPath $stop) `
         -SupervisorRunning $false -LastAttemptUtc $lastAttempt -CooldownMinutes $cooldown -NowUtc $NowUtc
@@ -1679,9 +1735,10 @@ function Invoke-SafeMultiLibraryRecovery {
             -SupervisorRunning $false -LastAttemptUtc $lastAttempt -CooldownMinutes $cooldown -NowUtc $NowUtc
         if ($decision -ne 'Restart') { return }
         $restarts = @($restarts | ForEach-Object { $_.ToString('o') }) + $NowUtc.ToString('o')
-        Save-MonitorJson -Path $recoveryPath -Value ([ordered]@{ LastAttemptUtc = $NowUtc.ToString('o'); Action = 'StartMissingSupervisor'; Restarts = $restarts })
+        $crashLoop = $loop.Active -or $restarts.Count -ge 3
+        Save-MonitorJson -Path $recoveryPath -Value ([ordered]@{ LastAttemptUtc = $NowUtc.ToString('o'); Action = 'StartMissingSupervisor'; Restarts = $restarts; CrashLoop = $crashLoop })
         Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
-        Write-MonitorLog "RECOVERY started missing multi-library supervisor ($($restarts.Count) restart(s) in the last hour); next restart after $(if ($restarts.Count -ge 3) { 30 } else { 5 }) minutes."
+        Write-MonitorLog "RECOVERY started missing multi-library supervisor ($($restarts.Count) restart(s) in the last hour); next restart after $(if ($crashLoop) { 30 } else { 5 }) minutes."
     }
     finally {
         if ($acquired) { $mutex.ReleaseMutex() }
