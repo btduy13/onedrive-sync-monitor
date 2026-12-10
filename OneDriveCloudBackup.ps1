@@ -918,6 +918,26 @@ function Test-CloudInterruptedReplace {
     return $false
 }
 
+function Remove-CloudOrphanedJsonTemps {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # A process killed while Write-CloudJsonFile wrote its temporary file leaves a full-size copy
+    # behind each time. Called after a good read of the live file: removes only the exact names
+    # Write-CloudJsonFile gives, and only those older than an hour (a save takes seconds).
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    $leaf = [IO.Path]::GetFileName($Path)
+    $pattern = '^\.' + [regex]::Escape($leaf) + '\.[0-9a-f]{32}\.tmp$'
+    $cutoff = [DateTime]::UtcNow.AddHours(-1)
+    foreach ($candidate in [IO.Directory]::GetFiles($parent, '.' + $leaf + '.*.tmp')) {
+        if ([IO.Path]::GetFileName($candidate) -cnotmatch $pattern) { continue }
+        try {
+            if ([IO.File]::GetLastWriteTimeUtc($candidate) -ge $cutoff) { continue }
+            [IO.File]::Delete($candidate)
+            Write-CloudLog "Removed $candidate, the temporary file of an interrupted save."
+        }
+        catch { }
+    }
+}
+
 function Read-CloudState {
     param([string]$Path = $StatePath)
     # Keep Hashtable's JSON object shape, but make path comparisons ordinal.
@@ -1002,6 +1022,9 @@ function Read-CloudState {
     if ($raw.LastAlertAttemptUtc) { $state.LastAlertAttemptUtc = [string]$raw.LastAlertAttemptUtc }
     if ($raw.RemoteDeltaLink) { $state.RemoteDeltaLink = [string]$raw.RemoteDeltaLink }
     if ($raw.RemoteDeltaNextLink) { $state.RemoteDeltaNextLink = [string]$raw.RemoteDeltaNextLink }
+    # Not while the live file is missing: its temporary file is then how Test-CloudInterruptedReplace
+    # recognises the interrupted save.
+    if ([IO.File]::Exists($Path)) { try { Remove-CloudOrphanedJsonTemps -Path $Path } catch { } }
     return $state
 }
 
@@ -1232,6 +1255,26 @@ function ConvertFrom-CloudExtendedPath {
     return $Path
 }
 
+function Test-CloudPathNeedsExtendedForm {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # Long paths, and names ending in a space or a dot: Win32 path parsing drops those, so the
+    # plain path reaches another file (or none). The \\?\ form is passed through unparsed.
+    if ($Path.Length -ge 248) { return $true }
+    foreach ($segment in $Path.Split('\')) {
+        if (($segment.EndsWith(' ') -or $segment.EndsWith('.')) -and $segment -ne '.' -and $segment -ne '..') { return $true }
+    }
+    return $false
+}
+
+function Assert-CloudLocalNameStorable {
+    param([Parameter(Mandatory = $true)][string]$RelativePath)
+    # A UTF-16 surrogate without its pair cannot be encoded for Graph or written to a JSON state
+    # key (it comes back as U+FFFD). Such a name goes to review before either happens.
+    if ($RelativePath -match '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]') {
+        throw "Local name has a character OneDrive cannot store (a broken Unicode character): $RelativePath"
+    }
+}
+
 function Normalize-CloudLocalRoot {
     param([Parameter(Mandatory = $true)][string]$Path)
     $normal = ConvertFrom-CloudExtendedPath $Path
@@ -1270,7 +1313,7 @@ function Resolve-CloudLocalFilePath {
     # Relative segments were validated above, so string composition avoids the
     # legacy 260-character GetFullPath limit in Windows PowerShell 5.1.
     $full = $root + '\' + $relative
-    if ($full.Length -ge 248) { return ConvertTo-CloudExtendedPath $full }
+    if (Test-CloudPathNeedsExtendedForm $full) { return ConvertTo-CloudExtendedPath $full }
     return $full
 }
 
@@ -1284,13 +1327,14 @@ function Confirm-CloudLocalParentPath {
     # A file may legitimately be stored directly in the configured root. Only
     # reject a parent outside that root; do not require a child directory.
     if (-not $parent.Equals($root, [StringComparison]::OrdinalIgnoreCase) -and -not $parent.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Local destination escaped the configured source.' }
-    $rootItem = Get-Item -LiteralPath $root -Force
+    # Stop also in worker runspaces: a missing root must fail here, never be created below.
+    $rootItem = Get-Item -LiteralPath $root -Force -ErrorAction Stop
     if (-not [string]::IsNullOrWhiteSpace([string]$rootItem.LinkType)) { throw 'Configured source root is a linked path.' }
     $current = $root
     $suffix = $parent.Substring($root.Length).TrimStart('\')
     foreach ($segment in @($suffix -split '\\' | Where-Object { $_ })) {
         $current = $current + '\' + $segment
-        $currentIo = if ($current.Length -ge 248) { ConvertTo-CloudExtendedPath $current } else { $current }
+        $currentIo = if (Test-CloudPathNeedsExtendedForm $current) { ConvertTo-CloudExtendedPath $current } else { $current }
         if (Test-Path -LiteralPath $currentIo) {
             $item = Get-Item -LiteralPath $currentIo -Force
             if (-not $item.PSIsContainer -or -not [string]::IsNullOrWhiteSpace([string]$item.LinkType)) {
@@ -1354,6 +1398,34 @@ function Save-CloudPrePullBackup {
     }
 }
 
+function Get-CloudFreeDiskSpace {
+    param([Parameter(Mandatory = $true)][string]$Folder)
+    # Bytes this user may still write on the volume that holds Folder, or -1 when that cannot be
+    # measured. GetDiskFreeSpaceEx follows mount points and takes UNC and \\?\ paths; DriveInfo
+    # takes only drive letters.
+    try {
+        if (-not ('OdsmDiskSpace' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OdsmDiskSpace {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetDiskFreeSpaceExW(string directory, out ulong freeBytesForCaller, out ulong totalBytes, out ulong totalFreeBytes);
+    public static long FreeBytes(string directory) {
+        ulong free, total, totalFree;
+        if (!GetDiskFreeSpaceExW(directory, out free, out total, out totalFree)) return -1;
+        return free > (ulong)long.MaxValue ? long.MaxValue : (long)free;
+    }
+}
+'@
+        }
+        $directory = if ($Folder.EndsWith('\')) { $Folder } else { $Folder + '\' }
+        return [OdsmDiskSpace]::FreeBytes($directory)
+    }
+    catch { return -1 }
+}
+
 function Invoke-CloudPullFile {
     param($Config, [string]$RelativePath, $RemoteItem, [string]$ExpectedSignature = '', [switch]$ReplaceCloudOnly,
         # Manual "keep cloud": keep the replaced local file in the recovery folder instead of deleting it.
@@ -1372,16 +1444,30 @@ function Invoke-CloudPullFile {
         if ($ExpectedSignature -and (Get-CloudLocalSignature -Item $existing) -ne $ExpectedSignature) {
             throw 'Local file changed while a cloud download was being prepared.'
         }
+        # File.Replace cannot replace it; refusing here saves a download every cycle.
+        if (-not $cloudOnlyExisting -and ($existing.Attributes -band [IO.FileAttributes]::ReadOnly)) {
+            throw 'Local file is read-only; clear its read-only attribute so the cloud version can replace it.'
+        }
     }
     # Split-Path/Join-Path treat the extended-length \\?\ prefix as a PSDrive
     # and fail with a null "drive" for company paths beyond MAX_PATH.
     # The work files add about 64 characters to the parent path, so they always use the
     # extended-length form: a 196-247 character parent would otherwise pass MAX_PATH.
     $parentPath = ConvertTo-CloudExtendedPath ($fullPath.Substring(0, $fullPath.LastIndexOf('\')))
-    $temporary = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial'
+    # A full disk stops every program on the server, OneDrive included. Free space that cannot
+    # be measured does not block the pull.
+    if ($null -ne $RemoteItem.size) {
+        $free = Get-CloudFreeDiskSpace -Folder $parentPath
+        if ($free -ge 0 -and $free -lt [long]$RemoteItem.size + 1GB) {
+            throw ('Not enough free disk space to download the cloud file: {0} MB needed with a 1 GB margin, {1} MB free.' -f [long](([long]$RemoteItem.size + 1GB) / 1MB), [long]($free / 1MB))
+        }
+    }
+    # The .tmp ending keeps OneDrive from syncing the download; the supervisor ignores the prefix.
+    $temporary = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.partial.tmp'
     $backup = $parentPath + '\' + '.onedrive-sync-monitor-' + [guid]::NewGuid().ToString('N') + '.prepull-backup'
     # Recorded before the download creates the first work file; see Repair-CloudInterruptedPulls.
     $journal = Write-CloudPullJournal -Config $Config -RelativePath $RelativePath -FinalPath $fullPath -Partial $temporary -Backup $backup
+    $keepPartial = $false
     try {
         Save-CloudRemoteContent -DriveId ([string]$Config.DriveId) -RemoteItem $RemoteItem -LocalPath $temporary
         $remoteNow = Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath
@@ -1393,7 +1479,7 @@ function Invoke-CloudPullFile {
             throw 'Downloaded cloud file length did not match Graph metadata.'
         }
         if ($null -ne $existing) {
-            $current = Get-Item -LiteralPath $fullPath -Force
+            $current = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
             if ($cloudOnlyExisting) {
                 if (-not $ReplaceCloudOnly -or (Test-LocalContentPresent -Item $current)) { throw 'Local item changed while the cloud download was in progress.' }
                 Remove-Item -LiteralPath $fullPath -Force -ErrorAction Stop
@@ -1404,7 +1490,24 @@ function Invoke-CloudPullFile {
                     ($ExpectedSignature -and (Get-CloudLocalSignature -Item $current) -ne $ExpectedSignature)) {
                     throw 'Local file changed while the cloud download was in progress.'
                 }
-                [IO.File]::Replace($temporary, $fullPath, $backup)
+                try { [IO.File]::Replace($temporary, $fullPath, $backup) }
+                catch {
+                    $replaceFailure = $_
+                    # File.Replace can fail after it renamed the user's file to the backup name
+                    # (Win32 error 1177). Put the file back now; if that fails too, keep the
+                    # .partial.tmp, with which the next start's repair puts the backup back.
+                    if ([IO.File]::Exists($backup) -and -not [IO.File]::Exists($fullPath) -and -not [IO.Directory]::Exists($fullPath)) {
+                        try {
+                            [IO.File]::Move($backup, $fullPath)
+                            Write-CloudLog "RECOVERY pull of $RelativePath failed during the replace; the previous local file was put back."
+                        }
+                        catch {
+                            $keepPartial = $true
+                            Write-CloudLog "WARN pull of $RelativePath failed during the replace; the previous local file is at $(ConvertFrom-CloudExtendedPath $backup) and is put back at the next start: $($_.Exception.Message)"
+                        }
+                    }
+                    throw $replaceFailure
+                }
                 # An automatic pull only replaces a local file whose content hash equals the
                 # verified baseline, so its previous copy is already in the cloud history.
                 if ($KeepLocalBackup) { Save-CloudPrePullBackup -BackupPath $backup -RelativePath $RelativePath }
@@ -1414,10 +1517,17 @@ function Invoke-CloudPullFile {
         else {
             [IO.File]::Move($temporary, $fullPath)
         }
+        # Keep the cloud file's modified date, not the download time, as OneDrive does. A date
+        # that cannot be set never fails the pull.
+        try {
+            $cloudModified = ConvertTo-CloudUtcDate $RemoteItem.fileSystemInfo.lastModifiedDateTime
+            if ($cloudModified -ne [DateTime]::MinValue) { [IO.File]::SetLastWriteTimeUtc($fullPath, $cloudModified) }
+        }
+        catch { Write-CloudLog "WARN could not keep the cloud modified date of $RelativePath`: $($_.Exception.Message)" }
         return Get-Item -LiteralPath $fullPath -Force
     }
     finally {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+        if (-not $keepPartial -and (Test-Path -LiteralPath $temporary)) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
         # A backup still beside the file (its move to the recovery folder or its delete
         # failed) keeps the entry, so the next start settles it.
         if (-not (Test-Path -LiteralPath $temporary) -and -not (Test-Path -LiteralPath $backup)) {
@@ -1471,7 +1581,8 @@ function Resolve-CloudPullJournalEntry {
     foreach ($kind in @('Partial', 'Backup')) {
         $work = ConvertFrom-CloudExtendedPath ([string]$Entry.$kind)
         $separator = $work.LastIndexOf('\')
-        $suffix = if ($kind -eq 'Partial') { 'partial' } else { 'prepull-backup' }
+        # .partial.tmp since 1.8.1; .partial in journals written by 1.8.0.
+        $suffix = if ($kind -eq 'Partial') { 'partial(\.tmp)?' } else { 'prepull-backup' }
         if ($separator -lt 0 -or -not $work.Substring(0, $separator).Equals($folder, [StringComparison]::OrdinalIgnoreCase) -or
             $work.Substring($separator + 1) -notmatch ('^\.onedrive-sync-monitor-[0-9a-f]{32}\.' + $suffix + '$')) { return $null }
         $paths[$kind] = ConvertTo-CloudExtendedPath $work
@@ -1579,6 +1690,7 @@ function Invoke-CloudPathRepair {
     $errors = New-Object 'System.Collections.Generic.List[string]'
     $pushed = 0; $pulled = 0; $adopted = 0
     try {
+        Assert-CloudLocalNameStorable -RelativePath $RelativePath
         if (-not (Test-CloudServerPathSupported -Config $Config -RelativePath $RelativePath)) {
             throw (Get-CloudServerPathLimitMessage -Config $Config -RelativePath $RelativePath)
         }
@@ -1612,7 +1724,7 @@ function Invoke-CloudPathRepair {
             if ($null -eq $local) { throw 'Manual local resolution requires a locally available file.' }
             $beforeHash = (Get-CloudFileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
             $uploaded = Send-CloudFile -DriveId ([string]$Config.DriveId) -RelativePath $RelativePath -LocalPath $fullPath -RemoteItem $RemoteItem
-            $afterFile = Get-Item -LiteralPath $fullPath -Force
+            $afterFile = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
             $afterHash = (Get-CloudFileHash -LiteralPath $afterFile.FullName -Algorithm SHA256).Hash
             if ($beforeHash -ne $afterHash) { throw 'Local file changed during the manual cloud upload; the outcome needs review.' }
             $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature (Get-CloudLocalSignature -Item $afterFile) -RemoteItem $uploaded -ContentHash $afterHash
@@ -1667,7 +1779,7 @@ function Invoke-CloudPathRepair {
                     if($uploadFailure){throw 'Cloud file appeared during create-only upload with different content; manual conflict review required.'}
                     throw 'New cloud file could not be read back as the same content.'
                 }
-                $state.Files[$RelativePath]=New-CloudFileStateEntry -Signature (Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force)) -RemoteItem $remoteNow -ContentHash $afterHash
+                $state.Files[$RelativePath]=New-CloudFileStateEntry -Signature (Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop)) -RemoteItem $remoteNow -ContentHash $afterHash
                 if($uploaded){$pushed++; Write-CloudLog "CREATED $RelativePath"}
                 else{$adopted++; Write-CloudLog "ADOPTED-RACE $RelativePath"}
             }
@@ -1715,7 +1827,7 @@ function Invoke-CloudPathRepair {
                     $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature 'retry' -RemoteItem $uploaded -ContentHash $beforeHash
                     throw 'Local file changed during cloud upload; retry required.'
                 }
-                $signature = Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force)
+                $signature = Get-CloudLocalSignature (Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop)
                 $state.Files[$RelativePath] = New-CloudFileStateEntry -Signature $signature -RemoteItem $uploaded -ContentHash $afterHash
                 $pushed++
                 Write-CloudLog "PUSHED $RelativePath"
@@ -2083,7 +2195,8 @@ function Get-CloudRemoteChangedPaths {
 function Get-CloudReconciliationPaths {
     param($Config, $State, [switch]$KnownOnly)
     $observed = @{}
-    foreach ($file in (Get-LocalFiles -Root $Config.SourceRoot)) {
+    $unreadable = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($file in (Get-LocalFiles -Root $Config.SourceRoot -Unreadable $unreadable)) {
         $relative = Get-CloudLocalRelativePath -Config $Config -FullPath $file.FullName
         $observed[$relative] = $true
         $signature = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
@@ -2099,6 +2212,9 @@ function Get-CloudReconciliationPaths {
             if ($observed.ContainsKey($relative)) { continue }
             try {
                 $fullPath = Resolve-CloudLocalFilePath -Config $Config -RelativePath ([string]$relative)
+                # A file in a folder that could not be read is not known to be gone.
+                $normalPath = ConvertFrom-CloudExtendedPath $fullPath
+                if (@($unreadable | Where-Object { $normalPath.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
                 # A local cloud-only placeholder is deliberately not treated as deletion; it must not be hydrated.
                 if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { [string]$relative }
             }
@@ -2108,14 +2224,33 @@ function Get-CloudReconciliationPaths {
 }
 
 function Get-LocalFiles {
-    param([string]$Root)
+    # Unreadable, when given, receives each folder below Root that could not be listed.
+    param([string]$Root, [System.Collections.Generic.List[string]]$Unreadable = $null)
     $stack = New-Object 'System.Collections.Generic.Stack[string]'
     $rootNormal = ConvertFrom-CloudExtendedPath $Root
-    $rootIo = if($rootNormal.Length -ge 248){ConvertTo-CloudExtendedPath $rootNormal}else{$rootNormal}
+    $rootIo = if(Test-CloudPathNeedsExtendedForm $rootNormal){ConvertTo-CloudExtendedPath $rootNormal}else{$rootNormal}
     $stack.Push($rootIo)
     while ($stack.Count -gt 0) {
         $directory = $stack.Pop()
-        foreach ($item in (Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)) {
+        $children = $null
+        try { $children = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) }
+        catch {
+            # The root still fails the call: a library that cannot be read must not look empty.
+            if ($directory -eq $rootIo) { throw }
+            # One folder that cannot be read (access denied) does not stop the others. It is
+            # logged once per process, and the caller is told so its files are not taken for deleted.
+            $folder = ConvertFrom-CloudExtendedPath $directory
+            if ($null -ne $Unreadable) { $Unreadable.Add($folder) }
+            if ($null -eq $script:CloudUnreadableFoldersLogged) { $script:CloudUnreadableFoldersLogged = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+            if ($script:CloudUnreadableFoldersLogged.Add($folder)) { Write-CloudLog "WARN could not read local folder $folder; its files are skipped until it can be read: $($_.Exception.Message)" }
+            continue
+        }
+        foreach ($item in $children) {
+            if (($item.Name.EndsWith(' ') -or $item.Name.EndsWith('.')) -and -not $item.FullName.StartsWith('\\?\')) {
+                # The plain path loses the trailing space or dot and names another item (or none).
+                $item = Get-Item -LiteralPath (ConvertTo-CloudExtendedPath $item.FullName) -Force -ErrorAction SilentlyContinue
+                if ($null -eq $item) { continue }
+            }
             if ($item.PSIsContainer) {
                 # OneDrive Files On-Demand directories are reparse points with no LinkType.
                 # Skip actual junctions and symbolic links so they cannot escape the source tree.
@@ -2165,6 +2300,7 @@ function Invoke-CloudScan {
         if ($null -ne $previous -and $previous.Signature -eq $signature -and
             ((-not $Backfill -and -not $targeted) -or -not [string]::IsNullOrWhiteSpace([string]$previous.ETag))) { continue }
         try {
+            Assert-CloudLocalNameStorable -RelativePath $relative
             $remote = Get-RemoteItem -DriveId ([string]$Config.DriveId) -RelativePath $relative
             if ($null -ne $remote -and $null -eq $remote.file) { throw 'Cloud path is a folder.' }
             if ($targeted -and $null -eq $previous -and $null -ne $remote) {
