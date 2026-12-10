@@ -407,14 +407,16 @@ function Disable-OneDriveMonitorLegacyAutoUpdate {
     # A monitor before 1.8.0 keeps no record of a failed update and checks again at every start, so
     # after a rollback to it the same install would run again at once, and again. Turns its automatic
     # updates off (config.json AutoUpdateEnabled, with AutoUpdateOffReason) and logs why. The dashboard,
-    # or the next successful install, turns them back on.
+    # or the next successful install, turns them back on. Updates already off with a reason were turned
+    # off here before; the reason is replaced by this one. Returns $true when updates are off for this reason.
     param([Parameter(Mandatory = $true)][string]$InstallPath, [string]$Version, [string]$Reason)
     $parsed = $null
-    if (-not [Version]::TryParse($Version, [ref]$parsed) -or $parsed -ge [Version]'1.8.0') { return }
+    if (-not [Version]::TryParse($Version, [ref]$parsed) -or $parsed -ge [Version]'1.8.0') { return $false }
     $path = Join-Path $InstallPath 'config.json'
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
     $config = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
-    if ($null -ne $config.AutoUpdateEnabled -and -not [bool]$config.AutoUpdateEnabled) { return }
+    # Turned off by a person: left as it is.
+    if ($null -ne $config.AutoUpdateEnabled -and -not [bool]$config.AutoUpdateEnabled -and [string]::IsNullOrWhiteSpace([string]$config.AutoUpdateOffReason)) { return $false }
     $config | Add-Member -NotePropertyName AutoUpdateEnabled -NotePropertyValue $false -Force
     $config | Add-Member -NotePropertyName AutoUpdateOffReason -NotePropertyValue ('{0:u} {1}' -f [DateTime]::UtcNow, $Reason) -Force
     $temporary = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
@@ -425,6 +427,114 @@ function Disable-OneDriveMonitorLegacyAutoUpdate {
     finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
     $line = '{0} WARN installer: automatic updates turned off: {1}. Version {2} would retry the update at every monitor start; turn automatic updates back on from the dashboard once the cause is fixed.' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Reason, $Version
     try { Add-Content -LiteralPath (Join-Path $InstallPath 'monitor.log') -Value $line -Encoding UTF8 } catch { }
+    return $true
+}
+
+function Enter-OneDriveMonitorInstallLock {
+    # One install, repair or rollback at a time for this user: two at once stop, copy and restore over
+    # each other and leave a mixed install. Returns the held mutex, or $null when another one holds it.
+    # The same thread takes it again without waiting (an updater that runs setup, which runs the installer).
+    [CmdletBinding()]
+    param([string]$Name = ('Local\OneDriveSyncMonitorInstall-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value), [int]$WaitSeconds = 0)
+    $mutex = [Threading.Mutex]::new($false, $Name)
+    $held = $false
+    # Abandoned: the installer that held it died; the journal it left is repaired under this lock.
+    try { $held = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds)) } catch [Threading.AbandonedMutexException] { $held = $true }
+    if ($held) { return $mutex }
+    $mutex.Dispose()
+    return $null
+}
+
+function Exit-OneDriveMonitorInstallLock {
+    param($Lock)
+    if ($null -eq $Lock) { return }
+    try { $Lock.ReleaseMutex() } catch { }
+    $Lock.Dispose()
+}
+
+function Test-OneDriveMonitorUpdateStage {
+    # True when a package runs from an update staging folder of this install,
+    # <install>\.OneDriveSyncMonitor-update-<32 hex>\extracted: every updater, 1.7.x included, runs the
+    # release from there, and a person never does. Updaters before 1.8.0 do not pass -FromUpdater.
+    param([string]$PackageRoot, [string]$InstallPath)
+    try {
+        $package = [IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
+        $stage = Split-Path -Parent $package
+        return ((Split-Path -Leaf $package) -eq 'extracted' -and (Split-Path -Leaf $stage) -cmatch '^\.OneDriveSyncMonitor-update-[0-9a-f]{32}$' -and
+            (Split-Path -Parent $stage) -ieq [IO.Path]::GetFullPath($InstallPath).TrimEnd('\'))
+    }
+    catch { return $false }
+}
+
+function Send-OneDriveMonitorUpdateFailureAlert {
+    # A monitor before 1.8.0 started an update that failed: it keeps no record of the failure and sends no
+    # alert, and its automatic updates are now off, so a person is told once, by webhook. Sent with the
+    # alert code of the release being installed (its OneDriveSyncMonitor.ps1, loaded only) and the
+    # installed config.json (webhook, computer name, IT email). In its own process: it never throws, never
+    # holds up a rollback (call it after one) and is stopped after TimeoutSeconds. Returns $true when sent.
+    param([string]$InstallPath, [string]$PackageRoot, [string]$TargetVersion, [string]$Outcome, [string]$Reason, [int]$TimeoutSeconds = 30)
+    $sent = $false
+    try {
+        $root = [IO.Path]::GetFullPath($InstallPath).TrimEnd('\')
+        $monitor = Join-Path $PackageRoot 'OneDriveSyncMonitor.ps1'
+        if (-not (Test-Path -LiteralPath $monitor -PathType Leaf) -or -not (Test-Path -LiteralPath (Join-Path $root 'config.json') -PathType Leaf)) { return $false }
+        $quote = { param([string]$Text) "'" + $Text.Replace("'", "''") + "'" }
+        $lines = @(
+            ('The update to {0} failed; {1}.' -f $TargetVersion, $Outcome),
+            'Automatic updates are now off, so this version will not try the update again on its own.',
+            ('Reason: {0}' -f $Reason),
+            'Fix the cause, then run setup again or turn automatic updates back on from the dashboard.')
+        $script = @'
+$ErrorActionPreference = 'Stop'
+try {
+    . __MONITOR__ -LoadFunctionsOnly -ConfigPath __CONFIG__ -LogPath __LOG__ -StatePath __STATE__ -CloudStatePath __CLOUD__
+    $config = Get-MonitorConfig
+    $computer = if ([string]::IsNullOrWhiteSpace([string]$config.ComputerName)) { $env:COMPUTERNAME } else { [string]$config.ComputerName }
+    $lines = @(__LINES__)
+    $result = [pscustomobject]@{ Status = 'Failed'; Subject = __SUBJECT__; Lines = $lines
+        TimestampUtc = [DateTime]::UtcNow.ToString('o'); TimestampLocal = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz')
+        Computer = $computer; Text = ('UPDATE FAILED | OneDrive monitor | ' + $computer + ' | ' + ($lines -join ' ')); Issues = @(); Accounts = @() }
+    if (Send-WebhookAlert -Url ([string]$config.WebhookUrl) -Result $result -Reason 'Automatic update failed' -SendItEmail ([bool]$config.NotifyItEmailEnabled)) { exit 0 }
+}
+catch { }
+exit 1
+'@
+        $script = $script.Replace('__MONITOR__', (& $quote $monitor)).Replace('__CONFIG__', (& $quote (Join-Path $root 'config.json'))).
+            Replace('__LOG__', (& $quote (Join-Path $root 'monitor.log'))).Replace('__STATE__', (& $quote (Join-Path $root 'state.json'))).
+            Replace('__CLOUD__', (& $quote (Join-Path $root 'cloud-backup-state.json'))).
+            Replace('__SUBJECT__', (& $quote ('OneDrive Sync Monitor update to {0} failed' -f $TargetVersion))).
+            Replace('__LINES__', (@($lines | ForEach-Object { & $quote $_ }) -join ', '))
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+        $info = [Diagnostics.ProcessStartInfo]::new($powershell, ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $encoded))
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            if ($process.WaitForExit($TimeoutSeconds * 1000)) { $sent = $process.ExitCode -eq 0 }
+            else { try { $process.Kill() } catch { } }
+        }
+        finally { $process.Dispose() }
+    }
+    catch { $sent = $false }
+    $line = '{0} INFO installer: update failure alert {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($sent) { 'sent' } else { 'not sent (no webhook, or it failed; see the webhook line)' })
+    try { if ($InstallPath) { Add-Content -LiteralPath (Join-Path $InstallPath 'monitor.log') -Value $line -Encoding UTF8 } } catch { }
+    return $sent
+}
+
+function Stop-OneDriveMonitorLegacyUpdateRetry {
+    # An updater started this release and it failed before its backup, so nothing was changed. A monitor
+    # before 1.8.0 would start the same update again at every start: its automatic updates go off and a
+    # person is told once. Never throws.
+    param([string]$InstallPath, [string]$PackageRoot, [string]$TargetVersion, [string]$Reason)
+    $installed = ''
+    try { $installed = [string]([IO.File]::ReadAllText((Join-Path $InstallPath 'version.json')) | ConvertFrom-Json).version } catch { }
+    $turnedOff = $false
+    try { $turnedOff = Disable-OneDriveMonitorLegacyAutoUpdate -InstallPath $InstallPath -Version $installed -Reason ("the update to $TargetVersion failed: " + $Reason) }
+    catch { Write-Warning "Automatic updates could not be turned off: $($_.Exception.Message)" }
+    if ($turnedOff) {
+        $null = Send-OneDriveMonitorUpdateFailureAlert -InstallPath $InstallPath -PackageRoot $PackageRoot -TargetVersion $TargetVersion -Outcome "version $installed still runs, nothing was changed" -Reason $Reason
+    }
 }
 
 function Read-OneDriveMonitorLog {
