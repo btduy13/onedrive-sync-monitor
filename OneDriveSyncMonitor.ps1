@@ -24,7 +24,11 @@ if (Test-Path -LiteralPath $versionFile) {
     try { $script:MonitorVersion = [string](Get-Content -LiteralPath $versionFile -Raw | ConvertFrom-Json).version } catch { }
 }
 $script:DefaultRepository = 'btduy13/onedrive-sync-monitor'
-$script:LastUpdateCheckUtc = [DateTime]::MinValue
+# The update check at monitor start; cleared once it is decided (a Deferred check stays pending).
+$script:UpdateStartPending = $true
+# The last config.json that could be read, kept so a torn file never falls back to defaults.
+$script:LastGoodConfig = $null
+$script:ConfigReadError = ''
 
 if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path $env:LOCALAPPDATA 'OneDriveSyncMonitor\monitor.log'
@@ -39,6 +43,9 @@ if ($IntervalSeconds -lt 15) { $IntervalSeconds = 15 }
 if ($StallMinutes -lt 1) { $StallMinutes = 1 }
 if ($ReminderMinutes -lt 0) { $ReminderMinutes = 0 }
 if ($DiagnosticsStaleMinutes -lt 5) { $DiagnosticsStaleMinutes = 5 }
+$script:LibrariesRoot = Join-Path (Split-Path -Parent $CloudStatePath) 'libraries'
+$script:UpdateStatusPath = Join-Path (Split-Path -Parent $ConfigPath) 'update-status.json'
+$script:UpdateRequestPath = Join-Path (Split-Path -Parent $ConfigPath) 'update.request'
 
 function Ensure-ParentDirectory {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -62,14 +69,35 @@ function Read-MonitorJsonFile {
     }
 }
 
+function Read-MonitorJsonOrNull {
+    # A missing file is normal; an unreadable one is logged and treated as missing.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { return Read-MonitorJsonFile -Path $Path }
+    catch { Write-MonitorLog "WARN $Path could not be read: $($_.Exception.Message)"; return $null }
+}
+
+function Save-MonitorJson {
+    # Temp file, then replace: a reader never sees a half-written file.
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Value)
+    Ensure-ParentDirectory -Path $Path
+    $temp = $Path + '.tmp'
+    [IO.File]::WriteAllText($temp, ($Value | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
+    else { [IO.File]::Move($temp, $Path) }
+}
+
 # Supervisor states that are normal work, not a problem. Stalls are caught by the
-# CheckedUtc age check and by Library.StuckFile instead.
+# CheckedUtc age check, by Library.StuckFile, and after an hour of Retrying or Pending
+# without progress by Get-LibraryHealthWatch.
 $script:HealthyLibraryStatuses = @('Monitoring', 'Scanning', 'InProgress', 'Pending', 'Retrying', 'WriteVerified')
 
 function Write-MonitorLog {
     param([Parameter(Mandatory = $true)][string]$Message)
     try {
         Ensure-ParentDirectory -Path $LogPath
+        $log = Get-Item -LiteralPath $LogPath -ErrorAction SilentlyContinue
+        if ($log -and $log.Length -ge 5MB) { Move-Item -LiteralPath $LogPath -Destination ($LogPath + '.1') -Force }
         $line = '{0} {1}' -f ([DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss')), $Message
         Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
     }
@@ -109,13 +137,17 @@ function Get-MonitorConfig {
         SafeRecoveryEnabled     = $true
         StallRestartEnabled     = $false
         StallRestartMinutes     = 30
-        UpdateCheckHours        = 24
+        UpdateTime              = '04:15'
+        ForcedSyncEnabled       = $true
+        ForcedSyncTime          = '05:00'
+        ForcedSyncTimeZone      = 'SE Asia Standard Time'
         Repository              = $script:DefaultRepository
     }
 
+    $script:ConfigReadError = ''
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
-            $raw = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+            $raw = Read-MonitorJsonFile -Path $ConfigPath
             if ($null -ne $raw.DiagnosticsStaleMinutes) { $config.DiagnosticsStaleMinutes = [int]$raw.DiagnosticsStaleMinutes }
             if ($null -ne $raw.StallMinutes) { $config.StallMinutes = [int]$raw.StallMinutes }
             if ($null -ne $raw.ReminderMinutes) { $config.ReminderMinutes = [int]$raw.ReminderMinutes }
@@ -125,7 +157,11 @@ function Get-MonitorConfig {
             if ($null -ne $raw.SafeRecoveryEnabled) { $config.SafeRecoveryEnabled = [bool]$raw.SafeRecoveryEnabled }
             if ($null -ne $raw.StallRestartEnabled) { $config.StallRestartEnabled = [bool]$raw.StallRestartEnabled }
             if ($null -ne $raw.StallRestartMinutes) { $config.StallRestartMinutes = [Math]::Min(240, [Math]::Max(15, [int]$raw.StallRestartMinutes)) }
-            if ($null -ne $raw.UpdateCheckHours) { $config.UpdateCheckHours = [int]$raw.UpdateCheckHours }
+            foreach ($name in @('UpdateTime', 'ForcedSyncTime')) {
+                if ([string]$raw.$name -match '^([01]\d|2[0-3]):[0-5]\d$') { $config[$name] = [string]$raw.$name }
+            }
+            if ($null -ne $raw.ForcedSyncEnabled) { $config.ForcedSyncEnabled = [bool]$raw.ForcedSyncEnabled }
+            if (-not [string]::IsNullOrWhiteSpace([string]$raw.ForcedSyncTimeZone)) { $config.ForcedSyncTimeZone = [string]$raw.ForcedSyncTimeZone }
             if ($null -ne $raw.Repository) { $config.Repository = [string]$raw.Repository }
             if (-not [string]::IsNullOrWhiteSpace([string]$raw.WebhookUrl)) {
                 $config.WebhookUrl = [string]$raw.WebhookUrl
@@ -135,17 +171,21 @@ function Get-MonitorConfig {
             }
         }
         catch {
-            # A torn or hand-edited config must not halt monitoring, alerts and recovery:
-            # continue with defaults (and any values parsed before the fault).
-            Write-MonitorLog "WARN config could not be read; using defaults: $($_.Exception.Message)"
+            # A torn or hand-edited config must not empty the webhook or turn auto-update back on:
+            # keep the last good settings (none yet: defaults with auto-update off) and raise
+            # Alert.ConfigUnreadable through the check.
+            $script:ConfigReadError = $_.Exception.Message
+            Write-MonitorLog "ERROR config could not be read; keeping the last good settings: $script:ConfigReadError"
+            if ($script:LastGoodConfig) { $config = [ordered]@{} + $script:LastGoodConfig }
+            else { $config.AutoUpdateEnabled = $false }
         }
     }
 
+    if (-not $script:ConfigReadError) { $script:LastGoodConfig = [ordered]@{} + $config }
     if (-not [string]::IsNullOrWhiteSpace($WebhookUrl)) { $config.WebhookUrl = $WebhookUrl }
     if ($config.StallMinutes -lt 1) { $config.StallMinutes = 1 }
     if ($config.ReminderMinutes -lt 0) { $config.ReminderMinutes = 0 }
     if ($config.DiagnosticsStaleMinutes -lt 5) { $config.DiagnosticsStaleMinutes = 5 }
-    if ($config.UpdateCheckHours -lt 1) { $config.UpdateCheckHours = 24 }
     return $config
 }
 
@@ -238,10 +278,6 @@ function Get-LatestReleaseInfo {
     $uri = "https://api.github.com/repos/$Repository/releases/latest"
     $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = "$script:MonitorName/$script:MonitorVersion" }
     return Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 15
-}
-
-function Set-UpdateAttemptTime {
-    $script:LastUpdateCheckUtc = [DateTime]::UtcNow
 }
 
 function Test-CertificateBackupConfigured {
@@ -341,34 +377,55 @@ function Start-ReleaseUpdate {
     return $true
 }
 
+function Save-UpdateStatus {
+    # update-status.json holds the latest update decision. AttemptUtc and TargetVersion change only
+    # when an install is attempted, so a later UpToDate or Deferred record keeps the back-off facts.
+    param($Prior, [Parameter(Mandatory = $true)][hashtable]$Change)
+    $record = [ordered]@{ CheckedUtc = ''; AttemptUtc = ''; Trigger = ''; CurrentVersion = ''; TargetVersion = ''; Result = ''; Detail = '' }
+    if ($Prior) { foreach ($name in @($record.Keys)) { if ($null -ne $Prior.$name) { $record[$name] = [string]$Prior.$name } } }
+    $record.CurrentVersion = $script:MonitorVersion
+    foreach ($name in $Change.Keys) { $record[$name] = $Change[$name] }
+    Save-MonitorJson -Path $script:UpdateStatusPath -Value $record
+    return [pscustomobject]$record
+}
+
 function Invoke-LatestReleaseUpdate {
-    param([Parameter(Mandatory = $true)]$Config, [string]$GhPath = '')
+    param([Parameter(Mandatory = $true)]$Config, [string]$GhPath = '', [Parameter(Mandatory = $true)][string]$Trigger,
+        $Status, [DateTime]$NowUtc = [DateTime]::UtcNow, [hashtable]$Attempt = @{})
     Write-MonitorLog "INFO update check via $(if ($GhPath) { 'gh' } else { 'https' })"
     $release = Get-LatestReleaseInfo -Repository ([string]$Config.Repository) -GhPath $GhPath
     $releaseVersion = ConvertTo-MonitorVersion -Tag ([string]$release.tag_name)
     $currentVersion = ConvertTo-MonitorVersion -Tag $script:MonitorVersion
     if ($null -eq $releaseVersion -or $null -eq $currentVersion) {
-        Write-MonitorLog "WARN update skipped: invalid version (current=$script:MonitorVersion, latest=$($release.tag_name))"
-        return $false
+        throw "invalid version (current=$script:MonitorVersion, latest=$($release.tag_name))"
     }
+    $checked = @{ CheckedUtc = $NowUtc.ToString('o'); Trigger = $Trigger }
     if ($releaseVersion -le $currentVersion) {
         Write-MonitorLog "INFO update check: current=$script:MonitorVersion, latest=$($release.tag_name), no update"
+        Save-UpdateStatus $Status ($checked + @{ Result = 'UpToDate'; Detail = "Version $script:MonitorVersion is the latest release." }) | Out-Null
         return $false
     }
+    $target = [string]$releaseVersion
+    $lastAttempt = ConvertTo-MonitorUtcDateTime $Status.AttemptUtc
+    # An attempt that worked would be running now, so an earlier attempt at this target failed.
+    if ($Trigger -ne 'Manual' -and [string]$Status.TargetVersion -eq $target -and $null -ne $lastAttempt -and ($NowUtc - $lastAttempt).TotalHours -lt 6) {
+        $detail = 'The update to {0} failed at {1:u}; it is retried automatically after {2:u}.' -f $target, $lastAttempt, $lastAttempt.AddHours(6)
+        Write-MonitorLog "INFO update not retried: $detail"
+        Save-UpdateStatus $Status ($checked + @{ Result = 'Failed'; Detail = $detail }) | Out-Null
+        return $false
+    }
+    $Attempt.Target = $target
     $variant = if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'libraries\status.json') -PathType Leaf) { 'MultiLibrary' } else { 'Standard' }
+    Save-UpdateStatus $Status ($checked + @{ AttemptUtc = $NowUtc.ToString('o'); TargetVersion = $target; Result = 'Updating'; Detail = "Installing $target." }) | Out-Null
     return Start-ReleaseUpdate -Release $release -Repository ([string]$Config.Repository) -ReleaseVersion $releaseVersion -PackageVariant $variant -GhPath $GhPath
 }
 
 function Invoke-SelfUpdateCheck {
-    param([Parameter(Mandatory = $true)]$Config)
-    if (-not $Config.AutoUpdateEnabled -or [string]::IsNullOrWhiteSpace([string]$Config.Repository)) { return $false }
-    $elapsedHours = ([DateTime]::UtcNow - $script:LastUpdateCheckUtc).TotalHours
-    if ($script:LastUpdateCheckUtc -ne [DateTime]::MinValue -and $elapsedHours -lt $Config.UpdateCheckHours) { return $false }
-    Set-UpdateAttemptTime
-    if (Test-CertificateBackupConfigured -MonitorConfigPath $ConfigPath) {
-        Write-MonitorLog 'WARN automatic code updates are disabled while certificate backup is configured; install only an IT-verified release.'
-        return $false
-    }
+    # One check through gh, then https. Returns $true when the updater was started (the monitor then exits).
+    param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)][ValidateSet('Start', 'Schedule', 'Manual')][string]$Trigger,
+        $Status, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    $attempt = @{ Target = '' }
+    $channel = @{ Config = $Config; Trigger = $Trigger; Status = $Status; NowUtc = $NowUtc; Attempt = $attempt }
     try {
         # gh gives an authenticated channel (no anonymous rate limit, works for a private repository).
         # Any gh problem falls back to the anonymous https path in this same check.
@@ -380,15 +437,103 @@ function Invoke-SelfUpdateCheck {
             Write-MonitorLog "$level update via gh unavailable; using https: $($_.Exception.Message)"
         }
         if ($ghPath) {
-            try { return Invoke-LatestReleaseUpdate -Config $Config -GhPath $ghPath }
+            try { return Invoke-LatestReleaseUpdate @channel -GhPath $ghPath }
             catch { Write-MonitorLog "WARN update via gh failed; using https: $($_.Exception.Message)" }
         }
-        return Invoke-LatestReleaseUpdate -Config $Config
+        return Invoke-LatestReleaseUpdate @channel
     }
     catch {
         Write-MonitorLog "WARN update check failed: $($_.Exception.Message)"
+        $failed = @{ CheckedUtc = $NowUtc.ToString('o'); Trigger = $Trigger; Result = 'Failed'; Detail = $_.Exception.Message }
+        if ($attempt.Target) { $failed += @{ AttemptUtc = $NowUtc.ToString('o'); TargetVersion = $attempt.Target } }
+        Save-UpdateStatus $Status $failed | Out-Null
         return $false
     }
+}
+
+function Get-DailySlot {
+    # Today's HH:mm in the forced-sync time zone, as UTC, with its run id (yyyyMMdd-HHmm local time).
+    param([DateTime]$NowUtc, [string]$Time, [string]$TimeZoneId)
+    try { $zone = [TimeZoneInfo]::FindSystemTimeZoneById($TimeZoneId) }
+    catch { $zone = [TimeZoneInfo]::CreateCustomTimeZone('UTC+07', [TimeSpan]::FromHours(7), 'UTC+07', 'UTC+07') }
+    $local = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::SpecifyKind($NowUtc, 'Utc'), $zone)
+    $slot = [DateTime]::SpecifyKind($local.Date, 'Unspecified') + [TimeSpan]::ParseExact($Time, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture)
+    return [pscustomobject]@{
+        Utc = [TimeZoneInfo]::ConvertTimeToUtc($slot, $zone)
+        Id  = $slot.ToString('yyyyMMdd-HHmm', [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+
+function Read-ForcedSyncRecord {
+    param([string]$LibrariesRoot = $script:LibrariesRoot)
+    return Read-MonitorJsonOrNull -Path (Join-Path $LibrariesRoot 'forced-sync.json')
+}
+
+function Test-ForcedSyncActive {
+    # A forced sync that is really running: Running, heartbeat under 5 minutes old, deadline ahead.
+    param($Record, [DateTime]$NowUtc)
+    if ([string]$Record.Status -ne 'Running') { return $false }
+    $heartbeat = ConvertTo-MonitorUtcDateTime $Record.HeartbeatUtc
+    $deadline = ConvertTo-MonitorUtcDateTime $Record.DeadlineUtc
+    return ($null -ne $heartbeat -and ($NowUtc - $heartbeat).TotalMinutes -lt 5 -and $null -ne $deadline -and $deadline -gt $NowUtc)
+}
+
+function Invoke-UpdatePolicy {
+    # When to check for an update: once at monitor start, daily at UpdateTime, and whenever
+    # update.request appears. Every decision is recorded in update-status.json.
+    # Returns $true when the updater was started (the monitor then exits).
+    param([Parameter(Mandatory = $true)]$Config, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    $status = Read-MonitorJsonOrNull -Path $script:UpdateStatusPath
+    if ([string]$status.Result -eq 'Updating') {
+        $attemptUtc = ConvertTo-MonitorUtcDateTime $status.AttemptUtc
+        $age = if ($null -ne $attemptUtc) { ($NowUtc - $attemptUtc).TotalMinutes } else { [double]::MaxValue }
+        # The updater is still verifying the new monitor; it writes the final result.
+        if ($age -lt 10) { $script:UpdateStartPending = $false }
+        if ($age -le 15) { return $false }
+        if ([string]$status.TargetVersion -eq [string](ConvertTo-MonitorVersion $script:MonitorVersion)) {
+            $status = Save-UpdateStatus $status @{ Result = 'UpToDate'; Detail = "Version $script:MonitorVersion is running." }
+        }
+        else {
+            $status = Save-UpdateStatus $status @{ Result = 'Failed'; Detail = "The update to $($status.TargetVersion) did not finish; version $script:MonitorVersion is still running." }
+            Write-MonitorLog "WARN $($status.Detail)"
+        }
+    }
+
+    $certificate = Test-CertificateBackupConfigured -MonitorConfigPath $ConfigPath
+    $automatic = [bool]$Config.AutoUpdateEnabled -and -not $certificate -and -not [string]::IsNullOrWhiteSpace([string]$Config.Repository)
+    if (-not $automatic -and $script:UpdateStartPending) {
+        if ($certificate -and $Config.AutoUpdateEnabled) { Write-MonitorLog 'WARN automatic code updates are disabled while certificate backup is configured; install only an IT-verified release.' }
+        $script:UpdateStartPending = $false
+    }
+    $trigger = ''
+    if (Test-Path -LiteralPath $script:UpdateRequestPath -PathType Leaf) { $trigger = 'Manual' }
+    elseif ($script:UpdateStartPending) { $trigger = 'Start' }
+    elseif ($automatic) {
+        $slot = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.UpdateTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc
+        $checked = ConvertTo-MonitorUtcDateTime $status.CheckedUtc
+        # A check after today's slot uses it up, unless it was this slot's check deferred by a forced sync.
+        $slotUsed = $null -ne $checked -and $checked -ge $slot -and -not ($status.Result -eq 'Deferred' -and $status.Trigger -eq 'Schedule')
+        if ($NowUtc -ge $slot -and -not $slotUsed) { $trigger = 'Schedule' }
+    }
+    if (-not $trigger) { return $false }
+
+    $decided = @{ CheckedUtc = $NowUtc.ToString('o'); Trigger = $trigger }
+    if (Test-ForcedSyncActive -Record (Read-ForcedSyncRecord) -NowUtc $NowUtc) {
+        Write-MonitorLog "INFO update check ($trigger) deferred: a forced sync is running."
+        Save-UpdateStatus $status ($decided + @{ Result = 'Deferred'; Detail = 'A forced sync is running; the update check waits until it finishes.' }) | Out-Null
+        return $false
+    }
+    if ($trigger -eq 'Manual') { Remove-Item -LiteralPath $script:UpdateRequestPath -Force -ErrorAction SilentlyContinue }
+    if ($trigger -eq 'Start') { $script:UpdateStartPending = $false }
+    $refusal = if ($certificate) { 'Updates are off while certificate backup is configured; install an IT-verified release by hand.' }
+        elseif ([string]::IsNullOrWhiteSpace([string]$Config.Repository)) { 'No GitHub repository is configured.' }
+    if ($refusal) {
+        Write-MonitorLog "WARN update request refused: $refusal"
+        Save-UpdateStatus $status ($decided + @{ Result = 'Failed'; Detail = $refusal }) | Out-Null
+        return $false
+    }
+    Write-MonitorLog "INFO update check ($trigger)"
+    return Invoke-SelfUpdateCheck -Config $Config -Trigger $trigger -Status $status -NowUtc $NowUtc
 }
 
 function Read-KeyValueLog {
@@ -694,23 +839,13 @@ function Get-IssueFingerprint {
 }
 
 function Read-MonitorState {
-    if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
-    try {
-        return Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-    }
-    catch {
-        Write-MonitorLog "WARN state file could not be read: $($_.Exception.Message)"
-        return $null
-    }
+    return Read-MonitorJsonOrNull -Path $StatePath
 }
 
 function Write-MonitorState {
     param([Parameter(Mandatory = $true)]$State)
     try {
-        Ensure-ParentDirectory -Path $StatePath
-        $tempPath = "$StatePath.tmp"
-        $State | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $tempPath -Encoding UTF8
-        Move-Item -LiteralPath $tempPath -Destination $StatePath -Force
+        Save-MonitorJson -Path $StatePath -Value $State
     }
     catch {
         Write-MonitorLog "WARN state file could not be saved: $($_.Exception.Message)"
@@ -748,18 +883,19 @@ function Get-AlertIssueText {
 
 function New-AlertCard {
     param([Parameter(Mandatory = $true)]$Result, [string]$Reason)
-    $emoji = @{ Critical = 0x1F534; Warning = 0x1F7E0; Healthy = 0x1F7E2; Test = 0x1F9EA }
-    $style = @{ Critical = 'attention'; Warning = 'warning'; Healthy = 'good'; Test = 'emphasis' }
+    $emoji = @{ Critical = 0x1F534; Warning = 0x1F7E0; Healthy = 0x1F7E2; Test = 0x1F9EA; Completed = 0x1F7E2; Incomplete = 0x1F7E0; Failed = 0x1F534 }
+    $style = @{ Critical = 'attention'; Warning = 'warning'; Healthy = 'good'; Test = 'emphasis'; Completed = 'good'; Incomplete = 'warning'; Failed = 'attention' }
     $status = [string]$Result.Status
     $icon = if ($emoji.ContainsKey($status)) { [char]::ConvertFromUtf32($emoji[$status]) + ' ' } else { '' }
-    $headline = switch ($status) {
+    $headline = if ($Result.PSObject.Properties['Subject']) { [string]$Result.Subject } else { switch ($status) {
         'Critical' { 'OneDrive sync needs attention now' }
         'Warning'  { 'OneDrive sync warning' }
         'Healthy'  { 'OneDrive sync has recovered' }
         'Test'     { 'Test alert - no action needed' }
         default    { "OneDrive sync: $status" }
-    }
+    } }
     $reasonText = switch ($Reason) {
+        'forced-sync'   { 'Daily forced sync report' }
         'initial'       { 'First check after start' }
         'state-changed' { 'New or changed problem' }
         'reminder'      { 'Reminder - still unresolved' }
@@ -787,6 +923,9 @@ function New-AlertCard {
     )
     if ($issues.Count) { $facts += [ordered]@{ title = 'Problems'; value = ('{0} critical, {1} warning(s)' -f $critical.Count, $warning.Count) } }
     [void]$body.Add([ordered]@{ type = 'FactSet'; facts = $facts; spacing = 'Medium' })
+    if ($Result.PSObject.Properties['Lines']) {
+        foreach ($line in @($Result.Lines)) { [void]$body.Add([ordered]@{ type = 'TextBlock'; text = [string]$line; wrap = $true; spacing = 'Small' }) }
+    }
 
     $shown = 0; $limit = 12
     foreach ($group in @(@{ Name = 'Critical'; Items = $critical; Color = 'Attention' }, @{ Name = 'Warning'; Items = $warning; Color = 'Warning' })) {
@@ -838,6 +977,7 @@ function Send-WebhookAlert {
         )
         monitor      = $script:MonitorName
         status       = $Result.Status
+        subject      = $(if ($Result.PSObject.Properties['Subject']) { [string]$Result.Subject } else { '' })
         reason       = $Reason
         timestampUtc = $Result.TimestampUtc
         timestampLocal = $Result.TimestampLocal
@@ -874,10 +1014,186 @@ function Send-WebhookAlert {
     }
 }
 
+function Test-MultiLibraryConfigured {
+    # From the install state, not the Run entry: a removed Run entry must not hide a dead supervisor.
+    param([string]$LibrariesRoot = $script:LibrariesRoot)
+    return (Test-Path -LiteralPath $LibrariesRoot -PathType Container)
+}
+
+function Get-SupervisorPause {
+    # supervisor.stop says who paused sync: "interactive <pid> <utc>" (a helper doing one action) or
+    # "operator <utc>". Any other content, or none, is an operator pause dated by the file.
+    param([string]$LibrariesRoot = $script:LibrariesRoot)
+    $path = Join-Path $LibrariesRoot 'supervisor.stop'
+    $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $file) { return $null }
+    $text = ''
+    try { $text = [IO.File]::ReadAllText($path).Trim() } catch { }
+    $pause = [pscustomobject]@{ Kind = 'operator'; ProcessId = 0; SinceUtc = $file.LastWriteTimeUtc }
+    if ($text -match '^interactive\s+(\d+)\s+(\S+)$') { $pause.Kind = 'interactive'; $pause.ProcessId = [int]$Matches[1]; $since = $Matches[2] }
+    elseif ($text -match '^operator\s+(\S+)$') { $since = $Matches[1] }
+    else { $since = $null }
+    $parsed = ConvertTo-MonitorUtcDateTime $since
+    if ($null -ne $parsed) { $pause.SinceUtc = $parsed }
+    return $pause
+}
+
+function Test-SupervisorAlive {
+    # Alive when its cycle status or its forced-sync heartbeat is under 15 minutes old.
+    param($CheckedUtc, $HeartbeatUtc, [DateTime]$NowUtc)
+    foreach ($value in @($CheckedUtc, $HeartbeatUtc)) {
+        $time = ConvertTo-MonitorUtcDateTime $value
+        if ($null -ne $time -and ($NowUtc - $time).TotalMinutes -lt 15) { return $true }
+    }
+    return $false
+}
+
+function Get-RecentSupervisorRestarts {
+    # Restarts the monitor made in the last hour, from supervisor-recovery.json.
+    param($Record, [DateTime]$NowUtc)
+    return @(@($Record.Restarts) | ForEach-Object { ConvertTo-MonitorUtcDateTime $_ } |
+        Where-Object { $null -ne $_ -and ($NowUtc - $_).TotalMinutes -lt 60 })
+}
+
+function Get-SupervisorCrashLoopIssue {
+    # Each restarted supervisor publishes a fresh status, so only the restart count shows a crash loop.
+    param([string]$LibrariesRoot = $script:LibrariesRoot, [DateTime]$NowUtc)
+    $restarts = @(Get-RecentSupervisorRestarts -Record (Read-MonitorJsonOrNull -Path (Join-Path $LibrariesRoot 'supervisor-recovery.json')) -NowUtc $NowUtc)
+    if ($restarts.Count -lt 3) { return $null }
+    $lastError = 'supervisor-error.log has no entry.'
+    try {
+        # Entries start with their UTC time ({0:u}) and are separated by a blank line.
+        $lines = @(Get-Content -LiteralPath (Join-Path $LibrariesRoot 'supervisor-error.log') -Tail 200 -Encoding UTF8 -ErrorAction Stop)
+        $entry = @($lines | Where-Object { $_ -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ ' }) | Select-Object -Last 1
+        if ($entry) { $lastError = [string]$entry }
+    } catch { }
+    return New-MonitorIssue -Code 'Library.SupervisorCrashLoop' -Severity Critical -Message ("The sync supervisor was restarted {0} times in the last hour. Last error: {1}" -f $restarts.Count, $lastError)
+}
+
+function Get-LibraryHealthWatch {
+    # Retrying, or Pending with no new transfer, is normal work for a while; an hour of it is a problem.
+    # Returns the per-library "unhealthy since" record kept in state.json, and the issues it raises.
+    param([array]$Libraries, $Prior, [DateTime]$NowUtc)
+    $watch = [ordered]@{}
+    $issues = @()
+    foreach ($library in @($Libraries | Where-Object { $_ -and [string]$_.Status -in @('Retrying', 'Pending') })) {
+        $status = [string]$library.Status
+        $key = if ($library.Id) { [string]$library.Id } else { [string]$library.Name }
+        $transfer = [string]$library.LastTransferUtc
+        $previous = if ($Prior -and $Prior.PSObject.Properties[$key]) { $Prior.PSObject.Properties[$key].Value } else { $null }
+        $since = $NowUtc
+        if ($previous -and [string]$previous.Status -eq $status -and ($status -eq 'Retrying' -or [string]$previous.LastTransferUtc -eq $transfer)) {
+            $priorSince = ConvertTo-MonitorUtcDateTime $previous.SinceUtc
+            if ($null -ne $priorSince) { $since = $priorSince }
+        }
+        $watch[$key] = [ordered]@{ Status = $status; SinceUtc = $since.ToString('o'); LastTransferUtc = $transfer }
+        $minutes = [int][Math]::Floor(($NowUtc - $since).TotalMinutes)
+        if ($minutes -ge 60) {
+            $message = if ($status -eq 'Retrying') { "Sync has been retrying failed transfers for $minutes minutes." } else { "Files have been pending for $minutes minutes with no transfer." }
+            $issues += New-MonitorIssue -Code ('Library.' + $status) -Severity Warning -Account ([string]$library.Name) -Message $message
+        }
+    }
+    return [pscustomobject]@{ Watch = $watch; Issues = $issues }
+}
+
+function Test-ForcedSyncWindow {
+    # OneDrive must be running from 10 minutes before the forced-sync time until that day's run has
+    # finished, and during any run.
+    param([Parameter(Mandatory = $true)]$Config, [DateTime]$NowUtc, [string]$LibrariesRoot = $script:LibrariesRoot)
+    if (-not (Test-MultiLibraryConfigured -LibrariesRoot $LibrariesRoot)) { return $false }
+    $record = Read-ForcedSyncRecord -LibrariesRoot $LibrariesRoot
+    if ([string]$record.Status -eq 'Running') { return $true }
+    if (-not $Config.ForcedSyncEnabled) { return $false }
+    $opens = (Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.ForcedSyncTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)).Utc.AddMinutes(-10)
+    if ($NowUtc -lt $opens) { return $false }
+    $started = ConvertTo-MonitorUtcDateTime $record.StartedUtc
+    return -not ($null -ne $started -and $started -ge $opens)
+}
+
+function Invoke-ForcedSyncReport {
+    # One report per finished forced-sync run (or per day when the operator paused sync at the
+    # forced-sync time), sent straight to the webhook. forced-sync-reported.json is written only
+    # after the send worked, so a failed send is retried next cycle.
+    param([Parameter(Mandatory = $true)]$Config, [DateTime]$NowUtc = [DateTime]::UtcNow, [string]$LibrariesRoot = $script:LibrariesRoot)
+    if (-not (Test-MultiLibraryConfigured -LibrariesRoot $LibrariesRoot)) { return }
+    $reportedPath = Join-Path $LibrariesRoot 'forced-sync-reported.json'
+    $reported = Read-MonitorJsonOrNull -Path $reportedPath
+    $record = Read-ForcedSyncRecord -LibrariesRoot $LibrariesRoot
+    $report = $null
+    $runId = [string]$record.RunId
+    if ($runId -and $runId -ne [string]$reported.RunId) {
+        if ([string]$record.Status -in @('Completed', 'Incomplete', 'Failed')) {
+            $report = @{ RunId = $runId; Status = [string]$record.Status; Summary = [string]$record.Summary; Libraries = @($record.Libraries) }
+        }
+        elseif ([string]$record.Status -eq 'Running') {
+            $heartbeat = ConvertTo-MonitorUtcDateTime $record.HeartbeatUtc
+            $deadline = ConvertTo-MonitorUtcDateTime $record.DeadlineUtc
+            if (($null -ne $heartbeat -and ($NowUtc - $heartbeat).TotalMinutes -gt 15) -or ($null -ne $deadline -and ($NowUtc - $deadline).TotalMinutes -gt 15)) {
+                $report = @{ RunId = $runId; Status = 'Failed'; Libraries = @($record.Libraries)
+                    Summary = "The supervisor stopped during the run (last stage: $($record.Stage))." }
+            }
+        }
+    }
+    if (-not $report -and $Config.ForcedSyncEnabled) {
+        $slot = Get-DailySlot -NowUtc $NowUtc -Time ([string]$Config.ForcedSyncTime) -TimeZoneId ([string]$Config.ForcedSyncTimeZone)
+        $pause = Get-SupervisorPause -LibrariesRoot $LibrariesRoot
+        $started = ConvertTo-MonitorUtcDateTime $record.StartedUtc
+        if ($NowUtc -ge $slot.Utc -and $pause -and $pause.Kind -eq 'operator' -and [string]$reported.PausedRunId -ne $slot.Id -and
+            -not ($null -ne $started -and $started -ge $slot.Utc)) {
+            $report = @{ RunId = $slot.Id; Status = 'Failed'; Summary = 'No forced sync ran: sync is paused.'; Libraries = @(); Paused = $true }
+        }
+    }
+    if (-not $report) { return }
+
+    $computer = if (-not [string]::IsNullOrWhiteSpace([string]$Config.ComputerName)) { [string]$Config.ComputerName } else { $env:COMPUTERNAME }
+    $subject = 'Forced sync {0}: {1} (run {2})' -f $report.Status, $computer, $report.RunId
+    $lines = @(foreach ($library in @($report.Libraries | Where-Object { $_ })) {
+        $numbers = @(foreach ($field in @('CloudChanges', 'LocalSwept', 'Pulled', 'Pushed', 'Verified', 'WaitingForOneDrive', 'Stuck', 'Review', 'Pending', 'Error')) {
+            $value = if ($field -eq 'Error') { [string]$library.Error } else { Get-ObjectLongValue -Object $library -Name $field }
+            if ($field -ne 'Error' -or $value) { '{0} {1}' -f $field, $value }
+        })
+        '{0} ({1}): {2}' -f $library.Name, $library.Status, ($numbers -join ', ')
+    })
+    $lines += 'Summary: ' + $report.Summary
+    $text = $subject + ' | ' + ($lines -join ' | ')
+    if ([string]::IsNullOrWhiteSpace([string]$Config.WebhookUrl)) {
+        Write-MonitorLog "INFO forced sync report (no webhook configured): $text"
+    }
+    else {
+        $result = [pscustomobject]@{
+            Status = $report.Status; Subject = $subject; Lines = $lines; Text = $text; Computer = $computer
+            TimestampUtc = $NowUtc.ToString('o'); TimestampLocal = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz'); Issues = @(); Accounts = @()
+        }
+        if (-not (Send-WebhookAlert -Url ([string]$Config.WebhookUrl) -Result $result -Reason 'forced-sync' -SendItEmail ([bool]$Config.NotifyItEmailEnabled))) { return }
+    }
+    $saved = [ordered]@{ RunId = [string]$reported.RunId; PausedRunId = [string]$reported.PausedRunId }
+    if ($report.Paused) { $saved.PausedRunId = $report.RunId } else { $saved.RunId = $report.RunId }
+    Save-MonitorJson -Path $reportedPath -Value $saved
+}
+
+function Invoke-PausedSyncRecovery {
+    # Resumes sync paused by a helper or dashboard process that has gone. Never resumes an operator pause.
+    param([string]$InstallPath = $PSScriptRoot, [string]$LibrariesRoot = $script:LibrariesRoot)
+    $pause = Get-SupervisorPause -LibrariesRoot $LibrariesRoot
+    if (-not $pause -or $pause.Kind -ne 'interactive') { return }
+    $owner = Get-Process -Id $pause.ProcessId -ErrorAction SilentlyContinue
+    # A process started after the pause only reuses the id.
+    try { if ($owner -and $owner.StartTime.ToUniversalTime() -le $pause.SinceUtc) { return } } catch { return }
+    $scriptPath = Join-Path $InstallPath 'MultiLibrarySync.ps1'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
+    Write-MonitorLog "RECOVERY sync was paused by process $($pause.ProcessId), which has exited; resuming sync."
+    $exe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Start-Process -FilePath $exe -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '" -Enable -DataRoot "' + $LibrariesRoot + '"') -WindowStyle Hidden -ErrorAction Stop | Out-Null
+}
+
 function Invoke-OneDriveCheck {
+    param([DateTime]$NowUtc = [DateTime]::UtcNow)
     $config = Get-MonitorConfig
     $state = Read-MonitorState
     $issues = @()
+    if ($script:ConfigReadError) {
+        $issues += New-MonitorIssue -Code 'Alert.ConfigUnreadable' -Severity Critical -Message "config.json cannot be read; the monitor keeps its last good settings: $script:ConfigReadError"
+    }
     $processes = @(Get-SessionOneDriveProcess)
     # Remember which OneDrive.exe this user runs, so a later start uses the same copy.
     $oneDriveExePath = @($processes | ForEach-Object { $_.Path } | Where-Object { $_ })[0]
@@ -923,13 +1239,33 @@ function Invoke-OneDriveCheck {
         }
     }
 
-    $multiRun = Get-ItemProperty -Path $cloudRunKey -Name 'OneDriveMultiLibrarySync' -ErrorAction SilentlyContinue
-    if ($null -ne $multiRun -and $multiRun.OneDriveMultiLibrarySync) {
+    $libraryWatch = [ordered]@{}
+    $multiConfigured = Test-MultiLibraryConfigured
+    if ($multiConfigured) {
         try {
-            $multiStatus = Read-MonitorJsonFile -Path (Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\status.json')
-            $lastMulti = ConvertTo-MonitorUtcDateTime $multiStatus.CheckedUtc
-            if ($null -eq $lastMulti -or ([DateTime]::UtcNow-$lastMulti).TotalMinutes -gt 15) { throw 'Multi-library supervisor has no recent completed cycle.' }
-            foreach ($library in @($multiStatus.Libraries)) {
+            $multiStatus = $null
+            $unavailable = 'Multi-library supervisor has no recent completed cycle.'
+            try { $multiStatus = Read-MonitorJsonFile -Path (Join-Path $script:LibrariesRoot 'status.json') }
+            catch { $unavailable = $_.Exception.Message }
+            $forcedRecord = Read-ForcedSyncRecord
+            $pause = Get-SupervisorPause
+            if ($pause) {
+                # A paused supervisor publishes nothing; only an operator pause that lasts is a problem.
+                $pausedMinutes = [int][Math]::Floor(($NowUtc - $pause.SinceUtc).TotalMinutes)
+                if ($pause.Kind -eq 'operator' -and $pausedMinutes -gt 60) {
+                    $issues += New-MonitorIssue -Code 'Library.Paused' -Severity Warning -Message "Sync has been paused by the operator for $pausedMinutes minutes."
+                }
+            }
+            elseif (-not (Test-SupervisorAlive -CheckedUtc $multiStatus.CheckedUtc -HeartbeatUtc $forcedRecord.HeartbeatUtc -NowUtc $NowUtc)) {
+                $issues += New-MonitorIssue -Code 'Library.SupervisorUnavailable' -Severity Warning -Message $unavailable
+            }
+            $libraries = @($multiStatus.Libraries | Where-Object { $_ })
+            $watch = Get-LibraryHealthWatch -Libraries $libraries -Prior $state.LibraryWatch -NowUtc $NowUtc
+            $libraryWatch = $watch.Watch
+            $issues += $watch.Issues
+            $crashLoop = Get-SupervisorCrashLoopIssue -NowUtc $NowUtc
+            if ($crashLoop) { $issues += $crashLoop }
+            foreach ($library in $libraries) {
                 if ([string]$library.Status -notin $script:HealthyLibraryStatuses) {
                     $issues += New-MonitorIssue -Code ('Library.'+[string]$library.Status) -Severity Warning -Account ([string]$library.Name) -Message ('Library needs attention: '+[string]$library.Status)
                 }
@@ -945,13 +1281,13 @@ function Invoke-OneDriveCheck {
     }
     # Tell the sync supervisor to sweep faster while OneDrive is stalled, so the files
     # OneDrive is not syncing are found and handed over (MultiLibrarySync reads this file).
-    try {
-        $stallSignal = Join-Path (Split-Path $CloudStatePath -Parent) 'libraries\onedrive-stall.json'
+    # Only with multi-library sync: creating the libraries folder would mark it as configured.
+    if ($multiConfigured) { try {
+        $stallSignal = Join-Path $script:LibrariesRoot 'onedrive-stall.json'
         if (@($issues | Where-Object { $_.Code -in @('Sync.Stall','Sync.NoProgress','Sync.ScanStall') }).Count) {
-            Ensure-ParentDirectory $stallSignal
-            @{ DetectedUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stallSignal -Encoding UTF8
+            @{ DetectedUtc = $NowUtc.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stallSignal -Encoding UTF8
         } elseif (Test-Path -LiteralPath $stallSignal) { Remove-Item -LiteralPath $stallSignal -Force -ErrorAction SilentlyContinue }
-    } catch { Write-MonitorLog "WARN stall signal could not be written: $($_.Exception.Message)" }
+    } catch { Write-MonitorLog "WARN stall signal could not be written: $($_.Exception.Message)" } }
     $status = Get-HealthStatus -Issues $issues
     $fingerprint = Get-IssueFingerprint -Issues $issues
     $timestampUtc = [DateTime]::UtcNow.ToString('o')
@@ -1056,8 +1392,10 @@ function Invoke-OneDriveCheck {
         PendingAlerts = @($pendingAlerts)
         Status       = $status
         Fingerprint  = $fingerprint
+        Issues       = @($issues)
         Accounts     = $stateAccounts
         OneDriveExePath = $oneDriveExePath
+        LibraryWatch = $libraryWatch
     })
 
     $summary = if ($issues.Count -eq 0) { 'no issues' } else { (@($issues | ForEach-Object { "$($_.Severity):$($_.Code)" }) -join ', ') }
@@ -1097,8 +1435,10 @@ function Start-SessionOneDrive {
 }
 
 function Invoke-SafeOneDriveRecovery {
-    param($Result, $Config)
-    if (-not $Config.SafeRecoveryEnabled -or -not (@($Result.Issues.Code) -contains 'Process.Stopped')) { return }
+    # In the forced-sync window OneDrive must run for the forced sync, so it is started even with
+    # safe recovery off, and retried after 5 minutes.
+    param($Result, $Config, [bool]$ForcedSyncWindow = $false)
+    if (-not ($Config.SafeRecoveryEnabled -or $ForcedSyncWindow) -or -not (@($Result.Issues.Code) -contains 'Process.Stopped')) { return }
     # Start only. Never reset, unlink, kill OneDrive or touch synchronized files.
     $recoveryPath = Join-Path (Split-Path -Parent $StatePath) 'recovery-state.json'
     if (Test-Path -LiteralPath $recoveryPath) {
@@ -1108,7 +1448,7 @@ function Invoke-SafeOneDriveRecovery {
             $prior = Get-Content -LiteralPath $recoveryPath -Raw | ConvertFrom-Json
             $lastRecovery = ConvertTo-MonitorUtcDateTime $prior.LastAttemptUtc
             # A start that did not come up is tried again sooner.
-            if ($prior.Verified -eq $false) { $cooldownMinutes = 5 }
+            if ($prior.Verified -eq $false -or $ForcedSyncWindow) { $cooldownMinutes = 5 }
         } catch { Write-MonitorLog "WARN recovery state unreadable: $($_.Exception.Message)" }
         # An unreadable state is treated as no prior attempt; it is rewritten below.
         if ($null -ne $lastRecovery -and ([DateTime]::UtcNow - $lastRecovery).TotalMinutes -lt $cooldownMinutes) { return }
@@ -1210,6 +1550,7 @@ function Get-MultiLibraryRecoveryDecision {
         [bool]$StopRequested,
         [bool]$SupervisorRunning,
         [string]$LastAttemptUtc,
+        [int]$CooldownMinutes = 5,
         [DateTime]$NowUtc = [DateTime]::UtcNow
     )
     if (-not $SafeRecoveryEnabled) { return 'Disabled' }
@@ -1220,15 +1561,15 @@ function Get-MultiLibraryRecoveryDecision {
     if ($LastAttemptUtc) {
         $last = ConvertTo-MonitorUtcDateTime $LastAttemptUtc
         # An unparseable timestamp is treated as no prior attempt; the next attempt rewrites it.
-        if ($null -ne $last -and ($NowUtc - $last).TotalMinutes -lt 5) { return 'Cooldown' }
+        if ($null -ne $last -and ($NowUtc - $last).TotalMinutes -lt $CooldownMinutes) { return 'Cooldown' }
     }
     return 'Restart'
 }
 
 function Invoke-SafeMultiLibraryRecovery {
     param($Config, [string]$InstallPath = $PSScriptRoot,
-        [string]$DataRoot = (Join-Path (Split-Path -Parent $CloudStatePath) 'libraries'),
-        [string]$MutexName = '')
+        [string]$DataRoot = $script:LibrariesRoot,
+        [string]$MutexName = '', [DateTime]$NowUtc = [DateTime]::UtcNow)
     $scriptPath = Join-Path $InstallPath 'MultiLibrarySync.ps1'
     $exe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '" -DataRoot "' + $DataRoot + '"'
@@ -1238,18 +1579,22 @@ function Invoke-SafeMultiLibraryRecovery {
     $stop = Join-Path $DataRoot 'supervisor.stop'
     $recoveryPath = Join-Path $DataRoot 'supervisor-recovery.json'
     $lastAttempt = ''
+    $restarts = @()
     if (Test-Path -LiteralPath $recoveryPath -PathType Leaf) {
         try {
-            $storedAttempt = (Get-Content -LiteralPath $recoveryPath -Raw -ErrorAction Stop | ConvertFrom-Json).LastAttemptUtc
-            $parsedAttempt = ConvertTo-MonitorUtcDateTime $storedAttempt
+            $stored = Get-Content -LiteralPath $recoveryPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            $parsedAttempt = ConvertTo-MonitorUtcDateTime $stored.LastAttemptUtc
             $lastAttempt = if($null -eq $parsedAttempt){'invalid'}else{$parsedAttempt.ToString('o')}
+            $restarts = @(Get-RecentSupervisorRestarts -Record $stored -NowUtc $NowUtc)
         }
         catch { Write-MonitorLog 'WARN multi-library recovery state is unreadable; automatic restart skipped.'; return }
     }
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
+    # A supervisor that keeps dying (3 restarts in an hour) is restarted only every 30 minutes.
+    $cooldown = if ($restarts.Count -ge 3) { 30 } else { 5 }
     $precheck = Get-MultiLibraryRecoveryDecision -SafeRecoveryEnabled ([bool]$Config.SafeRecoveryEnabled) `
         -RegisteredCommand $registered -ExpectedCommand $expected -StopRequested (Test-Path -LiteralPath $stop) `
-        -SupervisorRunning $false -LastAttemptUtc $lastAttempt
+        -SupervisorRunning $false -LastAttemptUtc $lastAttempt -CooldownMinutes $cooldown -NowUtc $NowUtc
     if ($precheck -ne 'Restart') {
         if ($precheck -eq 'UnexpectedStartupCommand') { Write-MonitorLog 'WARN multi-library startup command is unexpected; automatic restart skipped.' }
         return
@@ -1265,16 +1610,53 @@ function Invoke-SafeMultiLibraryRecovery {
         $registered = if ($run) { [string]$run.OneDriveMultiLibrarySync } else { '' }
         $decision = Get-MultiLibraryRecoveryDecision -SafeRecoveryEnabled ([bool]$Config.SafeRecoveryEnabled) `
             -RegisteredCommand $registered -ExpectedCommand $expected -StopRequested (Test-Path -LiteralPath $stop) `
-            -SupervisorRunning $false -LastAttemptUtc $lastAttempt
+            -SupervisorRunning $false -LastAttemptUtc $lastAttempt -CooldownMinutes $cooldown -NowUtc $NowUtc
         if ($decision -ne 'Restart') { return }
-        New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
-        @{LastAttemptUtc=[DateTime]::UtcNow.ToString('o');Action='StartMissingSupervisor'} |
-            ConvertTo-Json | Set-Content -LiteralPath $recoveryPath -Encoding UTF8
+        $restarts = @($restarts | ForEach-Object { $_.ToString('o') }) + $NowUtc.ToString('o')
+        Save-MonitorJson -Path $recoveryPath -Value ([ordered]@{ LastAttemptUtc = $NowUtc.ToString('o'); Action = 'StartMissingSupervisor'; Restarts = $restarts })
         Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
-        Write-MonitorLog 'RECOVERY started missing multi-library supervisor; cooldown 5 minutes.'
+        Write-MonitorLog "RECOVERY started missing multi-library supervisor ($($restarts.Count) restart(s) in the last hour); next restart after $(if ($restarts.Count -ge 3) { 30 } else { 5 }) minutes."
     }
     finally {
         if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Invoke-MonitorLoop {
+    # One monitor per user for its whole life: a second copy (tray start racing the logon task)
+    # logs one line and returns, so the script exits 0.
+    param([string]$MutexName = ('Local\OneDriveSyncMonitor-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value))
+    $mutex = New-Object Threading.Mutex($false, $MutexName)
+    $owned = $false
+    try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) {
+        $mutex.Dispose()
+        Write-MonitorLog "INFO another monitor is already running for this user; this copy (pid $PID) exits."
+        return
+    }
+    try {
+        Write-MonitorLog "INFO monitor started (version=$script:MonitorVersion, interval=${IntervalSeconds}s, stale=${DiagnosticsStaleMinutes}m, reminder=${ReminderMinutes}m, once=$Once)"
+        while ($true) {
+            $nowUtc = [DateTime]::UtcNow
+            try {
+                $check = Invoke-OneDriveCheck -NowUtc $nowUtc
+                $currentConfig = Get-MonitorConfig
+                Invoke-SafeOneDriveRecovery -Result $check -Config $currentConfig -ForcedSyncWindow (Test-ForcedSyncWindow -Config $currentConfig -NowUtc $nowUtc)
+                Invoke-OneDriveStallRecovery -Result $check -Config $currentConfig
+                Invoke-SafeMultiLibraryRecovery -Config $currentConfig -NowUtc $nowUtc
+                Invoke-PausedSyncRecovery
+                Invoke-ForcedSyncReport -Config $currentConfig -NowUtc $nowUtc
+                if (Invoke-UpdatePolicy -Config $currentConfig -NowUtc $nowUtc) { break }
+            }
+            catch {
+                Write-MonitorLog "ERROR monitor cycle failed: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds $IntervalSeconds
+        }
+    }
+    finally {
+        $mutex.ReleaseMutex()
         $mutex.Dispose()
     }
 }
@@ -1306,23 +1688,9 @@ if ($TestAlert) {
     return
 }
 
-Write-MonitorLog "INFO monitor started (version=$script:MonitorVersion, interval=${IntervalSeconds}s, stale=${DiagnosticsStaleMinutes}m, reminder=${ReminderMinutes}m, once=$Once)"
 if ($Once) {
+    Write-MonitorLog "INFO monitor started (version=$script:MonitorVersion, interval=${IntervalSeconds}s, stale=${DiagnosticsStaleMinutes}m, reminder=${ReminderMinutes}m, once=$Once)"
     Invoke-OneDriveCheck | Out-Null
     return
 }
-
-while ($true) {
-    try {
-        $check = Invoke-OneDriveCheck
-        $currentConfig = Get-MonitorConfig
-        Invoke-SafeOneDriveRecovery -Result $check -Config $currentConfig
-        Invoke-OneDriveStallRecovery -Result $check -Config $currentConfig
-        Invoke-SafeMultiLibraryRecovery -Config $currentConfig
-        if (Invoke-SelfUpdateCheck -Config $currentConfig) { break }
-    }
-    catch {
-        Write-MonitorLog "ERROR monitor cycle failed: $($_.Exception.Message)"
-    }
-    Start-Sleep -Seconds $IntervalSeconds
-}
+Invoke-MonitorLoop

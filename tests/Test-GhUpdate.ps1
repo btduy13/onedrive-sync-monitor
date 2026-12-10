@@ -60,13 +60,12 @@ $logPath = Join-Path $data 'monitor.log'
 . (Join-Path $install 'OneDriveSyncMonitor.ps1') -LoadFunctionsOnly -ConfigPath (Join-Path $data 'config.json') -LogPath $logPath `
     -StatePath (Join-Path $data 'state.json') -CloudStatePath (Join-Path $data 'cloud-backup-state.json')
 $script:GhTimeoutSeconds = 3
-$config = [pscustomobject]@{ AutoUpdateEnabled = $true; Repository = 'btduy13/onedrive-sync-monitor'; UpdateCheckHours = 24 }
+$config = [pscustomobject]@{ AutoUpdateEnabled = $true; Repository = 'btduy13/onedrive-sync-monitor' }
 
 # Runs one update check with gh resolved to the fake exe and every network and launch call stubbed.
 function Invoke-Case([string]$Mode, [bool]$Signed) {
     $env:FAKEGH_MODE = $Mode
     foreach ($file in @($logPath, $env:FAKEGH_LOG)) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force } }
-    $script:LastUpdateCheckUtc = [DateTime]::MinValue
     $script:Launch = $null
     $script:HttpsCalls = 0
     function Get-Command { [pscustomobject]@{ Source = $fakeGh } }
@@ -81,7 +80,7 @@ function Invoke-Case([string]$Mode, [bool]$Signed) {
     function Invoke-WebRequest { $script:HttpsCalls++; [pscustomobject]@{ Content = "$zipHash  $zipName" } }
     function Start-Process { param($FilePath, $ArgumentList, $WindowStyle) $script:Launch = $ArgumentList }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $result = Invoke-SelfUpdateCheck -Config $config
+    $result = Invoke-SelfUpdateCheck -Config $config -Trigger Start
     [pscustomobject]@{
         Result = $result; Seconds = $watch.Elapsed.TotalSeconds; Launch = $script:Launch; HttpsCalls = $script:HttpsCalls
         Log = [string](Get-Content -LiteralPath $logPath -Raw)
